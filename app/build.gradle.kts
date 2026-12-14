@@ -16,11 +16,11 @@ android {
         versionCode = 2
         versionName = "0.1.0-phase1"
 
-        // Embedded Telegram API credentials come ONLY from the build
-        // environment (GitHub Actions Secrets TELEVAULT_API_ID /
-        // TELEVAULT_API_HASH). Never hard-code real values here: this repo
-        // is public. Empty/0 means "no embedded credentials" and the app
-        // falls back to the enter-your-own-api screen.
+        // Public builds embed NO Telegram API credentials: every user
+        // enters their own api_id/api_hash in the setup wizard. The env
+        // override exists only for an optional private friends-only build.
+        // Never hard-code real values here: this repo is public, and a
+        // hash inside a public APK can be extracted and abused.
         val embeddedApiId = (System.getenv("TELEVAULT_API_ID")
             ?: providers.gradleProperty("televaultApiId").orNull ?: "0").toIntOrNull() ?: 0
         val embeddedApiHash = System.getenv("TELEVAULT_API_HASH")

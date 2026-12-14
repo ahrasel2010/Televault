@@ -74,6 +74,7 @@ import app.televault.core.MediaKind
 import app.televault.core.formatBytes
 import app.televault.core.formatSpeed
 import app.televault.core.mediaKindOf
+import app.televault.data.ApiCredentials
 import app.televault.data.FileEntity
 import app.televault.data.FolderEntity
 import app.televault.td.AuthState
@@ -144,40 +145,243 @@ private fun StatusCard(text: String) {
 
 @Composable
 private fun SetupScreen(viewModel: AppViewModel) {
+    var step by remember { mutableStateOf(1) }
+    var bangla by remember { mutableStateOf(true) }
     var apiId by remember { mutableStateOf("") }
     var apiHash by remember { mutableStateOf("") }
+    var showHash by remember { mutableStateOf(false) }
+    var openError by remember { mutableStateOf<String?>(null) }
+    var copied by remember { mutableStateOf<String?>(null) }
     val error by viewModel.setupError.collectAsState()
+    val context = LocalContext.current
+    val clipboard = LocalClipboardManager.current
+    // A short name must be unique on my.telegram.org; suggest one with digits.
+    val suggestedShortName = remember {
+        "televault" + (1000..9999).random().toString()
+    }
+
+    fun t(en: String, bn: String): String = if (bangla) bn else en
 
     Card(modifier = Modifier.fillMaxWidth()) {
-        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text("Your Telegram API keys", style = MaterialTheme.typography.titleMedium)
-            Text(
-                "Get your own api_id and api_hash from my.telegram.org " +
-                    "(API development tools). They are stored encrypted on this phone only.",
-            )
-            OutlinedTextField(
-                value = apiId,
-                onValueChange = { apiId = it },
-                label = { Text("api_id (number)") },
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                singleLine = true,
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(
                 modifier = Modifier.fillMaxWidth(),
-            )
-            OutlinedTextField(
-                value = apiHash,
-                onValueChange = { apiHash = it },
-                label = { Text("api_hash (32 characters)") },
-                visualTransformation = PasswordVisualTransformation(),
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth(),
-            )
-            if (error != null) {
-                Text(error!!, color = MaterialTheme.colorScheme.error)
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    t("Set up TeleVault", "TeleVault সেটআপ"),
+                    style = MaterialTheme.typography.titleLarge,
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    FilterChip(
+                        selected = bangla,
+                        onClick = { bangla = true },
+                        label = { Text("বাংলা") },
+                    )
+                    FilterChip(
+                        selected = !bangla,
+                        onClick = { bangla = false },
+                        label = { Text("English") },
+                    )
+                }
             }
-            Button(
-                onClick = { viewModel.saveCredentials(apiId, apiHash) },
+            Text(
+                t("Step $step of 3", "ধাপ $step / ৩"),
+                style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.primary,
+            )
+            LinearProgressIndicator(
+                progress = { step / 3f },
                 modifier = Modifier.fillMaxWidth(),
-            ) { Text("Save and continue") }
+            )
+
+            when (step) {
+                1 -> {
+                    Text(
+                        t(
+                            "TeleVault uses your own Telegram API keys, so your files stay " +
+                                "in your account and no shared key can be blocked for everyone.",
+                            "TeleVault আপনার নিজের Telegram API key ব্যবহার করে — তাই ফাইল " +
+                                "আপনার অ্যাকাউন্টেই থাকে, আর সবার জন্য একটাই key বন্ধ হওয়ার ঝুঁকি নেই।",
+                        ),
+                    )
+                    Text(
+                        t(
+                            "It takes about 2 minutes, only once. Next, Telegram's website " +
+                                "will ask for your phone number and a code, then show your " +
+                                "api_id and api_hash.",
+                            "মাত্র ২ মিনিট লাগবে, একবারই। পরের ধাপে Telegram-এর ওয়েবসাইটে " +
+                                "ফোন নম্বর ও কোড দিয়ে ঢুকলে api_id আর api_hash দেখাবে।",
+                        ),
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    Button(
+                        onClick = { step = 2 },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) { Text(t("Start setup", "সেটআপ শুরু করুন")) }
+                    OutlinedButton(
+                        onClick = { step = 3 },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) { Text(t("I already have my API keys", "আমার API key ইতিমধ্যে আছে")) }
+                }
+
+                2 -> {
+                    Text(
+                        t(
+                            "Open my.telegram.org, log in with your phone number, then " +
+                                "open \"API development tools\" and create an app with:",
+                            "my.telegram.org খুলে ফোন নম্বর দিয়ে লগইন করুন, তারপর " +
+                                "\"API development tools\"-এ গিয়ে এই তথ্য দিয়ে অ্যাপ তৈরি করুন:",
+                        ),
+                    )
+                    CopyRow(
+                        label = "App title",
+                        value = "TeleVault",
+                        copiedLabel = t("Copied", "কপি হয়েছে"),
+                        isCopied = copied == "TeleVault",
+                        onCopy = {
+                            clipboard.setText(AnnotatedString("TeleVault"))
+                            copied = "TeleVault"
+                        },
+                    )
+                    CopyRow(
+                        label = "Short name",
+                        value = suggestedShortName,
+                        copiedLabel = t("Copied", "কপি হয়েছে"),
+                        isCopied = copied == suggestedShortName,
+                        onCopy = {
+                            clipboard.setText(AnnotatedString(suggestedShortName))
+                            copied = suggestedShortName
+                        },
+                    )
+                    Text(
+                        t(
+                            "Platform: Android. If the short name is taken, change the numbers. " +
+                                "Then tap \"Create application\".",
+                            "Platform: Android বেছে নিন। Short name নেওয়া থাকলে সংখ্যাগুলো বদলে দিন। " +
+                                "তারপর \"Create application\" চাপুন।",
+                        ),
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    Button(
+                        onClick = {
+                            openError = null
+                            val intent = Intent(
+                                Intent.ACTION_VIEW,
+                                android.net.Uri.parse("https://my.telegram.org/apps"),
+                            )
+                            runCatching { context.startActivity(intent) }.onFailure {
+                                openError = t(
+                                    "Could not open the browser. Please open " +
+                                        "https://my.telegram.org/apps yourself.",
+                                    "Browser খোলা যায়নি। নিজে https://my.telegram.org/apps খুলুন।",
+                                )
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) { Text(t("Open my.telegram.org", "my.telegram.org খুলুন")) }
+                    if (openError != null) {
+                        Text(openError!!, color = MaterialTheme.colorScheme.error)
+                    }
+                    Text(
+                        t(
+                            "⚠ Never share your api_hash with anyone — only paste it in this app. " +
+                                "If you lose it, my.telegram.org will show it again.",
+                            "⚠ api_hash কাউকে দেবেন না — শুধু এই অ্যাপে বসান। " +
+                                "হারিয়ে ফেললে my.telegram.org-এ আবার দেখতে পাবেন।",
+                        ),
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    Button(
+                        onClick = { step = 3 },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) { Text(t("I have my api_id and api_hash", "api_id আর api_hash পেয়ে গেছি")) }
+                    OutlinedButton(
+                        onClick = { step = 1 },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) { Text(t("Back", "পেছনে")) }
+                }
+
+                else -> {
+                    Text(
+                        t(
+                            "Paste your keys here. They are stored encrypted on this phone only.",
+                            "আপনার key দুটো এখানে paste করুন। এগুলো শুধু এই ফোনেই এনক্রিপ্ট করে থাকবে।",
+                        ),
+                    )
+                    OutlinedTextField(
+                        value = apiId,
+                        onValueChange = { apiId = ApiCredentials.cleanApiIdInput(it) },
+                        label = { Text("api_id (number)") },
+                        placeholder = { Text("12345678") },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = apiHash,
+                        onValueChange = { apiHash = ApiCredentials.cleanApiHashInput(it) },
+                        label = { Text("api_hash (32 characters)") },
+                        placeholder = { Text("0123456789abcdef…") },
+                        visualTransformation = if (showHash) {
+                            androidx.compose.ui.text.input.VisualTransformation.None
+                        } else {
+                            PasswordVisualTransformation()
+                        },
+                        trailingIcon = {
+                            TextButton(onClick = { showHash = !showHash }) {
+                                Text(if (showHash) t("Hide", "লুকান") else t("Show", "দেখান"))
+                            }
+                        },
+                        supportingText = {
+                            Text(
+                                t(
+                                    "${apiHash.length}/32 characters",
+                                    "${apiHash.length}/৩২ অক্ষর",
+                                ),
+                            )
+                        },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    if (error != null) {
+                        Text(error!!, color = MaterialTheme.colorScheme.error)
+                    }
+                    Button(
+                        onClick = { viewModel.saveCredentials(apiId, apiHash) },
+                        enabled = apiId.isNotEmpty() && apiHash.length == 32,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) { Text(t("Save and log in", "সংরক্ষণ করে লগইন করুন")) }
+                    OutlinedButton(
+                        onClick = { step = 2 },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) { Text(t("Back — I still need my keys", "পেছনে — key এখনো নেওয়া হয়নি")) }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CopyRow(
+    label: String,
+    value: String,
+    copiedLabel: String,
+    isCopied: Boolean,
+    onCopy: () -> Unit,
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column {
+            Text(label, style = MaterialTheme.typography.labelMedium)
+            Text(value, fontFamily = FontFamily.Monospace)
+        }
+        OutlinedButton(onClick = onCopy) {
+            Text(if (isCopied) copiedLabel else "Copy")
         }
     }
 }
@@ -816,7 +1020,7 @@ private fun SettingsScreen(viewModel: AppViewModel) {
                 Text("Connection: $connection")
                 Text(
                     "API credentials: " + when (apiSource) {
-                        ApiSource.Embedded -> "built into the app"
+                        ApiSource.Embedded -> "built into this private build"
                         ApiSource.Own -> "your own"
                         ApiSource.None -> "not set"
                     },
@@ -826,14 +1030,18 @@ private fun SettingsScreen(viewModel: AppViewModel) {
 
         Card(modifier = Modifier.fillMaxWidth()) {
             Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("Use your own API keys", style = MaterialTheme.typography.titleMedium)
                 Text(
-                    "Optional. Switching API keys signs you out locally; " +
+                    if (viewModel.hasEmbeddedApi) "Use your own API keys" else "Your API keys",
+                    style = MaterialTheme.typography.titleMedium,
+                )
+                Text(
+                    "TeleVault works with your own api_id/api_hash from my.telegram.org " +
+                        "(never share your api_hash). Replacing them signs you out locally; " +
                         "log in again afterwards. Your files stay on Telegram.",
                 )
                 OutlinedTextField(
                     value = apiId,
-                    onValueChange = { apiId = it },
+                    onValueChange = { apiId = ApiCredentials.cleanApiIdInput(it) },
                     label = { Text("api_id (number)") },
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                     singleLine = true,
@@ -841,7 +1049,7 @@ private fun SettingsScreen(viewModel: AppViewModel) {
                 )
                 OutlinedTextField(
                     value = apiHash,
-                    onValueChange = { apiHash = it },
+                    onValueChange = { apiHash = ApiCredentials.cleanApiHashInput(it) },
                     label = { Text("api_hash (32 characters)") },
                     visualTransformation = PasswordVisualTransformation(),
                     singleLine = true,
@@ -853,12 +1061,12 @@ private fun SettingsScreen(viewModel: AppViewModel) {
                 Button(
                     onClick = { viewModel.switchToOwnApi(apiId, apiHash) },
                     modifier = Modifier.fillMaxWidth(),
-                ) { Text("Switch to my API keys") }
+                ) { Text(if (viewModel.hasEmbeddedApi) "Switch to my API keys" else "Replace my API keys") }
                 if (viewModel.hasEmbeddedApi && apiSource != ApiSource.Embedded) {
                     OutlinedButton(
                         onClick = { viewModel.switchToEmbeddedApi() },
                         modifier = Modifier.fillMaxWidth(),
-                    ) { Text("Switch back to built-in keys") }
+                    ) { Text("Switch back to this build's built-in keys") }
                 }
             }
         }

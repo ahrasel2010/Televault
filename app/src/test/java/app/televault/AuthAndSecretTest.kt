@@ -85,6 +85,13 @@ class ApiCredentialsTest {
     }
 
     @Test
+    fun pasteCleaningKeepsOnlyUsableCharacters() {
+        assertEquals("12345678", ApiCredentials.cleanApiIdInput(" api_id: 12345678 "))
+        assertEquals(goodHash, ApiCredentials.cleanApiHashInput("API_HASH = " + goodHash.uppercase() + " extra"))
+        assertEquals(32, ApiCredentials.cleanApiHashInput(goodHash + goodHash).length)
+    }
+
+    @Test
     fun parseNormalizes() {
         val creds = ApiCredentials.parse(" 42 ", goodHash.uppercase())
         assertEquals(42, creds.apiId)

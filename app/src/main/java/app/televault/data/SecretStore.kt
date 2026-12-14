@@ -28,6 +28,19 @@ data class ApiCredentials(val apiId: Int, val apiHash: String) {
 
         fun parse(apiIdText: String, apiHashText: String): ApiCredentials =
             ApiCredentials(apiIdText.trim().toInt(), apiHashText.trim().lowercase())
+
+        /** Extracts the api_id from pasted text, or keeps typed digits. */
+        fun cleanApiIdInput(text: String): String {
+            val trimmed = text.trim()
+            if (trimmed.all { it.isDigit() }) return trimmed.take(12)
+            return Regex("\\d{4,12}").find(trimmed)?.value ?: trimmed.filter { it.isDigit() }.take(12)
+        }
+
+        /** Extracts a 32-char api_hash from pasted text, or keeps typed hex. */
+        fun cleanApiHashInput(text: String): String {
+            Regex("[0-9a-fA-F]{32}").find(text)?.let { return it.value.lowercase() }
+            return text.lowercase().filter { it in '0'..'9' || it in 'a'..'f' }.take(32)
+        }
     }
 }
 

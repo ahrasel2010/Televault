@@ -117,6 +117,19 @@ class SecretStore(context: Context) {
         get() = prefs.getLong(KEY_TEST_CHAT, 0L)
         set(value) = prefs.edit().putLong(KEY_TEST_CHAT, value).apply()
 
+    /** True when the user chose their own api_id/api_hash over the embedded one. */
+    var useOwnApi: Boolean
+        get() = prefs.getBoolean(KEY_USE_OWN_API, false)
+        set(value) = prefs.edit().putBoolean(KEY_USE_OWN_API, value).apply()
+
+    var registryChatId: Long
+        get() = prefs.getLong(KEY_REGISTRY_CHAT, 0L)
+        set(value) = prefs.edit().putLong(KEY_REGISTRY_CHAT, value).apply()
+
+    var registryMessageId: Long
+        get() = prefs.getLong(KEY_REGISTRY_MESSAGE, 0L)
+        set(value) = prefs.edit().putLong(KEY_REGISTRY_MESSAGE, value).apply()
+
     /** Wipes credentials and keys. Caller must also delete the TDLib database directory. */
     fun clearAll() {
         prefs.edit().clear().apply()
@@ -133,5 +146,8 @@ class SecretStore(context: Context) {
         private const val KEY_API_HASH = "api_hash"
         private const val KEY_DB_KEY = "tdlib_db_key"
         private const val KEY_TEST_CHAT = "test_chat_id"
+        private const val KEY_USE_OWN_API = "use_own_api"
+        private const val KEY_REGISTRY_CHAT = "registry_chat_id"
+        private const val KEY_REGISTRY_MESSAGE = "registry_message_id"
     }
 }

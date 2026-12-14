@@ -182,3 +182,47 @@ class CaptionLimitTest {
         assertEquals("c".repeat(64), decoded?.sha256)
     }
 }
+
+class RegistryTest {
+    @Test
+    fun registryRoundTripWithTrickyNames() {
+        val folders = listOf(
+            app.televault.core.FolderInfo(-100123, "Camera", 1767000000),
+            app.televault.core.FolderInfo(-100456, "ছবি \"বিশেষ\" {test} \\ path", 1767000100),
+            app.televault.core.FolderInfo(-100789, "line\nbreak", 0),
+        )
+        val decoded = app.televault.core.Registry.decode(
+            app.televault.core.Registry.encode(folders),
+        )
+        assertEquals(folders, decoded)
+    }
+
+    @Test
+    fun registryRejectsGarbage() {
+        assertNull(app.televault.core.Registry.decode(null))
+        assertNull(app.televault.core.Registry.decode("hello"))
+        assertNull(app.televault.core.Registry.decode("TVREG1\nnot json"))
+        assertEquals(
+            emptyList<app.televault.core.FolderInfo>(),
+            app.televault.core.Registry.decode(
+                app.televault.core.Registry.encode(emptyList()),
+            ),
+        )
+    }
+
+    @Test
+    fun mediaKindSeparatesTabs() {
+        assertEquals(
+            app.televault.core.MediaKind.Photo,
+            app.televault.core.mediaKindOf("image/jpeg", "a.bin"),
+        )
+        assertEquals(
+            app.televault.core.MediaKind.Video,
+            app.televault.core.mediaKindOf("application/octet-stream", "clip.MP4"),
+        )
+        assertEquals(
+            app.televault.core.MediaKind.File,
+            app.televault.core.mediaKindOf("application/pdf", "doc.pdf"),
+        )
+    }
+}

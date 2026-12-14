@@ -2,6 +2,7 @@ plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
     id("org.jetbrains.kotlin.plugin.compose")
+    id("com.google.devtools.ksp")
 }
 
 android {
@@ -12,8 +13,23 @@ android {
         applicationId = "app.televault"
         minSdk = 26
         targetSdk = 36
-        versionCode = 1
-        versionName = "0.0.1-phase0"
+        versionCode = 2
+        versionName = "0.1.0-phase1"
+
+        // Embedded Telegram API credentials come ONLY from the build
+        // environment (GitHub Actions Secrets TELEVAULT_API_ID /
+        // TELEVAULT_API_HASH). Never hard-code real values here: this repo
+        // is public. Empty/0 means "no embedded credentials" and the app
+        // falls back to the enter-your-own-api screen.
+        val embeddedApiId = (System.getenv("TELEVAULT_API_ID")
+            ?: providers.gradleProperty("televaultApiId").orNull ?: "0").toIntOrNull() ?: 0
+        val embeddedApiHash = System.getenv("TELEVAULT_API_HASH")
+            ?: providers.gradleProperty("televaultApiHash").orNull ?: ""
+        buildConfigField("int", "EMBEDDED_API_ID", embeddedApiId.toString())
+        buildConfigField(
+            "String", "EMBEDDED_API_HASH",
+            "\"" + embeddedApiHash.replace("\\", "").replace("\"", "") + "\"",
+        )
 
         // Phase 0 targets the owner's phone (arm64). Other ABIs come later if needed.
         ndk {
@@ -37,6 +53,7 @@ android {
     }
     buildFeatures {
         compose = true
+        buildConfig = true
     }
 
     sourceSets {
@@ -66,6 +83,8 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.11.1")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.11.1")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
+    implementation("androidx.room:room-runtime:2.8.5")
+    ksp("androidx.room:room-compiler:2.8.5")
 
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.9.0")

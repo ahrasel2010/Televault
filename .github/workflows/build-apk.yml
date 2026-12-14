@@ -4,9 +4,12 @@ on:
   push:
   workflow_dispatch:
 
-# Phase 0: build TDLib from source (pinned commit, cached), run unit tests,
+# Build TDLib from source (pinned commit, cached), run unit tests,
 # assemble debug APK (arm64) and upload it as an artifact.
-# No secrets are needed: each user enters their own api_id/api_hash in the app.
+# Public-safe build: NO Telegram API credentials are embedded. Each user
+# enters their own api_id/api_hash in the in-app setup wizard. (A private
+# friends-only build could embed credentials via repo Secrets, but that
+# must never be the public build: the hash can be extracted from the APK.)
 
 env:
   TDLIB_COMMIT: ba53e6aefe05047ca11c476bfad519c5d580e7d5 # tdlib/td master 2026-12-10, TDLib 1.8.72
@@ -81,17 +84,19 @@ jobs:
         run: gradle :app:testDebugUnitTest --stacktrace
 
       - name: Assemble debug APK
+        # No TELEVAULT_API_ID / TELEVAULT_API_HASH here on purpose:
+        # the public APK must not contain anyone's credentials.
         run: gradle :app:assembleDebug --stacktrace
 
       - name: Rename APK and show size
         run: |
-          cp app/build/outputs/apk/debug/app-debug.apk televault-phase0-debug-arm64.apk
-          ls -lh televault-phase0-debug-arm64.apk
+          cp app/build/outputs/apk/debug/app-debug.apk televault-phase1-debug-arm64.apk
+          ls -lh televault-phase1-debug-arm64.apk
           cat tdlib-out/PROVENANCE.txt
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: televault-phase0-debug-arm64
-          path: televault-phase0-debug-arm64.apk
+          name: televault-phase1-debug-arm64
+          path: televault-phase1-debug-arm64.apk
           if-no-files-found: error

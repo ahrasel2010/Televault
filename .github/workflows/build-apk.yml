@@ -1,0 +1,97 @@
+name: Build TeleVault APK
+
+on:
+  push:
+  workflow_dispatch:
+
+# Phase 0: build TDLib from source (pinned commit, cached), run unit tests,
+# assemble debug APK (arm64) and upload it as an artifact.
+# No secrets are needed: each user enters their own api_id/api_hash in the app.
+
+env:
+  TDLIB_COMMIT: ba53e6aefe05047ca11c476bfad519c5d580e7d5 # tdlib/td master 2026-12-10, TDLib 1.8.72
+  TDLIB_NDK_VERSION: 23.2.8568313 # version tdlib's own Android scripts default to
+  OPENSSL_VERSION: OpenSSL_1_1_1w
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout app
+        uses: actions/checkout@v4
+
+      - name: Checkout TDLib (pinned commit)
+        uses: actions/checkout@v4
+        with:
+          repository: tdlib/td
+          ref: ${{ env.TDLIB_COMMIT }}
+          path: tdlib-src
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install Android SDK packages
+        run: |
+          yes | "$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          "$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-34" \
+            "build-tools;36.0.0" "cmake;3.22.1" \
+            "ndk;${{ env.TDLIB_NDK_VERSION }}"
+          # compileSdk 37 (package name differs between SDK releases)
+          "$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" "platforms;android-37" || \
+            "$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" "platforms;android-37.0"
+
+      - name: Install TDLib build tools
+        run: sudo apt-get update && sudo apt-get install -y php gperf
+
+      - name: Cache TDLib build
+        id: tdlib-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            tdlib-src/example/android/tdlib
+            tdlib-src/example/android/third-party/openssl
+          key: tdlib-${{ env.TDLIB_COMMIT }}-ndk${{ env.TDLIB_NDK_VERSION }}-${{ env.OPENSSL_VERSION }}-api26-arm64-java
+
+      - name: Build OpenSSL for Android
+        if: steps.tdlib-cache.outputs.cache-hit != 'true'
+        working-directory: tdlib-src/example/android
+        run: ./build-openssl.sh "$ANDROID_SDK_ROOT" "${{ env.TDLIB_NDK_VERSION }}" "" "${{ env.OPENSSL_VERSION }}"
+
+      - name: Build TDLib for Android (arm64, Java interface)
+        if: steps.tdlib-cache.outputs.cache-hit != 'true'
+        working-directory: tdlib-src/example/android
+        run: ./build-tdlib.sh "$ANDROID_SDK_ROOT" "${{ env.TDLIB_NDK_VERSION }}" "" "" Java 26 arm64-v8a
+
+      - name: Prepare TDLib into tdlib-out
+        run: bash scripts/prepare-tdlib.sh tdlib-src
+
+      # Gradle is set up directly (same version as gradle-wrapper.properties)
+      # so CI does not depend on the binary gradle-wrapper.jar.
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "9.5.0"
+
+      - name: Unit tests
+        run: gradle :app:testDebugUnitTest --stacktrace
+
+      - name: Assemble debug APK
+        run: gradle :app:assembleDebug --stacktrace
+
+      - name: Rename APK and show size
+        run: |
+          cp app/build/outputs/apk/debug/app-debug.apk televault-phase0-debug-arm64.apk
+          ls -lh televault-phase0-debug-arm64.apk
+          cat tdlib-out/PROVENANCE.txt
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: televault-phase0-debug-arm64
+          path: televault-phase0-debug-arm64.apk
+          if-no-files-found: error

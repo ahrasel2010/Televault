@@ -123,7 +123,8 @@ signing), uninstall লাগবে না, ডাটা/লগইন থাক�
 - [ ] Auto Backup করা ছবি Gallery থেকে মুছলে পরের backup-এ আবার ওঠে না
 - [ ] Rename: নাম বদলালে Gallery-তে নতুন নাম; Refresh/rescan-এর পরও
   নতুন নামই থাকে (caption আপডেট হয়)
-- [ ] Download/Share/Open/Details কাজ করে; Details-এ নাম/আকার/তারিখ/
+- [ ] Download/Share/Open/Details কাজ করে (Share = download হয়ে
+  system share sheet; Telegram-এ সরাসরি forward/folder share Phase 3-তে); Details-এ নাম/আকার/তারিখ/
   ফোল্ডার দেখায়
 - [ ] নতুন আপলোড করা ভিডিওর thumbnail Gallery-তে দেখায়, duration
   badge (▶ 1:23) থাকে; split (বড়) ভিডিওরও thumbnail থাকে

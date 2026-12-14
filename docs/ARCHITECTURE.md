@@ -109,3 +109,24 @@ TeleVault ফোনের file manager হিসেবেও কাজ করব
 - একই Phase 3-তে Trash (Gallery delete তখন স্থায়ী না হয়ে Trash-এ
   যাবে; এখন delete স্থায়ী, confirmation-এ স্পষ্ট লেখা থাকে) ও
   multi-account (উপরে)।
+
+### Phase 3 — Share (বন্ধুর সঙ্গে folder/file, নকশা ২০২৬-১২-১৫)
+- **এখনই যা হয় (0.2.1):** Gallery-তে file select করে Share চাপলে ফাইলটা
+  download হয়ে system share sheet খোলে — Telegram-সহ যেকোনো অ্যাপে
+  পাঠানো যায়। এটা সহজ পথ; সরাসরি Telegram-এর ভেতরে forward নয়।
+- **File share (Phase 3):** বন্ধুর chat বেছে সরাসরি forward/copy
+  (bytes আবার upload নয়, existing Telegram file re-send)। Split ফাইলে
+  হয় সব part পরপর পাঠাতে হবে (বন্ধুর TeleVault join করবে), নয়তো
+  download+join করে এক ফাইল পাঠাতে হবে — UI-তে বেছে নেওয়ার অপশন।
+  Caption metadata (hash/নাম) সঙ্গে যাবে যাতে বন্ধুর index-এ ঠিকমতো ওঠে।
+- **Folder share (Phase 3):** folder = private channel, তাই বন্ধুকে
+  member হিসেবে যোগ করা বা invite link দেওয়া। Permission বাছা যাবে:
+  শুধু দেখা/download (subscriber) বনাম upload-ও করতে পারবে (admin
+  অধিকার সীমিত করে)। Member সরানো ও invite link revoke করার UI
+  থাকবে; share করা folder Registry-তে "shared" হিসেবে চিহ্নিত থাকবে
+  যাতে Auto Backup-এর folder ভুল করে share না হয় — share করার আগে
+  স্পষ্ট confirmation।
+- **Vault সতর্কতা:** Vault-এর encrypted ফাইল সরাসরি share হবে না
+  (বন্ধুর কাছে শুধু blob যেত, খুলতে পারত না; আর key share করা নিরাপদ
+  নয়)। Share করতে হলে আগে decrypt করে export করতে হবে — এই
+  সতর্কতা Vault UI-তে স্পষ্ট লেখা থাকবে, share বোতাম Vault-এ থাকবে না।

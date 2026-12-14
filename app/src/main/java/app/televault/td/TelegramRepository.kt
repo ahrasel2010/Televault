@@ -1669,9 +1669,10 @@ class TelegramRepository(
         retryOnFlood: Boolean = true,
     ): FolderEntity {
         var attempt = 0
-        val chat = while (true) {
+        var createdChat: TdApi.Chat? = null
+        while (createdChat == null) {
             try {
-                break createPrivateChannel(name, "TeleVault folder: $name")
+                createdChat = createPrivateChannel(name, "TeleVault folder: $name")
             } catch (e: TdException) {
                 val flood = e.floodWaitSeconds ?: throw e
                 attempt++
@@ -1688,6 +1689,7 @@ class TelegramRepository(
                 waitWithCountdown("Creating folder '$name'", flood)
             }
         }
+        val chat = createdChat
         val entity = FolderEntity(
             chatId = chat.id,
             name = name,

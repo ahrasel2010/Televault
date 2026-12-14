@@ -1,0 +1,378 @@
+package app.televault
+
+import app.televault.core.BackupLogic
+import app.televault.core.BackupNetwork
+import app.televault.core.BackupSchedule
+import app.televault.core.MediaKind
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class BackupScheduleTest {
+    @Test
+    fun intervalsMatchUserChoices() {
+        val day = 24L * 60 * 60 * 1000
+        assertEquals(15L * 60 * 1000, BackupLogic.periodicIntervalMs(BackupSchedule.Immediately))
+        assertEquals(day, BackupLogic.periodicIntervalMs(BackupSchedule.Daily))
+        assertEquals(2 * day, BackupLogic.periodicIntervalMs(BackupSchedule.Every2Days))
+        assertEquals(3 * day, BackupLogic.periodicIntervalMs(BackupSchedule.Every3Days))
+        assertEquals(7 * day, BackupLogic.periodicIntervalMs(BackupSchedule.Weekly))
+        assertEquals(30 * day, BackupLogic.periodicIntervalMs(BackupSchedule.Monthly))
+    }
+
+    @Test
+    fun flexIsSmallerThanInterval() {
+        for (schedule in BackupSchedule.entries) {
+            val flex = BackupLogic.flexIntervalMs(schedule)
+            assertTrue(flex < BackupLogic.periodicIntervalMs(schedule))
+            assertTrue(flex >= 0)
+        }
+        assertEquals(0, BackupLogic.flexIntervalMs(BackupSchedule.Immediately))
+    }
+
+    @Test
+    fun nextEstimate() {
+        val day = 24L * 60 * 60 * 1000
+        // Never ran: first window ends one interval after enabling.
+        assertEquals(
+            1_000L + day,
+            BackupLogic.nextBackupEstimateMs(BackupSchedule.Daily, 0, 1_000),
+        )
+        // Ran a day ago on daily schedule: due now, not in the past.
+        assertEquals(
+            10 * day,
+            BackupLogic.nextBackupEstimateMs(BackupSchedule.Daily, 9 * day, 10 * day),
+        )
+        // Ran an hour ago: next is a day after the run.
+        assertEquals(
+            5 * day + day,
+            BackupLogic.nextBackupEstimateMs(BackupSchedule.Daily, 5 * day, 5 * day + 3_600_000),
+        )
+    }
+}
+
+class BackupNetworkTest {
+    @Test
+    fun wifiOnly() {
+        assertTrue(BackupLogic.networkAllowed(BackupNetwork.WifiOnly, isWifi = true, isMobile = false))
+        assertFalse(BackupLogic.networkAllowed(BackupNetwork.WifiOnly, isWifi = false, isMobile = true))
+        assertFalse(BackupLogic.networkAllowed(BackupNetwork.WifiOnly, isWifi = false, isMobile = false))
+    }
+
+    @Test
+    fun mobileOnlyWaitsWhileWifiIsActive() {
+        assertTrue(BackupLogic.networkAllowed(BackupNetwork.MobileOnly, isWifi = false, isMobile = true))
+        assertFalse(BackupLogic.networkAllowed(BackupNetwork.MobileOnly, isWifi = true, isMobile = false))
+        // Both transports up: traffic would go over Wi-Fi, so wait.
+        assertFalse(BackupLogic.networkAllowed(BackupNetwork.MobileOnly, isWifi = true, isMobile = true))
+        assertFalse(BackupLogic.networkAllowed(BackupNetwork.MobileOnly, isWifi = false, isMobile = false))
+    }
+
+    @Test
+    fun anyNetwork() {
+        assertTrue(BackupLogic.networkAllowed(BackupNetwork.Any, isWifi = true, isMobile = false))
+        assertTrue(BackupLogic.networkAllowed(BackupNetwork.Any, isWifi = false, isMobile = true))
+        assertFalse(BackupLogic.networkAllowed(BackupNetwork.Any, isWifi = false, isMobile = false))
+    }
+}
+
+class BackupFolderNameTest {
+    @Test
+    fun photosAndVideosNeverShareFolder() {
+        assertEquals("Camera (Photos)", BackupLogic.folderNameFor("Camera", MediaKind.Photo))
+        assertEquals("Camera (Videos)", BackupLogic.folderNameFor("Camera", MediaKind.Video))
+        assertEquals(
+            "WhatsApp Images (Photos)",
+            BackupLogic.folderNameFor("WhatsApp Images", MediaKind.Photo),
+        )
+        assertEquals(
+            "Screenshots (Photos)",
+            BackupLogic.folderNameFor("Screenshots", MediaKind.Photo),
+        )
+    }
+
+    @Test
+    fun cleansBucketNames() {
+        assertEquals("Other (Photos)", BackupLogic.folderNameFor(null, MediaKind.Photo))
+        assertEquals("Other (Photos)", BackupLogic.folderNameFor("  ", MediaKind.Photo))
+        assertEquals("My  Folder (Photos)".replace("  ", " "),
+            BackupLogic.folderNameFor("  My   Folder  ", MediaKind.Photo))
+        assertEquals("Camera (Photos)", BackupLogic.folderNameFor("Camera.", MediaKind.Photo))
+    }
+
+    @Test
+    fun registryNameIsNeverAdopted() {
+        val name = BackupLogic.folderNameFor("TeleVault Registry", MediaKind.Photo)
+        assertFalse(name.equals("TeleVault Registry", ignoreCase = true))
+        assertTrue(name.contains("phone"))
+    }
+
+    @Test
+    fun disambiguatesSameNamedBuckets() {
+        assertEquals(
+            "Camera (Photos)",
+            BackupLogic.disambiguateFolderName("Camera (Photos)", emptyList()),
+        )
+        assertEquals(
+            "Camera (Photos) (2)",
+            BackupLogic.disambiguateFolderName(
+                "Camera (Photos)", listOf("camera (photos)"),
+            ),
+        )
+        assertEquals(
+            "Camera (Photos) (3)",
+            BackupLogic.disambiguateFolderName(
+                "Camera (Photos)",
+                listOf("Camera (Photos)", "Camera (Photos) (2)"),
+            ),
+        )
+    }
+
+    @Test
+    fun bucketNameFromPath() {
+        assertEquals("Camera", BackupLogic.bucketNameFrom("Camera", "DCIM/Camera/"))
+        assertEquals("Camera", BackupLogic.bucketNameFrom(null, "DCIM/Camera/"))
+        assertEquals("Screenshots", BackupLogic.bucketNameFrom("", "Pictures/Screenshots/"))
+        assertEquals(
+            "WhatsApp Images",
+            BackupLogic.bucketNameFrom(
+                null, "Android/media/com.whatsapp/WhatsApp/Media/WhatsApp Images/",
+            ),
+        )
+        assertEquals("Other", BackupLogic.bucketNameFrom(null, null))
+        assertEquals("Other", BackupLogic.bucketNameFrom(" ", "/"))
+    }
+}
+
+class BackupDedupTest {
+    @Test
+    fun unchangedDoneItemSkipsHashing() {
+        assertEquals(
+            BackupLogic.DedupDecision.SkipUnchanged,
+            BackupLogic.decideBeforeHash(
+                previouslyDone = true,
+                previousSizeBytes = 100,
+                previousDateModifiedSeconds = 50,
+                currentSizeBytes = 100,
+                currentDateModifiedSeconds = 50,
+            ),
+        )
+    }
+
+    @Test
+    fun changedOrNewItemNeedsHash() {
+        // Size changed (edited photo).
+        assertEquals(
+            BackupLogic.DedupDecision.NeedsHash,
+            BackupLogic.decideBeforeHash(true, 100, 50, 101, 50),
+        )
+        // Modified time changed.
+        assertEquals(
+            BackupLogic.DedupDecision.NeedsHash,
+            BackupLogic.decideBeforeHash(true, 100, 50, 100, 51),
+        )
+        // Never backed up.
+        assertEquals(
+            BackupLogic.DedupDecision.NeedsHash,
+            BackupLogic.decideBeforeHash(false, 0, 0, 100, 50),
+        )
+    }
+
+    @Test
+    fun knownHashIsDuplicateEvenWithNewMediaId() {
+        assertEquals(
+            BackupLogic.DedupDecision.SkipDuplicateHash,
+            BackupLogic.decideAfterHash(hashAlreadyKnown = true),
+        )
+        assertEquals(
+            BackupLogic.DedupDecision.Upload,
+            BackupLogic.decideAfterHash(hashAlreadyKnown = false),
+        )
+    }
+
+    @Test
+    fun telegramSizeLimits() {
+        assertFalse(BackupLogic.isTooLarge(2_000_000_000, isPremium = false))
+        assertTrue(BackupLogic.isTooLarge(2_000_000_001, isPremium = false))
+        assertFalse(BackupLogic.isTooLarge(3_500_000_000, isPremium = true))
+        assertTrue(BackupLogic.isTooLarge(4_000_000_001, isPremium = true))
+    }
+}
+
+class SplitLogicTest {
+    @Test
+    fun smallFileIsSinglePart() {
+        val plan = app.televault.core.SplitLogic.plan(1_000, thresholdBytes = 1_900)
+        assertEquals(1, plan.size)
+        assertEquals(1_000L, plan[0].length)
+        assertFalse(app.televault.core.SplitLogic.needsSplit(1_900, 1_900))
+        assertTrue(app.televault.core.SplitLogic.needsSplit(1_901, 1_900))
+    }
+
+    @Test
+    fun planCoversWholeFileWithPartsUnderThreshold() {
+        val size = 5_000_000_001L
+        val threshold = 1_900_000_000L
+        val plan = app.televault.core.SplitLogic.plan(size, threshold)
+        assertEquals(3, plan.size)
+        assertEquals(size, plan.sumOf { it.length })
+        plan.forEach { assertTrue(it.length <= threshold) }
+        assertEquals(0L, plan[0].offset)
+        assertEquals(threshold, plan[1].offset)
+        assertEquals(2 * threshold, plan[2].offset)
+        assertEquals(listOf(1, 2, 3), plan.map { it.index })
+    }
+
+    @Test
+    fun exactMultipleHasNoEmptyLastPart() {
+        val plan = app.televault.core.SplitLogic.plan(3_800, thresholdBytes = 1_900)
+        assertEquals(2, plan.size)
+        assertEquals(1_900L, plan[1].length)
+    }
+
+    @Test
+    fun partMetaCaptionRoundTrip() {
+        val meta = app.televault.core.PartMeta(
+            groupSha256 = "a".repeat(64),
+            partIndex = 2,
+            totalParts = 3,
+            name = "ছবি ভিডিও (final).mp4",
+            totalSizeBytes = 5_000_000_001L,
+            sha256 = "a".repeat(64),
+            partSha256 = "b".repeat(64),
+            partSizeBytes = 1_900_000_000L,
+            epochSeconds = 1_767_000_000L,
+            mimeType = "video/mp4",
+        )
+        val caption = meta.encodeCaption()
+        assertTrue(caption.length <= app.televault.core.FileMeta.CAPTION_LIMIT)
+        assertEquals(meta, app.televault.core.PartMeta.decodeCaption(caption))
+    }
+
+    @Test
+    fun partMetaLongNameShrinksToCaptionLimit() {
+        val meta = app.televault.core.PartMeta(
+            groupSha256 = "a".repeat(64),
+            partIndex = 1,
+            totalParts = 2,
+            name = "খুবলম্বানাম".repeat(200) + ".mp4",
+            totalSizeBytes = 3_000_000_000L,
+            sha256 = "a".repeat(64),
+            partSha256 = "c".repeat(64),
+            partSizeBytes = 1_900_000_000L,
+            epochSeconds = 1_767_000_000L,
+            mimeType = "video/mp4",
+        )
+        val caption = meta.encodeCaption()
+        assertTrue(caption.length <= app.televault.core.FileMeta.CAPTION_LIMIT)
+        val decoded = app.televault.core.PartMeta.decodeCaption(caption)
+        assertTrue(decoded != null)
+        assertEquals(1, decoded!!.partIndex)
+        assertEquals("a".repeat(64), decoded.groupSha256)
+    }
+
+    @Test
+    fun partMetaRejectsGarbage() {
+        assertEquals(null, app.televault.core.PartMeta.decodeCaption(null))
+        assertEquals(null, app.televault.core.PartMeta.decodeCaption("MS1|name=x"))
+        assertEquals(
+            null,
+            app.televault.core.PartMeta.decodeCaption(
+                "MS1P|group=xyz|part=1|parts=2|name=x|size=10|sha256=" +
+                    "a".repeat(64) + "|psha256=" + "b".repeat(64) + "|psize=5",
+            ),
+        )
+        // part index beyond total
+        assertEquals(
+            null,
+            app.televault.core.PartMeta.decodeCaption(
+                "MS1P|group=" + "a".repeat(64) + "|part=3|parts=2|name=x|size=10" +
+                    "|sha256=" + "a".repeat(64) + "|psha256=" + "b".repeat(64) + "|psize=5",
+            ),
+        )
+    }
+
+    @Test
+    fun joinAndVerifyRestoresExactBytes() {
+        val dir = java.nio.file.Files.createTempDirectory("split-test").toFile()
+        try {
+            val original = ByteArray(10_000) { (it * 31 % 251).toByte() }
+            val hash = app.televault.core.Hashing.sha256Hex(
+                java.io.ByteArrayInputStream(original),
+            )
+            val parts = listOf(
+                java.io.File(dir, "p1").apply { writeBytes(original.copyOfRange(0, 4_000)) },
+                java.io.File(dir, "p2").apply { writeBytes(original.copyOfRange(4_000, 8_000)) },
+                java.io.File(dir, "p3").apply { writeBytes(original.copyOfRange(8_000, 10_000)) },
+            )
+            val output = java.io.File(dir, "joined.bin")
+            assertTrue(app.televault.core.SplitLogic.joinAndVerify(parts, output, hash))
+            assertTrue(original.contentEquals(output.readBytes()))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun joinAndVerifyDeletesOutputOnHashMismatch() {
+        val dir = java.nio.file.Files.createTempDirectory("split-test").toFile()
+        try {
+            val parts = listOf(
+                java.io.File(dir, "p1").apply { writeBytes(byteArrayOf(1, 2, 3)) },
+                java.io.File(dir, "p2").apply { writeBytes(byteArrayOf(9, 9, 9)) },
+            )
+            val output = java.io.File(dir, "joined.bin")
+            val wrongHash = "0".repeat(64)
+            assertFalse(app.televault.core.SplitLogic.joinAndVerify(parts, output, wrongHash))
+            assertFalse(output.exists())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+}
+
+class BackupBehaviorTest {
+    @Test
+    fun incrementalOnlyNewOrChangedUpload() {
+        // First run: nothing done yet, everything needs hashing/upload.
+        assertEquals(
+            BackupLogic.DedupDecision.NeedsHash,
+            BackupLogic.decideBeforeHash(false, 0, 0, 100, 50),
+        )
+        // Later runs: unchanged done items skip without hashing.
+        assertEquals(
+            BackupLogic.DedupDecision.SkipUnchanged,
+            BackupLogic.decideBeforeHash(true, 100, 50, 100, 50),
+        )
+    }
+
+    @Test
+    fun renamedOrCopiedFileIsDuplicateByHash() {
+        // Identity is content hash, not name or folder: a renamed file or
+        // a copy in another folder hashes the same and does not re-upload.
+        assertEquals(
+            BackupLogic.DedupDecision.SkipDuplicateHash,
+            BackupLogic.decideAfterHash(hashAlreadyKnown = true),
+        )
+        // ...but it should still appear in its own source folder.
+        assertTrue(BackupLogic.copyToFolderNeeded(existingChatId = -1001, targetChatId = -1002))
+        assertFalse(BackupLogic.copyToFolderNeeded(existingChatId = -1001, targetChatId = -1001))
+        assertFalse(BackupLogic.copyToFolderNeeded(existingChatId = 0, targetChatId = -1002))
+    }
+
+    @Test
+    fun editedFileUploadsAsNewVersion() {
+        // Edit changes size/modified time, so the item is re-hashed; the
+        // new hash is unknown, so it uploads as a new version while the
+        // old message stays untouched in the folder.
+        assertEquals(
+            BackupLogic.DedupDecision.NeedsHash,
+            BackupLogic.decideBeforeHash(true, 100, 50, 120, 60),
+        )
+        assertEquals(
+            BackupLogic.DedupDecision.Upload,
+            BackupLogic.decideAfterHash(hashAlreadyKnown = false),
+        )
+    }
+}

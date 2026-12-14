@@ -6,8 +6,13 @@ Package: `app.televault` · Kotlin + Jetpack Compose · TDLib (MTProto)
 
 - `core/` — pure logic (hash, caption metadata, redaction, speed, diagnostics)।
   Android/TDLib নির্ভরতা নেই, পুরোটা unit-testable।
-- `data/` — গোপন তথ্য সংরক্ষণ (Keystore AES-256-GCM)।
-  Phase 1-এ Room index/queue এখানে আসবে।
+- `data/` — গোপন তথ্য সংরক্ষণ (Keystore AES-256-GCM), Room index
+  (folders/files/file_parts), Auto Backup state (backup_items/
+  backup_folders/backup_parts) ও settings।
+- `backup/` — Phase 2 Auto Backup: MediaStore scanner, WorkManager
+  scheduler/worker, notification, permission। একটাই
+  TelegramRepository process-জুড়ে shared (UI + worker), নইলে দুটো
+  TDLib client একই database নষ্ট করবে।
 - `td/` — TDLib wrapper ও repository। TDLib type এই layer-এর বাইরে যাবে না,
   যাতে UI/gallery/vault TDLib বদলালেও অটুট থাকে।
 - `ui/` — Compose স্ক্রিন + ViewModel (StateFlow)।
@@ -16,13 +21,33 @@ Package: `app.televault` · Kotlin + Jetpack Compose · TDLib (MTProto)
 
 এখন বানানো হচ্ছে না; architecture-এ জায়গা রাখা আছে:
 
-### Phase 2 — Auto Backup সময়সূচি
-সব ছবি-ভিডিওর Auto Backup-এ সময়সূচি বাছার অপশন থাকবে:
-**সঙ্গে সঙ্গে / প্রতিদিন / ২ দিন পরপর / ৩ দিন পরপর / সাপ্তাহিক / মাসিক**,
-সঙ্গে চার্জে থাকলে ও Wi-Fi শর্ত। বাস্তবায়ন: WorkManager periodic work
-(interval = বাছাই করা সময়সূচি, constraints = charging/unmetered),
-MediaStore scan + hash dedup, queue Room-এ স্থায়ী। Phase 0-র upload
-পথ (preliminary upload → pause/resume → send) এই queue-তেই পুনঃব্যবহার হবে।
+### Phase 2 — Auto Backup (বাস্তবায়িত)
+সময়সূচি: **সঙ্গে সঙ্গে / প্রতিদিন / ২ দিন / ৩ দিন / সাপ্তাহিক / মাসিক**
+(default প্রতিদিন), নেট: Wi-Fi only (default) / mobile only / দুটোই,
+charging-only toggle (default চালু — ব্যাটারি বাঁচাতে; "Back up now"
+schedule+charging বাইপাস করে, network choice কখনো নয়)।
+- WorkManager periodic (flex windowসহ) + constraints; শর্ত না মিললে
+  run বাদ যায় না, অপেক্ষা করে। "সঙ্গে সঙ্গে" = ১৫ মিনিট periodic
+  (WorkManager-এর সর্বনিম্ন) + অ্যাপ process বেঁচে থাকলে MediaStore
+  ContentObserver। "শুধু মোবাইল ডাটা"-র WorkManager constraint নেই —
+  worker নিজে transport যাচাই করে retry করে।
+- Dedup: mediaKey (volume+id) + size/dateModified মিললে hash ছাড়াই
+  skip (incremental: প্রথমবার সব, পরে শুধু নতুন/বদলানো); নইলে
+  SHA-256 (copy-র সঙ্গে এক pass-এ) দিয়ে manual/backup সব upload-এর
+  সঙ্গে মিলিয়ে দেখা — নাম বদল বা অন্য ফোল্ডারে কপি হলেও bytes আবার
+  ওঠে না। কপিটা অন্য source ফোল্ডারে থাকলে existing Telegram file
+  re-send করে ওই ফোল্ডারেও দেখানো হয় (split হলে part অনুযায়ী)।
+  ফোন থেকে ফাইল মুছলে backup কখনো auto-delete হয় না (scan শুধু
+  যোগ/আপডেট করে, মোছে না)। Edit-এ hash বদলালে নতুন version ওঠে,
+  পুরোনো message থেকে যায়। Queue ও folder mapping Room-এ।
+- বড় ফাইল (>1.9GB): part-এ split, প্রতি part caption-এ group hash/
+  part নম্বর/মূল metadata; Gallery-তে এক item (file_parts table),
+  অর্ধেক ওঠা group incomplete হিসেবে চিহ্নিত, dedup-এ complete ধরা
+  হয় না। ডাউনলোডে part জোড়া + মূল SHA-256 যাচাই; মিল না হলে
+  joined ফাইল মুছে error। Trash/delete পরে file_parts ধরে সব part
+  একসঙ্গে সামলাবে।
+- ফোন restart: WorkManager নিজের boot receiver দিয়ে reschedule করে,
+  অ্যাপে আলাদা RECEIVE_BOOT_COMPLETED লাগে না।
 
 ### Phase 4 — পূর্ণ Vault (আড়াল/Aaral-এর মতো)
 অ্যাপের ভেতরে আলাদা Vault ট্যাব: PIN + fingerprint unlock, Decoy PIN,

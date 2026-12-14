@@ -13,8 +13,8 @@ android {
         applicationId = "app.televault"
         minSdk = 26
         targetSdk = 36
-        versionCode = 2
-        versionName = "0.1.0-phase1"
+        versionCode = 3
+        versionName = "0.2.0-phase2"
 
         // Public builds embed NO Telegram API credentials: every user
         // enters their own api_id/api_hash in the setup wizard. The env
@@ -26,6 +26,15 @@ android {
         val embeddedApiHash = System.getenv("TELEVAULT_API_HASH")
             ?: providers.gradleProperty("televaultApiHash").orNull ?: ""
         buildConfigField("int", "EMBEDDED_API_ID", embeddedApiId.toString())
+        // Split-upload threshold (bytes). Default is the safe production
+        // value; a developer can build a test APK with a small threshold
+        // (-PtelevaultSplitThresholdBytes=10485760) to exercise the split
+        // path with small files. CI/public builds never set the property,
+        // so the override cannot slip into a public build.
+        val splitThreshold = (providers.gradleProperty("televaultSplitThresholdBytes")
+            .orNull?.toLongOrNull() ?: 1_900_000_000L)
+            .takeIf { it >= 1_048_576L } ?: 1_900_000_000L
+        buildConfigField("long", "SPLIT_THRESHOLD_BYTES", splitThreshold.toString() + "L")
         buildConfigField(
             "String", "EMBEDDED_API_HASH",
             "\"" + embeddedApiHash.replace("\\", "").replace("\"", "") + "\"",
@@ -104,6 +113,7 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.11.1")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     implementation("androidx.room:room-runtime:2.8.5")
+    implementation("androidx.work:work-runtime-ktx:2.12.0")
     ksp("androidx.room:room-compiler:2.8.5")
 
     testImplementation("junit:junit:4.13.2")

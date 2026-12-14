@@ -8,7 +8,7 @@ credential embedded থাকবে না।
 
 পুরো পরিকল্পনা: `My-Storage-Plan.md` (Phase 0 → Phase 6)।
 
-## অবস্থা: Phase 1
+## অবস্থা: Phase 2
 
 অ্যাপে যা আছে:
 
@@ -22,8 +22,24 @@ credential embedded থাকবে না।
 - একাধিক ফাইল queue আপলোড (document, original quality) — অগ্রগতি, গতি,
   pause/resume/cancel/retry, FLOOD_WAIT countdown; Room index + rescan
 - diagnostics স্ক্রিন (গোপন তথ্য auto-hide; screenshot পাঠানো নিরাপদ)
+- **Auto Backup (Phase 2):** ফোনের সব ছবি-ভিডিও source folder অনুযায়ী
+  আলাদা ফোল্ডারে (Camera (Photos), Screenshots (Photos), WhatsApp Images
+  (Photos)…) নিজে থেকে ব্যাকআপ। সময়সূচি: সঙ্গে সঙ্গে (~১৫ মিনিট) /
+  প্রতিদিন / ২ দিন / ৩ দিন / সাপ্তাহিক / মাসিক (default প্রতিদিন);
+  নেট: শুধু Wi-Fi (default) / শুধু মোবাইল ডাটা / দুটোই; charging-only
+  toggle (default চালু)। WorkManager + foreground notification, SHA-256
+  dedup (manual upload-এর সঙ্গেও; নাম বদল/অন্য ফোল্ডারে কপি হলেও
+  bytes আবার ওঠে না, তবে ফাইলটা ওই source ফোল্ডারেও দেখা যায়),
+  প্রথমবার সব, পরে শুধু নতুন/বদলানো (incremental); ফোন থেকে মুছলে
+  backup মোছে না; edit হলে নতুন version ওঠে, পুরোনোটা থাকে।
+  App kill/restart-এর পর resume,
+  HyperOS battery/autostart নির্দেশ অ্যাপের ভেতরে। লোকাল ফাইল মোছা হয় না।
+- **বড় ফাইল split (Phase 2):** 1.9GB-র বেশি ফাইল part-এ ভাগ হয়ে ওঠে
+  (প্রতি part-এর caption-এ মূল ফাইলের hash/নাম/আকার/part নম্বর);
+  Gallery-তে একটাই item; ডাউনলোডে সব part জোড়া লেগে SHA-256 যাচাই
+  হয়ে হুবহু আসল ফাইল ফেরত আসে।
 
-Auto Backup, Vault, Trash, Face Recognition পরের phase-গুলোতে আসবে।
+Vault, Trash, Face Recognition পরের phase-গুলোতে আসবে।
 Public release-এর আগে signing key, privacy policy ও Play Store প্রস্তুতি বাকি।
 
 ## TDLib কীভাবে আসে
@@ -41,7 +57,8 @@ Public release-এর আগে signing key, privacy policy ও Play Store প�
 
 CI: push বা workflow_dispatch-এ `.github/workflows/build-apk.yml` চলে —
 TDLib build/cache → unit test → debug APK (arm64) → artifact
-`televault-phase1-debug-arm64`।
+`televault-phase2-debug-arm64`
+(workflow ফাইলে নাম আপডেট না করা পর্যন্ত artifact নাম phase1-ই থাকতে পারে)।
 
 লোকাল: TDLib Java API তৈরি থাকলে (`tdlib-out/java`) compile/test/APK
 assemble চলে, কিন্তু native `libtdjni.so` ছাড়া APK ফোনে চলবে না
@@ -63,4 +80,5 @@ assemble চলে, কিন্তু native `libtdjni.so` ছাড়া APK 
 
 ## ফোনে টেস্ট
 
-`docs/PHASE1_TEST.md` checklist অনুসরণ করো।
+`docs/PHASE2_TEST.md` checklist অনুসরণ করো (আগের phase-এর জন্য
+`docs/PHASE1_TEST.md`)।

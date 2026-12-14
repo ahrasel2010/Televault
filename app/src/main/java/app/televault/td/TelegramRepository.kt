@@ -8,10 +8,14 @@ import app.televault.core.Hashing
 import app.televault.core.Redactor
 import app.televault.core.SpeedMeter
 import app.televault.core.FolderInfo
+import app.televault.BuildConfig
+import app.televault.core.PartMeta
 import app.televault.core.Registry
+import app.televault.core.SplitLogic
 import app.televault.core.TransferLogic
 import app.televault.data.ApiCredentials
 import app.televault.data.FileEntity
+import app.televault.data.FilePartEntity
 import app.televault.data.FolderEntity
 import app.televault.data.IndexDb
 import app.televault.data.SecretStore
@@ -25,6 +29,10 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlin.coroutines.resume
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.drinkless.tdlib.Client
@@ -115,6 +123,22 @@ class TelegramRepository(
     private var verifying = false
     private var uploadChatId: Long = 0
     private var currentOnDone: ((Boolean) -> Unit)? = null
+    // Split-upload part currently in flight: caption override + whether
+    // handleSent should index it as a gallery file (parts must not).
+    private var currentCaptionOverride: String? = null
+    private var currentIndexOnSent: Boolean = true
+    // True when a coroutine (Auto Backup / split part) is suspended in
+    // uploadAndAwait: terminal failure must wake it, not wait for a
+    // manual Retry tap that may never come in the background.
+    private var currentAwaited: Boolean = false
+
+    private fun failAwaited() {
+        if (!currentAwaited) return
+        currentAwaited = false
+        val done = currentOnDone
+        currentOnDone = null
+        done?.invoke(false)
+    }
     private val uploadQueue = ArrayDeque<Triple<File, FileMeta, Long>>()
     private var queueProcessing = false
     val dao get() = db.dao()
@@ -159,7 +183,9 @@ class TelegramRepository(
                 _authState.value = mapped
                 when (mapped) {
                     AuthState.WaitTdlibParameters -> sendParameters()
-                    AuthState.Ready -> onReady()
+                    // Async: folder sync/scan must never block the update
+                    // stream (upload progress updates queue behind it).
+                    AuthState.Ready -> scope.launch { onReady() }
                     AuthState.Closed -> onClosed()
                     else -> Unit
                 }
@@ -205,6 +231,7 @@ class TelegramRepository(
                                 retryableUpload = true,
                             )
                         }
+                        failAwaited()
                     }
                 }
             }
@@ -260,7 +287,13 @@ class TelegramRepository(
                 "logged in as ${_me.value?.displayName}, premium=${me.isPremium}",
             )
             findOrCreateTestChat()
-            syncFolders()
+            ensureFoldersLoaded()
+            // Gallery index refresh; Auto Backup does not wait for this
+            // unless the local index is empty (fresh restore).
+            scope.launch {
+                runCatching { ensureFoldersScanned() }
+                    .onFailure { Diagnostics.log("folders", "scan failed: ${it.message}") }
+            }
         } catch (e: Exception) {
             Diagnostics.log("auth", "post-login setup failed: ${e.message}")
         }
@@ -273,6 +306,8 @@ class TelegramRepository(
         client = null
         _me.value = null
         _testChat.value = null
+        foldersLoaded = false
+        foldersScanned = false
         _connection.value = "Not connected"
         Diagnostics.log("auth", "client closed; ready for a fresh login")
     }
@@ -376,7 +411,13 @@ class TelegramRepository(
                 File(context.filesDir, "tdlib-files").deleteRecursively()
                 File(context.cacheDir, "uploads").deleteRecursively()
             }
-            runCatching { dao.clearFiles(); dao.clearFolders() }
+            runCatching {
+                dao.clearFiles(); dao.clearFolders()
+                // Backup state belongs to the old account/session.
+                dao.clearBackupItems(); dao.clearBackupFolders(); dao.clearBackupParts()
+            }
+            foldersLoaded = false
+            foldersScanned = false
             secretStore.clearAll()
             credentials = null
             _authState.value = AuthState.Starting
@@ -468,22 +509,42 @@ class TelegramRepository(
      * [localFile] is an app-cache copy of the picked file; [meta] already contains its hash.
      * Uploads as document (no compression) with metadata caption.
      */
+    /** True while a transfer owns the single upload slot. */
+    fun isTransferBusy(): Boolean = _transfer.value.phase in setOf(
+        TransferPhase.Preparing, TransferPhase.Uploading, TransferPhase.Paused,
+        TransferPhase.RateLimited, TransferPhase.Sending, TransferPhase.Downloading,
+        TransferPhase.Verifying,
+    )
+
     fun startUpload(
         localFile: File,
         meta: FileMeta,
         targetChatId: Long = _testChat.value?.chatId ?: 0,
         onDone: ((Boolean) -> Unit)? = null,
-    ) {
+        captionOverride: String? = null,
+        indexOnSent: Boolean = true,
+        awaited: Boolean = false,
+    ): Boolean {
+        if (isTransferBusy()) {
+            // One transfer at a time (manual queue vs Auto Backup): never
+            // hijack the running upload's state. Caller may retry later.
+            Diagnostics.log("upload", "startUpload rejected: another transfer is active")
+            onDone?.invoke(false)
+            return false
+        }
         if (targetChatId == 0L) {
             _transfer.value = TransferState(
                 phase = TransferPhase.Failed,
                 message = "Folder not ready yet.",
             )
             onDone?.invoke(false)
-            return
+            return false
         }
         uploadChatId = targetChatId
         currentOnDone = onDone
+        currentCaptionOverride = captionOverride
+        currentIndexOnSent = indexOnSent
+        currentAwaited = awaited
         uploadLocalFile = localFile
         uploadMeta = meta
         uploadGeneration++
@@ -502,6 +563,235 @@ class TelegramRepository(
         )
         val generation = uploadGeneration
         scope.launch { preliminaryUpload(targetChatId, generation) }
+        return true
+    }
+
+    enum class UploadOutcome { Success, Failed, Busy, Cancelled }
+
+    /**
+     * Suspends until one file is uploaded and sent (Auto Backup path).
+     * Waits for the single transfer slot instead of fighting a manual
+     * upload. If the calling coroutine is cancelled (WorkManager stopped
+     * the worker), the preliminary upload is paused, not cancelled, so
+     * bytes already on the server are kept for the next run.
+     */
+    suspend fun uploadAndAwait(
+        localFile: File,
+        meta: FileMeta,
+        chatId: Long,
+        captionOverride: String? = null,
+        indexOnSent: Boolean = true,
+    ): UploadOutcome {
+        // Wait for a manual transfer to finish, but not forever: a paused
+        // manual upload must not hold the backup worker (and its
+        // foreground service) hostage. Busy => caller retries later.
+        val waitDeadline = System.currentTimeMillis() + BUSY_WAIT_TIMEOUT_MS
+        while (isTransferBusy()) {
+            if (System.currentTimeMillis() > waitDeadline) return UploadOutcome.Busy
+            delay(2_000)
+        }
+        return suspendCancellableCoroutine { cont ->
+            cont.invokeOnCancellation {
+                if (_transfer.value.phase == TransferPhase.Uploading ||
+                    _transfer.value.phase == TransferPhase.RateLimited
+                ) {
+                    pauseUpload()
+                }
+            }
+            val accepted = startUpload(
+                localFile, meta, chatId,
+                onDone = { success ->
+                    if (cont.isActive) {
+                        cont.resume(
+                            if (success) UploadOutcome.Success else UploadOutcome.Failed,
+                        )
+                    }
+                },
+                captionOverride = captionOverride,
+                indexOnSent = indexOnSent,
+                awaited = true,
+            )
+            if (!accepted && cont.isActive) cont.resume(UploadOutcome.Busy)
+        }
+    }
+
+    /**
+     * Re-sends a file that is already on Telegram (by TDLib file id) into
+     * another folder, without uploading any bytes. Used when Auto Backup
+     * finds the same content in a second source folder: dedup by hash,
+     * but the file still appears in that folder too.
+     */
+    suspend fun sendExistingFileAndAwait(
+        tdFileId: Int,
+        meta: FileMeta,
+        chatId: Long,
+        captionOverride: String? = null,
+        indexOnSent: Boolean = true,
+    ): UploadOutcome {
+        val waitDeadline = System.currentTimeMillis() + BUSY_WAIT_TIMEOUT_MS
+        while (isTransferBusy()) {
+            if (System.currentTimeMillis() > waitDeadline) return UploadOutcome.Busy
+            delay(2_000)
+        }
+        return suspendCancellableCoroutine { cont ->
+            uploadChatId = chatId
+            uploadLocalFile = null
+            uploadMeta = meta
+            uploadFileId = tdFileId
+            currentCaptionOverride = captionOverride
+            currentIndexOnSent = indexOnSent
+            currentAwaited = true
+            uploadGeneration++
+            sendTriggered = true
+            floodAttempts = 0
+            val generation = uploadGeneration
+            currentOnDone = { success ->
+                if (cont.isActive) {
+                    cont.resume(
+                        if (success) UploadOutcome.Success else UploadOutcome.Failed,
+                    )
+                }
+            }
+            _transfer.value = TransferState(
+                phase = TransferPhase.Sending,
+                fileName = meta.name,
+                totalBytes = meta.sizeBytes,
+                doneBytes = meta.sizeBytes,
+                message = "Already on Telegram; adding to this folder…",
+            )
+            scope.launch { sendUploadedMessage(chatId, tdFileId, meta, generation) }
+        }
+    }
+
+    /** Split threshold for this build (see SplitLogic / build.gradle.kts). */
+    val splitThresholdBytes: Long
+        get() = BuildConfig.SPLIT_THRESHOLD_BYTES
+            .takeIf { it >= 1_048_576L } ?: SplitLogic.DEFAULT_THRESHOLD_BYTES
+
+    /**
+     * Uploads a large file part by part into one folder channel.
+     * [alreadyDoneParts] are skipped (resume after kill); [createPartFile]
+     * materialises one part (file + its SHA-256) at a time so storage only
+     * ever holds one part; [onPartDone] persists progress after each part.
+     * Pause/resume works inside the current part via the normal transfer
+     * controls; [shouldStop] is checked between parts for cancel.
+     */
+    suspend fun uploadSplitParts(
+        meta: FileMeta,
+        chatId: Long,
+        alreadyDoneParts: Set<Int>,
+        createPartFile: suspend (SplitLogic.PartPlan) -> Pair<File, String>?,
+        onPartDone: suspend (SplitLogic.PartPlan, Long, String) -> Unit,
+        shouldStop: () -> Boolean = { false },
+        onPartStarted: (SplitLogic.PartPlan, Int) -> Unit = { _, _ -> },
+    ): UploadOutcome {
+        val plan = SplitLogic.plan(meta.sizeBytes, splitThresholdBytes)
+        Diagnostics.log(
+            "upload",
+            "split upload '${meta.name}': ${plan.size} part(s), " +
+                "${alreadyDoneParts.size} already done",
+        )
+        for (part in plan) {
+            if (part.index in alreadyDoneParts) continue
+            if (shouldStop()) return UploadOutcome.Cancelled
+            onPartStarted(part, plan.size)
+            val (partFile, partSha) = createPartFile(part)
+                ?: return UploadOutcome.Failed
+            val partMeta = PartMeta(
+                groupSha256 = meta.sha256,
+                partIndex = part.index,
+                totalParts = plan.size,
+                name = meta.name,
+                totalSizeBytes = meta.sizeBytes,
+                sha256 = meta.sha256,
+                partSha256 = partSha,
+                partSizeBytes = part.length,
+                epochSeconds = meta.epochSeconds,
+                mimeType = meta.mimeType,
+            )
+            val partFileMeta = FileMeta(
+                name = SplitLogic.partFileName(meta.name, part.index, plan.size),
+                sizeBytes = part.length,
+                sha256 = partSha,
+                epochSeconds = meta.epochSeconds,
+                mimeType = meta.mimeType,
+            )
+            when (val outcome = uploadAndAwait(
+                partFile, partFileMeta, chatId,
+                captionOverride = partMeta.encodeCaption(),
+                indexOnSent = false,
+            )) {
+                UploadOutcome.Success -> {
+                    val messageId = _lastUpload.value
+                        ?.takeIf { it.meta.sha256 == partSha }?.messageId ?: 0
+                    onPartDone(part, messageId, partSha)
+                    partFile.delete()
+                }
+                else -> return outcome // part file kept for resume
+            }
+        }
+        // Index the completed group as one gallery item.
+        runCatching { scanFolder(chatId) }
+            .onFailure { Diagnostics.log("upload", "post-split scan failed: ${it.message}") }
+        return UploadOutcome.Success
+    }
+
+    /** Streams one byte-range of [source] into [dest], hashing as it goes. */
+    fun createPartFileFrom(
+        source: File,
+        plan: SplitLogic.PartPlan,
+        dest: File,
+    ): Pair<File, String>? {
+        if (dest.exists() && dest.length() == plan.length) {
+            return dest to Hashing.sha256Hex(dest)
+        }
+        return try {
+            dest.parentFile?.mkdirs()
+            val digest = java.security.MessageDigest.getInstance("SHA-256")
+            source.inputStream().use { ins ->
+                var toSkip = plan.offset
+                while (toSkip > 0) {
+                    val skipped = ins.skip(toSkip)
+                    if (skipped <= 0) {
+                        if (ins.read() < 0) break
+                        toSkip--
+                    } else {
+                        toSkip -= skipped
+                    }
+                }
+                dest.outputStream().use { out ->
+                    val buffer = ByteArray(256 * 1024)
+                    var remaining = plan.length
+                    while (remaining > 0) {
+                        val read = ins.read(buffer, 0, minOf(buffer.size.toLong(), remaining).toInt())
+                        if (read <= 0) break
+                        out.write(buffer, 0, read)
+                        digest.update(buffer, 0, read)
+                        remaining -= read
+                    }
+                    if (remaining > 0) return null
+                }
+            }
+            dest to digest.digest().joinToString("") { "%02x".format(it) }
+        } catch (e: Exception) {
+            Diagnostics.log("upload", "part file creation failed: ${e.message}")
+            null
+        }
+    }
+
+    /** Waits for a usable session; returns the state reached (or last seen). */
+    suspend fun awaitAuthReady(timeoutMs: Long): AuthState {
+        if (_authState.value == AuthState.Ready) return AuthState.Ready
+        return withTimeoutOrNull(timeoutMs) {
+            _authState.first {
+                it == AuthState.Ready ||
+                    it == AuthState.WaitPhoneNumber ||
+                    it is AuthState.WaitCode ||
+                    it is AuthState.WaitPassword ||
+                    it is AuthState.Unsupported ||
+                    it == AuthState.Closed
+            }
+        } ?: _authState.value
     }
 
     private suspend fun preliminaryUpload(chatId: Long, generation: Int) {
@@ -560,6 +850,7 @@ class TelegramRepository(
                     it.copy(phase = TransferPhase.Failed, speedBps = 0,
                         message = "Upload failed: ${e.message}", retryableUpload = true)
                 }
+                failAwaited()
             }
         }
     }
@@ -607,6 +898,7 @@ class TelegramRepository(
                             retryableUpload = true,
                         )
                     }
+                    failAwaited()
                     break
                 }
             }
@@ -692,6 +984,11 @@ class TelegramRepository(
     fun pauseUpload() {
         val fileId = uploadFileId
         if (fileId == 0) return
+        // Only an in-flight upload can pause; pausing between files (or a
+        // finished transfer) would corrupt the visible state.
+        if (_transfer.value.phase != TransferPhase.Uploading &&
+            _transfer.value.phase != TransferPhase.RateLimited
+        ) return
         uploadGeneration++
         watchdogJob?.cancel()
         retryJob?.cancel()
@@ -710,6 +1007,10 @@ class TelegramRepository(
     }
 
     fun resumeUpload() {
+        if (_transfer.value.phase != TransferPhase.Paused &&
+            !(_transfer.value.phase == TransferPhase.Failed &&
+                _transfer.value.retryableUpload)
+        ) return
         val chatId = if (uploadChatId != 0L) uploadChatId else _testChat.value?.chatId ?: return
         uploadGeneration++
         sendTriggered = false
@@ -736,6 +1037,7 @@ class TelegramRepository(
         queueProcessing = false
         val done = currentOnDone
         currentOnDone = null
+        currentAwaited = false
         _transfer.update {
             it.copy(phase = TransferPhase.Cancelled, speedBps = 0, message = "Upload cancelled.")
         }
@@ -754,7 +1056,7 @@ class TelegramRepository(
                 message = "Upload complete, sending message…")
         }
         try {
-            val caption = meta.encodeCaption()
+            val caption = currentCaptionOverride ?: meta.encodeCaption()
             val message = requireClient().send(
                 TdApi.SendMessage(
                     chatId,
@@ -792,6 +1094,7 @@ class TelegramRepository(
                             retryableUpload = true,
                         )
                     }
+                    failAwaited()
                 }
             }
             // If TDLib already marked it sent (fast path), the update may have raced us;
@@ -812,6 +1115,7 @@ class TelegramRepository(
                     it.copy(phase = TransferPhase.Failed,
                         message = "Send failed: ${e.message}", retryableUpload = true)
                 }
+                failAwaited()
             }
         }
     }
@@ -932,7 +1236,7 @@ class TelegramRepository(
                 fileId = doc.document.id,
                 meta = meta,
             )
-            scope.launch {
+            if (currentIndexOnSent) scope.launch {
                 runCatching {
                     dao.upsertFile(
                         FileEntity(
@@ -968,6 +1272,7 @@ class TelegramRepository(
         Diagnostics.log("upload", "message sent, id=${message.id}")
         val done = currentOnDone
         currentOnDone = null
+        currentAwaited = false
         done?.invoke(true)
     }
 
@@ -986,8 +1291,32 @@ class TelegramRepository(
         }
         queueProcessing = true
         val (file, meta, chatId) = next
-        startUpload(file, meta, chatId) { success ->
-            if (success) {
+        scope.launch {
+            val outcome = if (SplitLogic.needsSplit(meta.sizeBytes, splitThresholdBytes)) {
+                // Resume an interrupted manual split: parts already in the
+                // channel (found by rescan) are not uploaded again.
+                runCatching { scanFolder(chatId) }
+                val alreadyDone = dao.fileParts(chatId, meta.sha256)
+                    .map { it.partIndex }.toSet()
+                uploadSplitParts(
+                    meta = meta,
+                    chatId = chatId,
+                    alreadyDoneParts = alreadyDone,
+                    createPartFile = { part ->
+                        withContext(Dispatchers.IO) {
+                            val dir = File(context.cacheDir, "uploads").apply { mkdirs() }
+                            createPartFileFrom(
+                                file, part,
+                                File(dir, "${meta.sha256.take(12)}-part${part.index}"),
+                            )
+                        }
+                    },
+                    onPartDone = { _, _, _ -> },
+                )
+            } else {
+                uploadAndAwait(file, meta, chatId)
+            }
+            if (outcome == UploadOutcome.Success) {
                 processNextInQueue()
             } else {
                 // Stop the queue on failure/cancel; user can re-pick files.
@@ -997,9 +1326,64 @@ class TelegramRepository(
         }
     }
 
+    private val foldersMutex = Mutex()
+    private val folderCreateMutex = Mutex()
+    @Volatile private var foldersLoaded = false
+    @Volatile private var foldersScanned = false
+
     fun refreshFolders() {
-        scope.launch { runCatching { syncFolders() }
+        foldersScanned = false
+        scope.launch { runCatching { ensureFoldersScanned() }
             .onFailure { Diagnostics.log("folders", "sync failed: ${it.message}") } }
+    }
+
+    /** Registry -> Room folder list (no history scan). Safe to call often. */
+    suspend fun ensureFoldersLoaded() {
+        if (foldersLoaded) return
+        foldersMutex.withLock {
+            if (foldersLoaded) return
+            syncFolders(scan = false)
+            foldersLoaded = true
+        }
+    }
+
+    /** Folder list + full history scan into the local index, once per login. */
+    suspend fun ensureFoldersScanned() {
+        ensureFoldersLoaded()
+        if (foldersScanned) return
+        foldersMutex.withLock {
+            if (foldersScanned) return
+            dao.folders().forEach { folder ->
+                runCatching { scanFolder(folder.chatId) }
+                    .onFailure {
+                        Diagnostics.log("folders", "scan ${folder.name} failed: ${it.message}")
+                    }
+            }
+            foldersScanned = true
+        }
+    }
+
+    /**
+     * Returns the folder with [name], creating its private channel if
+     * needed (Auto Backup source folders). Serialized so two runs can
+     * never create duplicate channels for the same name. A folder whose
+     * channel was deleted in Telegram is recreated under the same name.
+     */
+    suspend fun ensureFolder(name: String): FolderEntity {
+        ensureFoldersLoaded()
+        return folderCreateMutex.withLock {
+            val existing = dao.folders().firstOrNull { it.name.equals(name, ignoreCase = true) }
+            if (existing != null) {
+                val chat = runCatching { requireClient().send(TdApi.GetChat(existing.chatId)) }
+                val missing = chat.exceptionOrNull()?.message
+                    ?.contains("Chat not found", ignoreCase = true) == true
+                if (!missing) return@withLock existing
+                Diagnostics.log("folders", "folder '$name' channel gone; recreating")
+                dao.deleteFilesInFolder(existing.chatId)
+                dao.deleteFolder(existing.chatId)
+            }
+            createFolderInternal(name)
+        }
     }
 
     /**
@@ -1007,7 +1391,7 @@ class TelegramRepository(
      * mirrors them into Room, then scans each folder into the local index.
      * This is what makes a fresh login on a new phone restore everything.
      */
-    suspend fun syncFolders() {
+    private suspend fun syncFolders(scan: Boolean) {
         val registryChatId = ensureRegistryChat()
         val fromRegistry = loadRegistryFolders(registryChatId)
         if (fromRegistry != null) {
@@ -1027,9 +1411,13 @@ class TelegramRepository(
             val created = createFolderInternal("My Files")
             folders = listOf(created)
         }
-        folders.forEach { folder ->
-            runCatching { scanFolder(folder.chatId) }
-                .onFailure { Diagnostics.log("folders", "scan ${folder.name} failed: ${it.message}") }
+        if (scan) {
+            folders.forEach { folder ->
+                runCatching { scanFolder(folder.chatId) }
+                    .onFailure {
+                        Diagnostics.log("folders", "scan ${folder.name} failed: ${it.message}")
+                    }
+            }
         }
     }
 
@@ -1168,6 +1556,7 @@ class TelegramRepository(
             runCatching {
                 requireClient().send(TdApi.DeleteChat(chatId))
                 dao.deleteFilesInFolder(chatId)
+                dao.deleteFilePartsInFolder(chatId)
                 dao.deleteFolder(chatId)
                 persistRegistryFromDb()
                 Diagnostics.log("folders", "deleted folder id=$chatId")
@@ -1181,16 +1570,25 @@ class TelegramRepository(
     /** Rebuilds one folder's index by scanning its channel history. */
     suspend fun scanFolder(chatId: Long) {
         val c = requireClient()
-        val existing = dao.filesInFolder(chatId).associateBy { it.messageId }
+        val existing = dao.filesInFolder(chatId)
+        val existingByMessage = existing.associateBy { it.messageId }
+        val existingByHash = existing.filter { it.sha256.isNotBlank() }
+            .associateBy { it.sha256 }
         val found = mutableListOf<FileEntity>()
+        val partMessages = mutableListOf<Triple<PartMeta, TdApi.Message, TdApi.Document>>()
         var fromMessageId = 0L
         while (true) {
             val history = c.send(TdApi.GetChatHistory(chatId, fromMessageId, 0, 100, false))
             if (history.messages.isEmpty()) break
             for (message in history.messages) {
                 val doc = (message.content as? TdApi.MessageDocument) ?: continue
+                val partMeta = PartMeta.decodeCaption(doc.caption?.text)
+                if (partMeta != null) {
+                    partMessages += Triple(partMeta, message, doc.document)
+                    continue
+                }
                 val captionMeta = FileMeta.decodeCaption(doc.caption?.text)
-                val prev = existing[message.id]
+                val prev = existingByMessage[message.id]
                 found.add(
                     FileEntity(
                         chatId = chatId,
@@ -1214,13 +1612,131 @@ class TelegramRepository(
             fromMessageId = lastId
             if (history.messages.size < 2) break
         }
+        // Split groups: many part messages, ONE gallery item. Duplicate
+        // part messages (kill between send and Room update) collapse to
+        // the earliest message per part index.
+        val fileParts = mutableListOf<FilePartEntity>()
+        for ((groupSha, group) in partMessages.groupBy { it.first.groupSha256 }) {
+            val totalParts = group.maxOf { it.first.totalParts }
+            val byIndex = group.groupBy { it.first.partIndex }
+                .mapValues { (_, dupes) -> dupes.minByOrNull { it.second.id }!! }
+            val representative = byIndex[1] ?: byIndex.values.minByOrNull { it.first.partIndex }!!
+            val meta = representative.first
+            val prev = existingByHash[groupSha]
+                ?: existingByMessage[representative.second.id]
+            found.add(
+                FileEntity(
+                    chatId = chatId,
+                    messageId = representative.second.id,
+                    name = meta.name,
+                    sizeBytes = meta.totalSizeBytes,
+                    sha256 = meta.sha256,
+                    mimeType = meta.mimeType,
+                    epochSeconds = meta.epochSeconds,
+                    tdFileId = representative.third.document.id,
+                    thumbTdFileId = 0,
+                    localPath = prev?.localPath,
+                    thumbPath = prev?.thumbPath,
+                    durationSeconds = prev?.durationSeconds ?: 0,
+                    partCount = totalParts,
+                    partsPresent = byIndex.size,
+                ),
+            )
+            byIndex.values.forEach { (partMeta, message, document) ->
+                fileParts += FilePartEntity(
+                    chatId = chatId,
+                    groupSha256 = groupSha,
+                    partIndex = partMeta.partIndex,
+                    totalParts = totalParts,
+                    messageId = message.id,
+                    tdFileId = document.document.id,
+                    partSizeBytes = partMeta.partSizeBytes,
+                    partSha256 = partMeta.partSha256,
+                )
+            }
+            if (byIndex.size < totalParts) {
+                Diagnostics.log(
+                    "folders",
+                    "split group '${meta.name}' incomplete: ${byIndex.size}/$totalParts parts",
+                )
+            }
+        }
         dao.deleteFilesInFolder(chatId)
         if (found.isNotEmpty()) dao.upsertFiles(found)
+        dao.deleteFilePartsInFolder(chatId)
+        if (fileParts.isNotEmpty()) dao.upsertFileParts(fileParts)
         Diagnostics.log("folders", "scanned folder $chatId: ${found.size} file(s)")
+    }
+
+    /**
+     * Downloads a split file: every part, joined in order, original
+     * SHA-256 verified. Returns null (and deletes the joined file) on
+     * any mismatch or missing part — never a corrupt "original".
+     */
+    private suspend fun downloadSplitToLocal(entity: FileEntity): String? {
+        entity.localPath?.let {
+            if (File(it).exists() && File(it).length() == entity.sizeBytes) return it
+        }
+        val parts = dao.fileParts(entity.chatId, entity.sha256)
+            .distinctBy { it.partIndex }
+            .sortedBy { it.partIndex }
+        if (parts.size < entity.partCount) {
+            Diagnostics.log(
+                "download",
+                "split file '${entity.name}' incomplete: ${parts.size}/${entity.partCount} parts",
+            )
+            return null
+        }
+        val needed = entity.sizeBytes + (parts.maxOfOrNull { it.partSizeBytes } ?: 0)
+        if (context.filesDir.usableSpace < needed) {
+            Diagnostics.log(
+                "download",
+                "not enough storage to restore '${entity.name}': " +
+                    "need ~$needed bytes free",
+            )
+            return null
+        }
+        val partFiles = ArrayList<File>()
+        for (part in parts) {
+            val file = requireClient().send(
+                TdApi.DownloadFile(part.tdFileId, 16, 0, 0, true),
+            )
+            val path = file.local?.path
+            if (path.isNullOrEmpty() || file.local?.isDownloadingCompleted != true) {
+                Diagnostics.log("download", "part ${part.partIndex} download incomplete")
+                return null
+            }
+            partFiles += File(path)
+        }
+        val safeName = entity.name.replace(Regex("[^A-Za-z0-9._-]"), "_").take(100)
+            .ifBlank { "file" }
+        val output = File(
+            File(context.filesDir, "downloads").apply { mkdirs() },
+            "${entity.sha256.take(12)}-$safeName",
+        )
+        val ok = withContext(Dispatchers.IO) {
+            SplitLogic.joinAndVerify(partFiles, output, entity.sha256)
+        }
+        // Part copies are TDLib-managed; delete them either way so a
+        // retry re-downloads fresh and storage is not held twice.
+        parts.forEach { part ->
+            runCatching { requireClient().send(TdApi.DeleteFile(part.tdFileId)) }
+        }
+        if (!ok) {
+            Diagnostics.log(
+                "download",
+                "split join SHA-256 MISMATCH for '${entity.name}'; joined file deleted",
+            )
+            return null
+        }
+        dao.setLocalPath(entity.chatId, entity.messageId, output.absolutePath)
+        Diagnostics.log("download", "split file restored and verified: '${entity.name}'")
+        return output.absolutePath
     }
 
     /** Downloads a file (or its thumbnail) and returns the local path. */
     suspend fun downloadToLocal(entity: FileEntity, thumbnail: Boolean = false): String? {
+        if (!thumbnail && entity.partCount > 1) return downloadSplitToLocal(entity)
         val fileId = if (thumbnail) entity.thumbTdFileId else entity.tdFileId
         if (fileId == 0) return null
         val existingPath = if (thumbnail) entity.thumbPath else entity.localPath
@@ -1239,7 +1755,8 @@ class TelegramRepository(
 
     companion object {
         const val TEST_CHANNEL_TITLE = "TeleVault: Phase0 Test"
-        const val APP_VERSION = "0.0.1-phase0"
+        const val APP_VERSION = "0.2.0-phase2"
         const val SEND_TIMEOUT_MS = 300_000L
+        const val BUSY_WAIT_TIMEOUT_MS = 30 * 60_000L
     }
 }

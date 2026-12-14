@@ -492,7 +492,20 @@ private fun MainScreen(viewModel: AppViewModel) {
     var tab by remember { mutableStateOf(0) }
     val transfer by viewModel.repository.transfer.collectAsState()
 
+    val notice by viewModel.notice.collectAsState()
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        if (notice != null) {
+            Card(modifier = Modifier.fillMaxWidth()) {
+                Row(
+                    Modifier.padding(12.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(notice!!, modifier = Modifier.weight(1f))
+                    TextButton(onClick = { viewModel.clearNotice() }) { Text("OK") }
+                }
+            }
+        }
         if (transfer.phase != TransferPhase.Idle) {
             TransferCard(viewModel)
         }
@@ -512,6 +525,8 @@ private fun MainScreen(viewModel: AppViewModel) {
 @Composable
 private fun TransferCard(viewModel: AppViewModel) {
     val transfer by viewModel.repository.transfer.collectAsState()
+    val backupProgress by viewModel.backupProgress.collectAsState()
+    val backupRunning = backupProgress.running
     Card(modifier = Modifier.fillMaxWidth()) {
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Text(
@@ -531,21 +546,47 @@ private fun TransferCard(viewModel: AppViewModel) {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 when (transfer.phase) {
                     TransferPhase.Uploading -> {
-                        OutlinedButton(onClick = { viewModel.repository.pauseUpload() }) {
-                            Text("Pause")
-                        }
-                        OutlinedButton(onClick = { viewModel.repository.cancelUpload() }) {
-                            Text("Cancel")
-                        }
+                        OutlinedButton(
+                            onClick = {
+                                if (backupRunning) {
+                                    viewModel.pauseBackup()
+                                } else {
+                                    viewModel.repository.pauseUpload()
+                                }
+                            },
+                        ) { Text("Pause") }
+                        OutlinedButton(
+                            onClick = {
+                                if (backupRunning) {
+                                    viewModel.cancelBackup()
+                                } else {
+                                    viewModel.repository.cancelUpload()
+                                }
+                            },
+                        ) { Text("Cancel") }
                     }
                     TransferPhase.RateLimited -> {
-                        OutlinedButton(onClick = { viewModel.repository.cancelUpload() }) {
-                            Text("Cancel")
-                        }
+                        OutlinedButton(
+                            onClick = {
+                                if (backupRunning) {
+                                    viewModel.cancelBackup()
+                                } else {
+                                    viewModel.repository.cancelUpload()
+                                }
+                            },
+                        ) { Text("Cancel") }
                     }
                     TransferPhase.Paused, TransferPhase.Failed -> {
                         if (transfer.phase == TransferPhase.Paused || transfer.retryableUpload) {
-                            Button(onClick = { viewModel.repository.resumeUpload() }) {
+                            Button(
+                                onClick = {
+                                    if (backupRunning) {
+                                        viewModel.resumeBackup()
+                                    } else {
+                                        viewModel.repository.resumeUpload()
+                                    }
+                                },
+                            ) {
                                 Text(
                                     if (transfer.phase == TransferPhase.Paused) {
                                         "Resume"
@@ -555,9 +596,15 @@ private fun TransferCard(viewModel: AppViewModel) {
                                 )
                             }
                         }
-                        OutlinedButton(onClick = { viewModel.repository.cancelUpload() }) {
-                            Text("Cancel")
-                        }
+                        OutlinedButton(
+                            onClick = {
+                                if (backupRunning) {
+                                    viewModel.cancelBackup()
+                                } else {
+                                    viewModel.repository.cancelUpload()
+                                }
+                            },
+                        ) { Text("Cancel") }
                     }
                     else -> Unit
                 }
@@ -744,6 +791,9 @@ private fun GalleryCell(viewModel: AppViewModel, file: FileEntity, onClick: () -
             Text(
                 buildString {
                     append(formatBytes(file.sizeBytes))
+                    if (file.partCount > 1) {
+                        append(" • ${file.partsPresent}/${file.partCount} parts")
+                    }
                     if (kind == MediaKind.Video && file.durationSeconds > 0) {
                         append(" • ")
                         append(formatDuration(file.durationSeconds))
@@ -776,7 +826,13 @@ private fun FileDetailDialog(viewModel: AppViewModel, file: FileEntity, onClose:
             val path = runCatching { viewModel.ensureDownloaded(file) }.getOrNull()
             downloading = false
             if (path == null) {
-                error = "Download failed. Check connection and try again."
+                error = if (file.partCount > 1) {
+                    "Download/join failed (missing part, storage, or hash " +
+                        "mismatch). Nothing corrupt was saved; check " +
+                        "connection/storage and try again."
+                } else {
+                    "Download failed. Check connection and try again."
+                }
             } else {
                 localPath = path
                 if (thenOpen) openExternally(context, path, file.mimeType)
@@ -832,9 +888,28 @@ private fun FileDetailDialog(viewModel: AppViewModel, file: FileEntity, onClose:
                     }
                     downloading -> {
                         LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-                        Text("Downloading from Telegram…")
+                        Text(
+                            if (file.partCount > 1) {
+                                "Downloading all ${file.partCount} parts and joining " +
+                                    "them into the original file…"
+                            } else {
+                                "Downloading from Telegram…"
+                            },
+                        )
                     }
-                    else -> Text("Not downloaded on this phone yet.")
+                    else -> Text(
+                        when {
+                            file.partCount > 1 && file.partsPresent < file.partCount ->
+                                "Large file stored in parts: ${file.partsPresent} of " +
+                                    "${file.partCount} parts uploaded so far. Backup " +
+                                    "will finish the rest; download is possible after that."
+                            file.partCount > 1 ->
+                                "Large file stored in ${file.partCount} parts. " +
+                                    "Download joins them into the exact original " +
+                                    "file first, then it plays/opens."
+                            else -> "Not downloaded on this phone yet."
+                        },
+                    )
                 }
                 if (error != null) {
                     Text(error!!, color = MaterialTheme.colorScheme.error)
@@ -1027,6 +1102,8 @@ private fun SettingsScreen(viewModel: AppViewModel) {
                 )
             }
         }
+
+        AutoBackupCard(viewModel)
 
         Card(modifier = Modifier.fillMaxWidth()) {
             Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {

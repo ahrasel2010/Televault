@@ -6,15 +6,27 @@ import android.net.Uri
 import android.provider.OpenableColumns
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
-import app.televault.BuildConfig
+import app.televault.backup.BackupPermissions
+import app.televault.backup.BackupProgress
+import app.televault.backup.BackupProgressState
+import app.televault.backup.BackupScheduler
+import app.televault.backup.MediaAccess
+import app.televault.core.BackupLogic
+import app.televault.core.BackupNetwork
+import app.televault.core.BackupSchedule
 import app.televault.core.Diagnostics
 import app.televault.core.FileMeta
 import app.televault.core.Hashing
 import app.televault.data.ApiCredentials
+import app.televault.data.BackupCounts
+import app.televault.data.BackupSettings
+import app.televault.data.BackupSettingsStore
+import app.televault.data.CredentialResolver
 import app.televault.data.FileEntity
 import app.televault.data.FolderEntity
 import app.televault.data.IndexDb
 import app.televault.data.SecretStore
+import app.televault.td.RepositoryProvider
 import app.televault.td.TelegramRepository
 import app.televault.td.TransferPhase
 import app.televault.td.TransferState
@@ -29,33 +41,19 @@ import kotlinx.coroutines.withContext
 import java.io.File
 
 /** Where the active Telegram API credentials came from. */
-enum class ApiSource { Embedded, Own, None }
+typealias ApiSource = app.televault.data.ApiSource
 
 class AppViewModel(app: Application) : AndroidViewModel(app) {
     private val secretStore = SecretStore(app)
     private val db = IndexDb.get(app)
-    val repository = TelegramRepository(app, secretStore, viewModelScope, db)
 
-    private val embeddedCredentials: ApiCredentials? =
-        if (BuildConfig.EMBEDDED_API_ID > 0 &&
-            ApiCredentials.validate(
-                BuildConfig.EMBEDDED_API_ID.toString(), BuildConfig.EMBEDDED_API_HASH,
-            ) == null
-        ) {
-            ApiCredentials(BuildConfig.EMBEDDED_API_ID, BuildConfig.EMBEDDED_API_HASH.lowercase())
-        } else {
-            null
-        }
+    // Shared with the Auto Backup worker: one TDLib client per process.
+    val repository: TelegramRepository = RepositoryProvider.get(app)
 
-    private fun resolveCredentials(): Pair<ApiCredentials?, ApiSource> {
-        val own = secretStore.loadCredentials()
-        return when {
-            secretStore.useOwnApi && own != null -> own to ApiSource.Own
-            embeddedCredentials != null -> embeddedCredentials to ApiSource.Embedded
-            own != null -> own to ApiSource.Own
-            else -> null to ApiSource.None
-        }
-    }
+    private val embeddedCredentials: ApiCredentials? = CredentialResolver.embedded
+
+    private fun resolveCredentials(): Pair<ApiCredentials?, ApiSource> =
+        CredentialResolver.resolve(secretStore)
 
     private val _apiSource = MutableStateFlow(resolveCredentials().second)
     val apiSource: StateFlow<ApiSource> = _apiSource.asStateFlow()
@@ -75,7 +73,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
     init {
-        Diagnostics.log("app", "TeleVault Phase 1 started (api source=${_apiSource.value})")
+        Diagnostics.log("app", "TeleVault Phase 2 started (api source=${_apiSource.value})")
         resolveCredentials().first?.let { repository.start(it) }
     }
 
@@ -144,9 +142,22 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    private val _notice = MutableStateFlow<String?>(null)
+    val notice: StateFlow<String?> = _notice.asStateFlow()
+
+    fun clearNotice() {
+        _notice.value = null
+    }
+
     /** Copies picked files into app cache (streaming), hashes, queues upload. */
     fun onFilesPicked(uris: List<Uri>, folderChatId: Long) {
         if (_preparing.value || uris.isEmpty()) return
+        if (BackupProgress.state.value.running || repository.isTransferBusy()) {
+            _notice.value =
+                "Another upload is running (Auto Backup or manual). " +
+                    "Wait for it, or pause/cancel it in Settings, then pick files again."
+            return
+        }
         _preparing.value = true
         viewModelScope.launch {
             try {
@@ -155,15 +166,34 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 }
                 if (prepared.isEmpty()) {
                     Diagnostics.log("upload", "could not read picked files")
+                    _notice.value = "Could not read the picked file(s)."
                     return@launch
                 }
-                prepared.forEach { (_, meta) ->
+                // Dedup by SHA-256 against everything already on Telegram
+                // (manual uploads and Auto Backup share the index), and
+                // within the picked batch itself.
+                val seenHashes = HashSet<String>()
+                val fresh = ArrayList<Pair<File, FileMeta>>()
+                var duplicates = 0
+                for ((file, meta) in prepared) {
                     Diagnostics.log(
                         "upload",
                         "picked '${meta.name}' size=${meta.sizeBytes} sha256=${meta.sha256.take(16)}…",
                     )
+                    if (!seenHashes.add(meta.sha256) ||
+                        db.dao().countByHash(meta.sha256) > 0
+                    ) {
+                        duplicates++
+                        file.delete()
+                    } else {
+                        fresh += file to meta
+                    }
                 }
-                repository.enqueueUploads(prepared, folderChatId)
+                if (duplicates > 0) {
+                    _notice.value =
+                        "$duplicates file(s) skipped: already on Telegram (same content)."
+                }
+                if (fresh.isNotEmpty()) repository.enqueueUploads(fresh, folderChatId)
             } finally {
                 _preparing.value = false
             }
@@ -235,6 +265,85 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             entity.localPath?.let { if (File(it).exists()) return it }
         }
         return null
+    }
+
+    // ---- Auto Backup (Phase 2) ----
+
+    private val backupSettingsStore = BackupSettingsStore.get(app)
+    val backupSettings: StateFlow<BackupSettings> = backupSettingsStore.settings
+    val backupProgress: StateFlow<BackupProgressState> = BackupProgress.state
+    val backupCounts: StateFlow<BackupCounts> = db.dao().backupCountsFlow()
+        .stateIn(viewModelScope, SharingStarted.Eagerly, BackupCounts())
+
+    fun refreshBackupSettings() {
+        backupSettingsStore.refresh()
+    }
+
+    fun setBackupEnabled(enabled: Boolean) {
+        val settings = backupSettingsStore.update { it.copy(enabled = enabled) }
+        if (enabled) {
+            BackupScheduler.apply(getApplication(), settings, resetTimer = true)
+        } else {
+            BackupScheduler.cancelAll(getApplication())
+            if (BackupProgress.state.value.running) repository.cancelUpload()
+        }
+    }
+
+    fun setBackupSchedule(schedule: BackupSchedule) {
+        val settings = backupSettingsStore.update { it.copy(schedule = schedule) }
+        if (settings.enabled) {
+            BackupScheduler.apply(getApplication(), settings, resetTimer = true)
+        }
+    }
+
+    fun setBackupNetwork(network: BackupNetwork) {
+        val settings = backupSettingsStore.update { it.copy(network = network) }
+        if (settings.enabled) {
+            BackupScheduler.apply(getApplication(), settings, resetTimer = true)
+        }
+    }
+
+    fun setBackupChargingOnly(chargingOnly: Boolean) {
+        val settings = backupSettingsStore.update { it.copy(chargingOnly = chargingOnly) }
+        if (settings.enabled) {
+            BackupScheduler.apply(getApplication(), settings, resetTimer = true)
+        }
+    }
+
+    fun backUpNow() {
+        val context = getApplication<Application>()
+        if (BackupPermissions.mediaAccess(context) == MediaAccess.None) {
+            _notice.value =
+                "Grant photo/video permission first (Settings > Auto Backup), " +
+                    "then tap Back up now."
+            return
+        }
+        val settings = backupSettingsStore.refresh()
+        val (isWifi, isMobile) = BackupScheduler.currentTransports(context)
+        if (!BackupLogic.networkAllowed(settings.network, isWifi, isMobile)) {
+            _notice.value =
+                "Backup is set to ${settings.network.label.lowercase()}; it will " +
+                    "start automatically when that network is available."
+        }
+        BackupScheduler.backUpNow(context, manual = true)
+    }
+
+    fun pauseBackup() {
+        BackupProgress.pauseRequested.set(true)
+        BackupProgress.update { it.copy(paused = true) }
+        repository.pauseUpload()
+    }
+
+    fun resumeBackup() {
+        BackupProgress.pauseRequested.set(false)
+        BackupProgress.update { it.copy(paused = false) }
+        repository.resumeUpload()
+    }
+
+    fun cancelBackup() {
+        BackupProgress.cancelRequested.set(true)
+        BackupProgress.pauseRequested.set(false)
+        repository.cancelUpload()
     }
 
     val transfer: StateFlow<TransferState> get() = repository.transfer

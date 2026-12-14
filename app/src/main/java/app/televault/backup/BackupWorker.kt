@@ -1,0 +1,1026 @@
+package app.televault.backup
+
+import android.content.Context
+import android.content.pm.ServiceInfo
+import android.net.Uri
+import android.os.Build
+import androidx.work.CoroutineWorker
+import androidx.work.ForegroundInfo
+import androidx.work.WorkerParameters
+import app.televault.core.BackupLogic
+import app.televault.core.Diagnostics
+import app.televault.core.FileMeta
+import app.televault.core.SplitLogic
+import app.televault.data.BackupFolderEntity
+import app.televault.data.BackupItemEntity
+import app.televault.data.BackupItemState
+import app.televault.data.BackupPartEntity
+import app.televault.data.BackupSettingsStore
+import app.televault.data.CredentialResolver
+import app.televault.data.IndexDb
+import app.televault.data.SecretStore
+import app.televault.td.AuthState
+import app.televault.td.RepositoryProvider
+import app.televault.td.TelegramRepository
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.security.MessageDigest
+
+/**
+ * One Auto Backup run: scan MediaStore -> merge into Room -> upload the
+ * pending queue one file at a time into per-source-folder channels.
+ *
+ * Durability: queue state is in Room, upload bytes resume through TDLib's
+ * preliminary upload, and WorkManager reschedules after app kill / phone
+ * restart. A run that cannot proceed (no permission, not logged in, wrong
+ * network) stops safely and is retried at the next window — never crashes,
+ * never uploads on a network the user did not choose.
+ */
+class BackupWorker(
+    appContext: Context,
+    params: WorkerParameters,
+) : CoroutineWorker(appContext, params) {
+
+    @Volatile private var currentPartName: String = ""
+    @Volatile private var currentBaseBytes: Long = 0
+
+    private val manual: Boolean
+        get() = inputData.getBoolean(BackupScheduler.INPUT_MANUAL, false)
+
+    override suspend fun getForegroundInfo(): ForegroundInfo =
+        foregroundInfo(BackupProgress.state.value)
+
+    private fun foregroundInfo(state: BackupProgressState): ForegroundInfo {
+        val notification = BackupNotifications.progressNotification(applicationContext, state)
+        return if (Build.VERSION.SDK_INT >= 29) {
+            ForegroundInfo(
+                BackupNotifications.PROGRESS_NOTIFICATION_ID,
+                notification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
+            )
+        } else {
+            ForegroundInfo(BackupNotifications.PROGRESS_NOTIFICATION_ID, notification)
+        }
+    }
+
+    override suspend fun doWork(): Result {
+        if (!BackupProgress.tryAcquireRun()) {
+            Diagnostics.log("backup", "another backup run is active; skipping this one")
+            return Result.success()
+        }
+        val settingsStore = BackupSettingsStore.get(applicationContext)
+        val settings = settingsStore.refresh()
+        if (!settings.enabled && !manual) {
+            BackupProgress.releaseRun()
+            return Result.success()
+        }
+        BackupProgress.cancelRequested.set(false)
+        BackupProgress.pauseRequested.set(false)
+        BackupProgress.update {
+            BackupProgressState(running = true, message = "Preparing backup…")
+        }
+        try {
+            return runBackup(settingsStore)
+        } catch (e: CancellationException) {
+            // Constraints lost (Wi-Fi/charging gone) or work cancelled:
+            // pause the TDLib upload so it does not keep using the wrong
+            // network. Only if the running transfer is this backup's file,
+            // never a manual upload. State stays in Room for the next run.
+            val progress = BackupProgress.state.value
+            if (progress.currentFileName.isNotBlank()) {
+                val repository = RepositoryProvider.get(applicationContext)
+                val transferName = repository.transfer.value.fileName
+                if (transferName == progress.currentFileName ||
+                    transferName == currentPartName
+                ) {
+                    repository.pauseUpload()
+                }
+            }
+            Diagnostics.log("backup", "run cancelled; upload paused, state kept in Room")
+            throw e
+        } catch (e: Exception) {
+            Diagnostics.log("backup", "run failed: ${e.message}")
+            return Result.retry()
+        } finally {
+            BackupProgress.update { it.copy(running = false, paused = false) }
+            BackupNotifications.clearProgress(applicationContext)
+            BackupProgress.releaseRun()
+        }
+    }
+
+    private suspend fun runBackup(settingsStore: BackupSettingsStore): Result {
+        val context = applicationContext
+        val settings = settingsStore.refresh()
+
+        // Foreground service for long uploads; if Android refuses (started
+        // from background without exemption), continue with a plain
+        // progress notification instead of failing the backup.
+        runCatching { setForeground(foregroundInfo(BackupProgress.state.value)) }
+            .onFailure {
+                Diagnostics.log("backup", "setForeground refused: ${it.message}")
+                BackupNotifications.showProgress(context, BackupProgress.state.value)
+            }
+
+        if (BackupPermissions.mediaAccess(context) == MediaAccess.None) {
+            val summary = "Backup waiting: photo/video permission not granted."
+            Diagnostics.log("backup", summary)
+            settingsStore.update { it.copy(lastRunSummary = summary) }
+            if (manual) BackupNotifications.showDone(context, summary)
+            return Result.success()
+        }
+
+        val (isWifi, isMobile) = BackupScheduler.currentTransports(context)
+        if (!BackupLogic.networkAllowed(settings.network, isWifi, isMobile)) {
+            Diagnostics.log(
+                "backup",
+                "network does not match ${settings.network.label} " +
+                    "(wifi=$isWifi mobile=$isMobile); waiting",
+            )
+            BackupProgress.update {
+                it.copy(message = "Waiting for ${settings.network.label.lowercase()}…")
+            }
+            return Result.retry()
+        }
+
+        val secretStore = SecretStore(context)
+        val (credentials, _) = CredentialResolver.resolve(secretStore)
+        if (credentials == null) {
+            val summary = "Backup waiting: finish TeleVault setup first."
+            settingsStore.update { it.copy(lastRunSummary = summary) }
+            return Result.success()
+        }
+        val repository = RepositoryProvider.get(context)
+        repository.start(credentials)
+        when (val auth = repository.awaitAuthReady(AUTH_WAIT_MS)) {
+            AuthState.Ready -> Unit
+            AuthState.Starting, AuthState.WaitTdlibParameters -> {
+                Diagnostics.log("backup", "TDLib not ready yet; retrying later")
+                return Result.retry()
+            }
+            else -> {
+                // Logged out / needs OTP etc.: stop safely, no retry loop.
+                val summary = "Backup waiting: log in to TeleVault to resume backup."
+                Diagnostics.log("backup", "$summary (auth=$auth)")
+                settingsStore.update { it.copy(lastRunSummary = summary) }
+                if (manual) BackupNotifications.showDone(context, summary)
+                return Result.success()
+            }
+        }
+
+        val db = IndexDb.get(context)
+        val dao = db.dao()
+        repository.ensureFoldersLoaded()
+        if (dao.fileCount() == 0) {
+            // Fresh install/restore: rebuild the hash index from Telegram
+            // first, or already-backed-up files would upload again.
+            runCatching { repository.ensureFoldersScanned() }
+                .onFailure { Diagnostics.log("backup", "index scan failed: ${it.message}") }
+        }
+        // A previous run may have been killed mid-file.
+        dao.resetUploadingBackupItems()
+        if (manual) {
+            // Manual run retries even items that exhausted auto-retries.
+            val exhausted = dao.backupQueue().filter { it.attempts >= MAX_AUTO_ATTEMPTS }
+            if (exhausted.isNotEmpty()) {
+                dao.upsertBackupItems(
+                    exhausted.map { it.copy(attempts = 0, updatedAtMs = System.currentTimeMillis()) },
+                )
+            }
+        }
+
+        BackupProgress.update { it.copy(message = "Scanning photos and videos…") }
+        val scanned = withContext(Dispatchers.IO) { MediaScanner.scan(context) }
+        mergeScan(dao, scanned)
+
+        val queue = dao.backupQueue().filter { it.attempts < MAX_AUTO_ATTEMPTS }
+        BackupProgress.update {
+            it.copy(
+                totalToDo = queue.size,
+                finishedThisRun = 0,
+                message = if (queue.isEmpty()) "Everything is backed up." else "Backing up…",
+            )
+        }
+        Diagnostics.log("backup", "run started: ${queue.size} item(s) to do (manual=$manual)")
+
+        var uploaded = 0
+        var duplicates = 0
+        var failed = 0
+        var retryableFailure = false
+        var stoppedForNetwork = false
+        var cancelled = false
+
+        coroutineScope {
+            val progressJob = launch { collectTransferProgress(repository) }
+            try {
+                for (item in queue) {
+                    if (BackupProgress.cancelRequested.get()) {
+                        cancelled = true
+                        break
+                    }
+                    while (BackupProgress.pauseRequested.get() &&
+                        !BackupProgress.cancelRequested.get()
+                    ) {
+                        BackupProgress.update { it.copy(paused = true, message = "Paused") }
+                        BackupNotifications.showProgress(context, BackupProgress.state.value)
+                        delay(1_000)
+                    }
+                    if (BackupProgress.cancelRequested.get()) {
+                        cancelled = true
+                        break
+                    }
+                    BackupProgress.update { it.copy(paused = false) }
+
+                    // Re-read settings: user may change network/enabled mid-run.
+                    val freshSettings = settingsStore.refresh()
+                    if (!freshSettings.enabled && !manual) {
+                        cancelled = true
+                        break
+                    }
+                    val (wifiNow, mobileNow) = BackupScheduler.currentTransports(context)
+                    if (!BackupLogic.networkAllowed(freshSettings.network, wifiNow, mobileNow)) {
+                        Diagnostics.log("backup", "network changed mid-run; pausing run")
+                        stoppedForNetwork = true
+                        break
+                    }
+
+                    when (processItem(repository, dao, item)) {
+                        ItemOutcome.Uploaded -> uploaded++
+                        ItemOutcome.Duplicate -> duplicates++
+                        ItemOutcome.FailedRetryable -> {
+                            failed++
+                            retryableFailure = true
+                        }
+                        ItemOutcome.FailedPermanent -> failed++
+                        ItemOutcome.Busy -> {
+                            retryableFailure = true
+                            break
+                        }
+                        ItemOutcome.Cancelled -> {
+                            cancelled = true
+                            break
+                        }
+                    }
+                    BackupProgress.update {
+                        it.copy(finishedThisRun = it.finishedThisRun + 1)
+                    }
+                    BackupNotifications.showProgress(context, BackupProgress.state.value)
+                }
+            } finally {
+                progressJob.cancel()
+            }
+        }
+
+        trimCache(context)
+        val summary = buildString {
+            append("Backed up $uploaded new")
+            if (duplicates > 0) append(", $duplicates already on Telegram")
+            if (failed > 0) append(", $failed failed (will retry)")
+            append(".")
+            if (cancelled) append(" Stopped by user.")
+            if (stoppedForNetwork) append(" Waiting for ${settings.network.label.lowercase()}.")
+        }
+        Diagnostics.log("backup", "run finished: $summary")
+        if (!cancelled && !stoppedForNetwork) {
+            settingsStore.recordRunFinished(summary)
+        } else {
+            settingsStore.update { it.copy(lastRunSummary = summary) }
+        }
+        BackupProgress.update { it.copy(message = summary, currentFileName = "") }
+        if (manual || uploaded > 0 || failed > 0) {
+            BackupNotifications.showDone(context, summary)
+        }
+        return if (retryableFailure || stoppedForNetwork) Result.retry() else Result.success()
+    }
+
+    /** Mirrors repository transfer bytes into backup progress + notification. */
+    private suspend fun collectTransferProgress(repository: TelegramRepository) {
+        var lastNotifyMs = 0L
+        repository.transfer.collect { transfer ->
+            val progress = BackupProgress.state.value
+            if (!progress.running || progress.currentFileName.isBlank()) return@collect
+            if (transfer.fileName != progress.currentFileName &&
+                transfer.fileName != currentPartName
+            ) return@collect
+            BackupProgress.update {
+                it.copy(
+                    // Whole-file progress even when uploading part by part.
+                    currentFileBytesDone = minOf(
+                        currentBaseBytes + transfer.doneBytes,
+                        it.currentFileBytesTotal.coerceAtLeast(transfer.totalBytes),
+                    ),
+                    message = transfer.message,
+                )
+            }
+            val now = System.currentTimeMillis()
+            if (now - lastNotifyMs >= 2_000) {
+                lastNotifyMs = now
+                BackupNotifications.showProgress(
+                    applicationContext, BackupProgress.state.value,
+                )
+            }
+        }
+    }
+
+    private suspend fun mergeScan(
+        dao: app.televault.data.IndexDao,
+        scanned: List<ScannedMedia>,
+    ) {
+        val existing = dao.backupItems().associateBy { it.mediaKey }
+        val mappings = dao.backupFolders().associateBy { it.folderKey }.toMutableMap()
+        val now = System.currentTimeMillis()
+        val upserts = ArrayList<BackupItemEntity>(scanned.size)
+        for (media in scanned) {
+            val mapping = mappings[media.folderKey] ?: run {
+                val desired = BackupLogic.folderNameFor(media.bucketName, media.kind)
+                val name = BackupLogic.disambiguateFolderName(
+                    desired, mappings.values.map { it.folderName },
+                )
+                BackupFolderEntity(
+                    folderKey = media.folderKey,
+                    bucketId = media.bucketId,
+                    bucketName = media.bucketName,
+                    kind = media.kind.name,
+                    folderName = name,
+                ).also {
+                    mappings[media.folderKey] = it
+                    dao.upsertBackupFolder(it)
+                }
+            }
+            val prev = existing[media.mediaKey]
+            val unchanged = prev != null && BackupLogic.decideBeforeHash(
+                previouslyDone = prev.state == BackupItemState.DONE,
+                previousSizeBytes = prev.sizeBytes,
+                previousDateModifiedSeconds = prev.dateModifiedSeconds,
+                currentSizeBytes = media.sizeBytes,
+                currentDateModifiedSeconds = media.dateModifiedSeconds,
+            ) == BackupLogic.DedupDecision.SkipUnchanged
+            val sameContent = prev != null &&
+                prev.sizeBytes == media.sizeBytes &&
+                prev.dateModifiedSeconds == media.dateModifiedSeconds
+            upserts += when {
+                unchanged -> prev!!.copy(
+                    uri = media.uri.toString(),
+                    displayName = media.displayName,
+                    updatedAtMs = now,
+                )
+                sameContent -> prev!!.copy(
+                    uri = media.uri.toString(),
+                    displayName = media.displayName,
+                    mimeType = media.mimeType,
+                    bucketId = media.bucketId,
+                    bucketName = media.bucketName,
+                    folderName = mapping.folderName,
+                    folderChatId = if (prev.folderName == mapping.folderName) {
+                        prev.folderChatId
+                    } else {
+                        0
+                    },
+                    state = if (prev.state == BackupItemState.DONE) {
+                        // Done but decideBeforeHash said changed (size 0 edge):
+                        // re-verify by hash rather than trusting it.
+                        BackupItemState.PENDING
+                    } else {
+                        prev.state
+                    },
+                    updatedAtMs = now,
+                )
+                else -> BackupItemEntity(
+                    mediaKey = media.mediaKey,
+                    mediaId = media.mediaId,
+                    volume = media.volume,
+                    uri = media.uri.toString(),
+                    displayName = media.displayName,
+                    mimeType = media.mimeType,
+                    sizeBytes = media.sizeBytes,
+                    dateModifiedSeconds = media.dateModifiedSeconds,
+                    dateTakenMs = media.dateTakenMs,
+                    bucketId = media.bucketId,
+                    bucketName = media.bucketName,
+                    kind = media.kind.name,
+                    folderName = mapping.folderName,
+                    updatedAtMs = now,
+                )
+            }
+        }
+        // Content changed under the same MediaStore id: old split parts
+        // belong to the old content and must not be skipped as "done".
+        for (media in scanned) {
+            val prev = existing[media.mediaKey]
+            if (prev != null &&
+                (prev.sizeBytes != media.sizeBytes ||
+                    prev.dateModifiedSeconds != media.dateModifiedSeconds)
+            ) {
+                dao.deleteBackupParts(media.mediaKey)
+            }
+        }
+        upserts.chunked(500).forEach { dao.upsertBackupItems(it) }
+    }
+
+    private enum class ItemOutcome {
+        Uploaded, Duplicate, FailedRetryable, FailedPermanent, Busy, Cancelled,
+    }
+
+    private suspend fun processItem(
+        repository: TelegramRepository,
+        dao: app.televault.data.IndexDao,
+        item: BackupItemEntity,
+    ): ItemOutcome {
+        val context = applicationContext
+        BackupProgress.update {
+            it.copy(
+                currentFileName = item.displayName,
+                currentFileBytesDone = 0,
+                currentFileBytesTotal = item.sizeBytes,
+                message = "Preparing ${item.displayName}",
+            )
+        }
+        // Files over Telegram's per-file limit are split into parts
+        // (SplitLogic); there is no practical size cap in this phase.
+
+        var current = item.copy(
+            state = BackupItemState.UPLOADING,
+            updatedAtMs = System.currentTimeMillis(),
+        )
+        dao.upsertBackupItem(current)
+        try {
+            val threshold = repository.splitThresholdBytes
+            val needsSplit = SplitLogic.needsSplit(item.sizeBytes, threshold)
+            val cacheFile = cacheFileFor(context, item)
+            val hash = withContext(Dispatchers.IO) {
+                when {
+                    item.sha256 != null && needsSplit -> item.sha256
+                    needsSplit -> hashUri(context, item)
+                    else -> ensureCacheAndHash(context, item, cacheFile)
+                }
+            }
+            if (hash == null) {
+                dao.upsertBackupItem(
+                    current.copy(
+                        state = BackupItemState.FAILED,
+                        attempts = item.attempts + 1,
+                        lastError = "Could not read the file (moved or permission changed)",
+                        updatedAtMs = System.currentTimeMillis(),
+                    ),
+                )
+                return ItemOutcome.FailedRetryable
+            }
+            current = current.copy(sha256 = hash)
+            // Persist the hash before uploading: if the app is killed
+            // mid-upload, the next run recognises the file without
+            // re-reading a multi-GB video.
+            dao.upsertBackupItem(current)
+
+            val folder = repository.ensureFolder(item.folderName)
+            if (folder.chatId != current.folderChatId) {
+                current = current.copy(folderChatId = folder.chatId)
+                dao.upsertBackupItem(current)
+                dao.upsertBackupFolder(
+                    BackupFolderEntity(
+                        folderKey = "${item.volume}|${item.bucketId}|${item.kind}",
+                        bucketId = item.bucketId,
+                        bucketName = item.bucketName,
+                        kind = item.kind,
+                        folderName = item.folderName,
+                        chatId = folder.chatId,
+                    ),
+                )
+            }
+            val meta = FileMeta(
+                name = item.displayName,
+                sizeBytes = item.sizeBytes,
+                sha256 = hash,
+                epochSeconds = (item.dateTakenMs / 1000).takeIf { it > 0 }
+                    ?: item.dateModifiedSeconds,
+                mimeType = item.mimeType,
+            )
+
+            val alreadyKnown = dao.countByHash(hash) > 0 ||
+                dao.backupDoneCountByHash(hash) > 0
+            if (BackupLogic.decideAfterHash(alreadyKnown) ==
+                BackupLogic.DedupDecision.SkipDuplicateHash
+            ) {
+                // Same content already on Telegram (renamed file, copy in
+                // another phone folder, or manual upload): never upload
+                // bytes again. If it lives in a different folder, re-send
+                // the existing Telegram file into this source folder so
+                // it shows there too.
+                val existing = dao.fileByHash(hash)
+                if (existing != null &&
+                    BackupLogic.copyToFolderNeeded(existing.chatId, folder.chatId)
+                ) {
+                    val copied = copyExistingToFolder(
+                        repository, dao, existing, meta, folder.chatId, needsSplit,
+                    )
+                    if (!copied) {
+                        dao.upsertBackupItem(
+                            current.copy(
+                                state = BackupItemState.FAILED,
+                                attempts = item.attempts + 1,
+                                lastError = "Already backed up elsewhere; " +
+                                    "adding to this folder failed, will retry",
+                                updatedAtMs = System.currentTimeMillis(),
+                            ),
+                        )
+                        return ItemOutcome.FailedRetryable
+                    }
+                }
+                dao.upsertBackupItem(
+                    current.copy(
+                        state = BackupItemState.DONE,
+                        attempts = 0,
+                        lastError = null,
+                        updatedAtMs = System.currentTimeMillis(),
+                    ),
+                )
+                cacheFile.delete()
+                Diagnostics.log("backup", "duplicate, already on Telegram: '${item.displayName}'")
+                return ItemOutcome.Duplicate
+            }
+
+            if (needsSplit) {
+                return uploadSplitItem(repository, dao, current, meta, folder.chatId)
+            }
+            return when (repository.uploadAndAwait(cacheFile, meta, folder.chatId)) {
+                TelegramRepository.UploadOutcome.Success -> {
+                    val messageId = repository.lastUpload.value
+                        ?.takeIf { it.meta.sha256 == hash }?.messageId ?: 0
+                    dao.upsertBackupItem(
+                        current.copy(
+                            state = BackupItemState.DONE,
+                            attempts = 0,
+                            lastError = null,
+                            messageId = messageId,
+                            updatedAtMs = System.currentTimeMillis(),
+                        ),
+                    )
+                    // Original on the phone is never touched; only our
+                    // cache copy goes away.
+                    cacheFile.delete()
+                    ItemOutcome.Uploaded
+                }
+                TelegramRepository.UploadOutcome.Busy -> {
+                    dao.upsertBackupItem(
+                        current.copy(
+                            state = BackupItemState.PENDING,
+                            updatedAtMs = System.currentTimeMillis(),
+                        ),
+                    )
+                    ItemOutcome.Busy
+                }
+                TelegramRepository.UploadOutcome.Cancelled -> {
+                    dao.upsertBackupItem(
+                        current.copy(
+                            state = BackupItemState.PENDING,
+                            updatedAtMs = System.currentTimeMillis(),
+                        ),
+                    )
+                    ItemOutcome.Cancelled
+                }
+                TelegramRepository.UploadOutcome.Failed -> {
+                    if (BackupProgress.cancelRequested.get()) {
+                        dao.upsertBackupItem(
+                            current.copy(
+                                state = BackupItemState.PENDING,
+                                updatedAtMs = System.currentTimeMillis(),
+                            ),
+                        )
+                        ItemOutcome.Cancelled
+                    } else {
+                        dao.upsertBackupItem(
+                            current.copy(
+                                state = BackupItemState.FAILED,
+                                attempts = item.attempts + 1,
+                                lastError = repository.transfer.value.message,
+                                updatedAtMs = System.currentTimeMillis(),
+                            ),
+                        )
+                        // Cache copy kept: TDLib resumes from server bytes.
+                        ItemOutcome.FailedRetryable
+                    }
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Diagnostics.log("backup", "item '${item.displayName}' failed: ${e.message}")
+            dao.upsertBackupItem(
+                current.copy(
+                    state = BackupItemState.FAILED,
+                    attempts = item.attempts + 1,
+                    lastError = e.message,
+                    updatedAtMs = System.currentTimeMillis(),
+                ),
+            )
+            return ItemOutcome.FailedRetryable
+        }
+    }
+
+
+    /**
+     * Split path for one large item: refresh the folder's part index
+     * (a part sent just before an app kill is recognised here, not
+     * re-uploaded), skip finished parts, upload the rest one by one.
+     */
+
+    /**
+     * Adds an already-uploaded file to another folder by re-sending the
+     * existing Telegram file(s) — no bytes upload again. Split files
+     * copy part by part, then the target folder is rescanned so the
+     * group indexes as one item there.
+     */
+    private suspend fun copyExistingToFolder(
+        repository: TelegramRepository,
+        dao: app.televault.data.IndexDao,
+        existing: app.televault.data.FileEntity,
+        meta: FileMeta,
+        targetChatId: Long,
+        needsSplit: Boolean,
+    ): Boolean {
+        if (!needsSplit || existing.partCount <= 1) {
+            if (existing.tdFileId == 0) return false
+            return repository.sendExistingFileAndAwait(
+                existing.tdFileId, meta, targetChatId,
+            ) == TelegramRepository.UploadOutcome.Success
+        }
+        val parts = dao.fileParts(existing.chatId, existing.sha256)
+            .distinctBy { it.partIndex }
+            .sortedBy { it.partIndex }
+        if (parts.size < existing.partCount) return false
+        // Skip parts already copied by an interrupted earlier attempt.
+        runCatching { repository.scanFolder(targetChatId) }
+        val alreadyThere = dao.fileParts(targetChatId, existing.sha256)
+            .map { it.partIndex }.toSet()
+        for (part in parts) {
+            if (part.partIndex in alreadyThere) continue
+            if (BackupProgress.cancelRequested.get()) return false
+            val partMeta = app.televault.core.PartMeta(
+                groupSha256 = meta.sha256,
+                partIndex = part.partIndex,
+                totalParts = existing.partCount,
+                name = meta.name,
+                totalSizeBytes = meta.sizeBytes,
+                sha256 = meta.sha256,
+                partSha256 = part.partSha256,
+                partSizeBytes = part.partSizeBytes,
+                epochSeconds = meta.epochSeconds,
+                mimeType = meta.mimeType,
+            )
+            val partFileMeta = FileMeta(
+                name = SplitLogic.partFileName(meta.name, part.partIndex, existing.partCount),
+                sizeBytes = part.partSizeBytes,
+                sha256 = part.partSha256,
+                epochSeconds = meta.epochSeconds,
+                mimeType = meta.mimeType,
+            )
+            currentPartName = partFileMeta.name
+            val outcome = repository.sendExistingFileAndAwait(
+                part.tdFileId, partFileMeta, targetChatId,
+                captionOverride = partMeta.encodeCaption(),
+                indexOnSent = false,
+            )
+            if (outcome != TelegramRepository.UploadOutcome.Success) {
+                currentPartName = ""
+                return false
+            }
+        }
+        currentPartName = ""
+        runCatching { repository.scanFolder(targetChatId) }
+        return true
+    }
+
+    private suspend fun uploadSplitItem(
+        repository: TelegramRepository,
+        dao: app.televault.data.IndexDao,
+        item: BackupItemEntity,
+        meta: FileMeta,
+        chatId: Long,
+    ): ItemOutcome {
+        val context = applicationContext
+        val plan = SplitLogic.plan(meta.sizeBytes, repository.splitThresholdBytes)
+        runCatching { repository.scanFolder(chatId) }
+            .onFailure { Diagnostics.log("backup", "pre-split scan failed: ${it.message}") }
+        val present = dao.fileParts(chatId, meta.sha256)
+        present.forEach { part ->
+            dao.upsertBackupPart(
+                BackupPartEntity(
+                    mediaKey = item.mediaKey,
+                    partIndex = part.partIndex,
+                    totalParts = plan.size,
+                    messageId = part.messageId,
+                    partSha256 = part.partSha256,
+                    updatedAtMs = System.currentTimeMillis(),
+                ),
+            )
+        }
+        val alreadyDone = dao.backupParts(item.mediaKey).map { it.partIndex }.toSet()
+        if (alreadyDone.size >= plan.size) {
+            dao.upsertBackupItem(
+                item.copy(
+                    state = BackupItemState.DONE,
+                    attempts = 0,
+                    lastError = null,
+                    folderChatId = chatId,
+                    updatedAtMs = System.currentTimeMillis(),
+                ),
+            )
+            Diagnostics.log("backup", "split group already complete: '${item.displayName}'")
+            return ItemOutcome.Duplicate
+        }
+        val largestPart = plan.maxOf { it.length }
+        if (context.cacheDir.usableSpace < largestPart + STORAGE_MARGIN_BYTES) {
+            dao.upsertBackupItem(
+                item.copy(
+                    state = BackupItemState.FAILED,
+                    attempts = item.attempts + 1,
+                    lastError = "Not enough free storage for one part " +
+                        "(${largestPart / 1_000_000} MB needed)",
+                    updatedAtMs = System.currentTimeMillis(),
+                ),
+            )
+            return ItemOutcome.FailedRetryable
+        }
+        currentBaseBytes = plan.filter { it.index in alreadyDone }.sumOf { it.length }
+        val outcome = repository.uploadSplitParts(
+            meta = meta,
+            chatId = chatId,
+            alreadyDoneParts = alreadyDone,
+            createPartFile = { part ->
+                withContext(Dispatchers.IO) { createPartFromUri(context, item, part) }
+            },
+            onPartDone = { part, messageId, partSha ->
+                dao.upsertBackupPart(
+                    BackupPartEntity(
+                        mediaKey = item.mediaKey,
+                        partIndex = part.index,
+                        totalParts = plan.size,
+                        messageId = messageId,
+                        partSha256 = partSha,
+                        updatedAtMs = System.currentTimeMillis(),
+                    ),
+                )
+                currentBaseBytes += part.length
+            },
+            shouldStop = { BackupProgress.cancelRequested.get() },
+            onPartStarted = { part, total ->
+                currentPartName = SplitLogic.partFileName(item.displayName, part.index, total)
+                BackupProgress.update {
+                    it.copy(partInfo = "Part ${part.index} of $total")
+                }
+            },
+        )
+        currentPartName = ""
+        currentBaseBytes = 0
+        BackupProgress.update { it.copy(partInfo = "") }
+        return when (outcome) {
+            TelegramRepository.UploadOutcome.Success -> {
+                dao.upsertBackupItem(
+                    item.copy(
+                        state = BackupItemState.DONE,
+                        attempts = 0,
+                        lastError = null,
+                        folderChatId = chatId,
+                        updatedAtMs = System.currentTimeMillis(),
+                    ),
+                )
+                ItemOutcome.Uploaded
+            }
+            TelegramRepository.UploadOutcome.Busy -> {
+                dao.upsertBackupItem(
+                    item.copy(
+                        state = BackupItemState.PENDING,
+                        updatedAtMs = System.currentTimeMillis(),
+                    ),
+                )
+                ItemOutcome.Busy
+            }
+            TelegramRepository.UploadOutcome.Cancelled -> {
+                dao.upsertBackupItem(
+                    item.copy(
+                        state = BackupItemState.PENDING,
+                        updatedAtMs = System.currentTimeMillis(),
+                    ),
+                )
+                ItemOutcome.Cancelled
+            }
+            TelegramRepository.UploadOutcome.Failed -> {
+                dao.upsertBackupItem(
+                    item.copy(
+                        state = BackupItemState.FAILED,
+                        attempts = item.attempts + 1,
+                        lastError = repository.transfer.value.message
+                            .ifBlank { "Part upload failed" },
+                        updatedAtMs = System.currentTimeMillis(),
+                    ),
+                )
+                ItemOutcome.FailedRetryable
+            }
+        }
+    }
+
+    /** Streams the original from MediaStore to compute its SHA-256 (no copy kept). */
+    private fun hashUri(context: Context, item: BackupItemEntity): String? {
+        val input = try {
+            context.contentResolver.openInputStream(Uri.parse(item.uri))
+        } catch (e: Exception) {
+            Diagnostics.log("backup", "open '${item.displayName}' failed: ${e.message}")
+            null
+        } ?: return null
+        val digest = MessageDigest.getInstance("SHA-256")
+        var counted = 0L
+        input.use { ins ->
+            val buffer = ByteArray(256 * 1024)
+            while (true) {
+                val read = ins.read(buffer)
+                if (read <= 0) break
+                digest.update(buffer, 0, read)
+                counted += read
+            }
+        }
+        if (counted != item.sizeBytes) {
+            Diagnostics.log(
+                "backup",
+                "'${item.displayName}' changed while hashing ($counted != ${item.sizeBytes})",
+            )
+            return null
+        }
+        return digest.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    /** Materialises one part from the MediaStore original, hashing as it copies. */
+    private fun createPartFromUri(
+        context: Context,
+        item: BackupItemEntity,
+        plan: SplitLogic.PartPlan,
+    ): Pair<File, String>? {
+        val dir = File(context.cacheDir, "backup").apply { mkdirs() }
+        val safeKey = item.mediaKey.replace(Regex("[^A-Za-z0-9._-]"), "_")
+        val dest = File(dir, "$safeKey-part${plan.index}")
+        if (dest.exists() && dest.length() == plan.length) {
+            return dest to hashFile(dest)
+        }
+        // Seekable descriptor when possible: skipping gigabytes through a
+        // plain stream would re-read the whole file for every part.
+        val input = try {
+            val pfd = context.contentResolver.openFileDescriptor(Uri.parse(item.uri), "r")
+            if (pfd != null) {
+                val stream = java.io.FileInputStream(pfd.fileDescriptor)
+                runCatching { stream.channel.position(plan.offset) }
+                    .onFailure {
+                        var toSkip = plan.offset
+                        while (toSkip > 0) {
+                            val skipped = stream.skip(toSkip)
+                            if (skipped <= 0) break
+                            toSkip -= skipped
+                        }
+                    }
+                object : java.io.FilterInputStream(stream) {
+                    override fun close() {
+                        super.close()
+                        pfd.close()
+                    }
+                }
+            } else {
+                context.contentResolver.openInputStream(Uri.parse(item.uri))
+            }
+        } catch (e: Exception) {
+            Diagnostics.log("backup", "open '${item.displayName}' failed: ${e.message}")
+            null
+        } ?: return null
+        val digest = MessageDigest.getInstance("SHA-256")
+        try {
+            input.use { ins ->
+                dest.outputStream().use { out ->
+                    val buffer = ByteArray(256 * 1024)
+                    var remaining = plan.length
+                    while (remaining > 0) {
+                        val read = ins.read(
+                            buffer, 0, minOf(buffer.size.toLong(), remaining).toInt(),
+                        )
+                        if (read <= 0) break
+                        out.write(buffer, 0, read)
+                        digest.update(buffer, 0, read)
+                        remaining -= read
+                    }
+                    if (remaining > 0) {
+                        dest.delete()
+                        return null
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            Diagnostics.log("backup", "part creation failed: ${e.message}")
+            dest.delete()
+            return null
+        }
+        return dest to digest.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    private fun cacheFileFor(context: Context, item: BackupItemEntity): File {
+        val dir = File(context.cacheDir, "backup").apply { mkdirs() }
+        val safeKey = item.mediaKey.replace(Regex("[^A-Za-z0-9._-]"), "_")
+        val safeName = item.displayName.replace(Regex("[^A-Za-z0-9._-]"), "_").take(80)
+            .ifBlank { "file" }
+        return File(dir, "$safeKey-$safeName")
+    }
+
+    /**
+     * Makes sure a local copy exists for TDLib (MediaStore items cannot be
+     * handed to TDLib by path reliably under scoped storage) and returns
+     * its SHA-256. Copy and hash are a single streaming pass, so a big
+     * video is read once. An existing correct-size copy is only hashed;
+     * a known hash with a correct-size copy is not re-read at all.
+     */
+    private fun ensureCacheAndHash(
+        context: Context,
+        item: BackupItemEntity,
+        cacheFile: File,
+    ): String? {
+        if (cacheFile.exists() && cacheFile.length() == item.sizeBytes) {
+            item.sha256?.let { return it }
+            return hashFile(cacheFile)
+        }
+        val input = try {
+            context.contentResolver.openInputStream(Uri.parse(item.uri))
+        } catch (e: Exception) {
+            Diagnostics.log("backup", "open '${item.displayName}' failed: ${e.message}")
+            null
+        } ?: return null
+        val temp = File(cacheFile.parentFile, cacheFile.name + ".part")
+        val digest = MessageDigest.getInstance("SHA-256")
+        var copied = 0L
+        try {
+        input.use { ins ->
+            temp.outputStream().use { out ->
+                val buffer = ByteArray(256 * 1024)
+                while (true) {
+                    val read = ins.read(buffer)
+                    if (read <= 0) break
+                    out.write(buffer, 0, read)
+                    digest.update(buffer, 0, read)
+                    copied += read
+                }
+            }
+        }
+        } catch (e: Exception) {
+            temp.delete()
+            Diagnostics.log("backup", "copy '${item.displayName}' failed: ${e.message}")
+            return null
+        }
+        if (copied != item.sizeBytes) {
+            // File changed while copying; next scan will pick up new state.
+            temp.delete()
+            Diagnostics.log(
+                "backup",
+                "'${item.displayName}' changed during copy ($copied != ${item.sizeBytes})",
+            )
+            return null
+        }
+        if (cacheFile.exists()) cacheFile.delete()
+        if (!temp.renameTo(cacheFile)) {
+            temp.copyTo(cacheFile, overwrite = true)
+            temp.delete()
+        }
+        return digest.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    private fun hashFile(file: File): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        file.inputStream().use { ins ->
+            val buffer = ByteArray(256 * 1024)
+            while (true) {
+                val read = ins.read(buffer)
+                if (read <= 0) break
+                digest.update(buffer, 0, read)
+            }
+        }
+        return digest.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    /** Keeps failed-upload cache copies bounded so backup cannot fill the phone. */
+    private fun trimCache(context: Context) {
+        val dir = File(context.cacheDir, "backup")
+        val files = dir.listFiles()?.filter { it.isFile } ?: return
+        var total = files.sumOf { it.length() }
+        if (total <= MAX_CACHE_BYTES) return
+        for (file in files.sortedBy { it.lastModified() }) {
+            if (total <= MAX_CACHE_BYTES) break
+            val length = file.length()
+            if (file.delete()) total -= length
+        }
+        Diagnostics.log("backup", "cache trimmed to $total bytes")
+    }
+
+    companion object {
+        private const val AUTH_WAIT_MS = 90_000L
+
+        /** Auto-retries per item before only a manual run tries again. */
+        const val MAX_AUTO_ATTEMPTS = 5
+        private const val MAX_CACHE_BYTES = 4_500_000_000L
+        private const val STORAGE_MARGIN_BYTES = 200_000_000L
+    }
+}

@@ -1,0 +1,92 @@
+# Phase 2 — Auto Backup + বড় ফাইল (split) ফোনে টেস্ট checklist
+
+APK: GitHub Actions artifact থেকে নামিয়ে install করো।
+**গুরুত্বপূর্ণ:** এইবার একবার পুরোনো TeleVault uninstall করে তারপর install
+করতে হবে (stable signing চালু হওয়ার পরের প্রথম build বলে)। এরপর থেকে
+প্রতিবার আগেরটার ওপরেই update install হবে, ডাটা থাকবে। Uninstall করলে
+আবার setup wizard-এ নিজের api_id/api_hash বসিয়ে লগইন করতে হবে;
+Telegram-এ থাকা ফোল্ডার/ফাইল Registry থেকে ফিরে আসবে।
+
+## ১. Auto Backup চালু করা
+- [ ] Settings → Auto Backup: switch চালু করলে ছবি/ভিডিওর অনুমতি চায়;
+  "Allow all" দিলে "permission: granted (all)" দেখায়
+- [ ] অনুমতি না দিলে crash না করে পরিষ্কার বার্তা দেখায়
+- [ ] (Android 14+) "Select photos" দিলে limited access সতর্কতা দেখায়,
+  শুধু বেছে দেওয়া ছবি-ভিডিও ব্যাকআপ হয়
+- [ ] Notification অনুমতির বোতাম কাজ করে; না দিলেও ব্যাকআপ চলে
+
+## ২. প্রথম ব্যাকআপ ("Back up now")
+- [ ] "Back up now" চাপলে notification-এ অগ্রগতি দেখায় (কতটির মধ্যে কতটি,
+  বর্তমান ফাইলের নাম); Settings-এও progress bar চলে
+- [ ] Camera-র ছবি "Camera (Photos)", ভিডিও "Camera (Videos)",
+  Screenshot "Screenshots (Photos)", WhatsApp-এর ছবি
+  "WhatsApp Images (Photos)" — এভাবে আলাদা ফোল্ডারে ওঠে
+  (Telegram অ্যাপে একই নামে private channel দেখা যাবে)
+- [ ] Photos/Videos মেশে না; Gallery-তে সব দেখা যায়
+- [ ] শেষ হলে "Backed up: X • Remaining: 0" ও Last backup সময় দেখায়
+- [ ] আবার "Back up now" দিলে একই ফাইল দ্বিতীয়বার ওঠে না
+  (duplicate ধরা পড়ে)
+- [ ] আগে manually আপলোড করা ছবি Auto Backup-এ আবার ওঠে না
+- [ ] ফোনের আসল ছবি-ভিডিও মোছে না (Gallery-তে আগের মতোই আছে)
+- [ ] Pause চাপলে থামে, Resume-এ আবার চলে; Cancel-এ থামে,
+  পরে আবার চালালে বাকিগুলো ওঠে
+
+## ৩. সময়সূচি ও নেট
+- [ ] Schedule: Immediately / Daily / Every 2 days / Every 3 days /
+  Weekly / Monthly বাছা যায়; Next backup আনুমানিক সময় দেখায়
+- [ ] Network "Wi-Fi only" থাকলে মোবাইল ডাটায় ব্যাকআপ ওঠে না;
+  Wi-Fi এলে নিজে থেকে শুরু হয় (বাদ যায় না, অপেক্ষা করে)
+- [ ] "Mobile data only" বাছলে লাল সতর্কবার্তা আসে; Wi-Fi চালু থাকলে
+  ব্যাকআপ অপেক্ষা করে, Wi-Fi বন্ধ করলে মোবাইল ডাটায় ওঠে
+- [ ] "Only while charging" চালু থাকলে চার্জে না লাগালে scheduled
+  ব্যাকআপ অপেক্ষা করে; চার্জে লাগালে চলে। "Back up now" চার্জ ছাড়াই চলে
+- [ ] Immediately বেছে নতুন ছবি তুললে ~১৫ মিনিটের মধ্যে (অ্যাপ খোলা
+  থাকলে আরও তাড়াতাড়ি) নিজে থেকে ব্যাকআপ হয়
+
+## ৪. App kill / ফোন restart
+- [ ] ব্যাকআপ চলার মাঝখানে অ্যাপ kill (recent থেকে সরিয়ে) করে আবার
+  খুললে বাকি ফাইল পরে নিজে থেকে ওঠে, শেষ হওয়াগুলো আবার ওঠে না
+- [ ] ফোন restart-এর পর scheduled ব্যাকআপ নিজে থেকে আবার পরিকল্পনায় থাকে
+- [ ] বড় ভিডিও আপলোডের মাঝখানে নেট বন্ধ/চালু করলে retry/resume হয়;
+  FLOOD_WAIT এলে countdown দেখায়
+
+## ৫. HyperOS (Xiaomi)
+- [ ] Settings-এর Auto Backup অংশে Battery/Autostart নির্দেশ ও বোতাম আছে
+- [ ] Battery settings-এ TeleVault "No restrictions" করা যায়
+- [ ] Autostart বোতামে Xiaomi-র autostart স্ক্রিন খোলে (না খুললে
+  App settings খোলে), সেখানে TeleVault চালু করে দাও
+- [ ] এগুলো না করলে ব্যাকআপ দেরি হতে পারে — অ্যাপে Last/Next সময়
+  দেখে বোঝা যাবে
+
+## ৬. বড় ফাইল: 1.9GB-র বেশি ভিডিও (split upload)
+- [ ] 1.9GB-র বেশি একটা ভিডিও থাকলে Auto Backup-এ সেটা part-এ ভাগ হয়ে
+  ওঠে (progress-এ "Part 1 of 2" জাতীয় লেখা; Telegram channel-এ
+  ".part1-of-2" নামে আলাদা message)
+- [ ] Gallery-তে বড় ভিডিওটা একটাই item, নিচে "2/2 parts" লেখা থাকে
+- [ ] মাঝপথে অ্যাপ kill করলে পরে শুধু বাকি part ওঠে, শেষ part আবার নয়
+- [ ] Gallery থেকে ভিডিওটায় চাপ দিলে সব part নামিয়ে জোড়া লেগে
+  তারপর play হয়; জোড়া লাগা ফাইল হুবহু আসলটা (SHA-256 যাচাই হয়)
+- [ ] ফোনে অত বড় ফাইল না থাকলে: এই পথ ছোট ফাইলে টেস্ট করার জন্য
+  developer build-এ threshold কমানো যায়
+  (`-PtelevaultSplitThresholdBytes=10485760` দিয়ে build করলে 10MB-র
+  বেশি ফাইলই split হবে)। সাধারণ/CI build-এ এই override থাকে না,
+  threshold সবসময় 1.9GB। চাইলে এমন test APK বানিয়ে দেওয়া যাবে।
+
+## ৭. ব্যাকআপের আচরণ (নিশ্চিত নিয়ম)
+- [ ] প্রথমবার সব ছবি-ভিডিও ওঠে; এরপর প্রতিবার শুধু নতুন বা বদলানো
+  ফাইল ওঠে (incremental) — পুরোনোগুলো আবার ওঠে না
+- [ ] একই ছবি নাম বদলে বা অন্য ফোল্ডারে কপি করে রাখলেও bytes আবার
+  ওঠে না (hash দিয়ে চেনে); তবে ছবিটা ওই source ফোল্ডারেও দেখা যায়
+  (Telegram-এর ভেতরেই copy হয়, নতুন করে আপলোড নয়)
+- [ ] ফোন থেকে ছবি মুছলে Telegram-এর backup মোছে না — কখনোই
+  auto-delete হয় না
+- [ ] ছবি edit করে বদলে গেলে নতুন version হিসেবে ওঠে; পুরোনো
+  version-টা ফোল্ডারে থেকে যায় (Gallery-তে দুটোই দেখা যাবে)
+
+## ৮. Log out অবস্থা
+- [ ] Log out করে "Back up now" দিলে crash না করে "log in" বার্তা আসে;
+  আবার লগইন করলে ব্যাকআপ আবার চলে
+
+## ফল জানানো
+কোন ধাপে আটকালে Settings-এর Diagnostics screenshot পাঠাও
+(গোপন তথ্য auto-hide করা থাকে)।

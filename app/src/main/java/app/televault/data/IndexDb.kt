@@ -1,6 +1,7 @@
 package app.televault.data
 
 import android.content.Context
+import androidx.room.ColumnInfo
 import androidx.room.Dao
 import androidx.room.Database
 import androidx.room.Entity
@@ -10,6 +11,8 @@ import androidx.room.PrimaryKey
 import androidx.room.Query
 import androidx.room.Room
 import androidx.room.RoomDatabase
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 import kotlinx.coroutines.flow.Flow
 
 @Entity(tableName = "folders")
@@ -33,6 +36,104 @@ data class FileEntity(
     val localPath: String? = null,
     val thumbPath: String? = null,
     val durationSeconds: Int = 0,
+    /**
+     * Split upload: a >threshold file is ONE gallery item backed by
+     * [partCount] part messages (see file_parts). Regular files are
+     * 1 of 1. [partsPresent] < [partCount] means the group is incomplete
+     * (upload interrupted); it must not count as backed up, and a later
+     * Trash/delete must remove every part in file_parts together.
+     */
+    @ColumnInfo(defaultValue = "1") val partCount: Int = 1,
+    @ColumnInfo(defaultValue = "1") val partsPresent: Int = 1,
+)
+
+/** One uploaded part of a split file, as found in a folder channel. */
+@Entity(tableName = "file_parts", primaryKeys = ["chatId", "groupSha256", "partIndex"])
+data class FilePartEntity(
+    val chatId: Long,
+    val groupSha256: String,
+    val partIndex: Int,
+    val totalParts: Int,
+    val messageId: Long,
+    val tdFileId: Int,
+    val partSizeBytes: Long,
+    val partSha256: String,
+)
+
+/**
+ * Auto Backup progress for one split file: which parts are already on
+ * Telegram. Survives app kill, so finished parts never upload again.
+ */
+@Entity(tableName = "backup_parts", primaryKeys = ["mediaKey", "partIndex"])
+data class BackupPartEntity(
+    val mediaKey: String,
+    val partIndex: Int,
+    val totalParts: Int,
+    val messageId: Long,
+    val partSha256: String,
+    val updatedAtMs: Long = 0,
+)
+
+/** Lifecycle of one MediaStore photo/video in Auto Backup. */
+object BackupItemState {
+    const val PENDING = "pending"
+    const val UPLOADING = "uploading"
+    const val DONE = "done"
+    const val FAILED = "failed"
+}
+
+/**
+ * One phone photo/video tracked by Auto Backup. Identity is
+ * [mediaKey] = "<volume>:<MediaStore id>"; if the id changes (file moved,
+ * MediaStore rebuilt) the SHA-256 still recognises the content, so it is
+ * never uploaded twice. Rows survive app kill / phone restart, which is
+ * what makes the upload queue resumable.
+ */
+@Entity(tableName = "backup_items")
+data class BackupItemEntity(
+    @PrimaryKey val mediaKey: String,
+    val mediaId: Long,
+    val volume: String,
+    val uri: String,
+    val displayName: String,
+    val mimeType: String,
+    val sizeBytes: Long,
+    val dateModifiedSeconds: Long,
+    val dateTakenMs: Long,
+    val bucketId: Long,
+    val bucketName: String,
+    /** "Photo" or "Video" (MediaKind name); the two never share a folder. */
+    val kind: String,
+    /** Target TeleVault folder (channel) name, from the mapping table. */
+    val folderName: String,
+    val folderChatId: Long = 0,
+    val sha256: String? = null,
+    val state: String = BackupItemState.PENDING,
+    val attempts: Int = 0,
+    val lastError: String? = null,
+    val messageId: Long = 0,
+    val updatedAtMs: Long = 0,
+)
+
+/**
+ * Source-folder -> TeleVault-folder mapping, keyed by
+ * "<volume>|<bucketId>|<kind>". Stored so the folder name (including any
+ * " (2)" disambiguation) is stable across runs and restarts.
+ */
+@Entity(tableName = "backup_folders")
+data class BackupFolderEntity(
+    @PrimaryKey val folderKey: String,
+    val bucketId: Long,
+    val bucketName: String,
+    val kind: String,
+    val folderName: String,
+    val chatId: Long = 0,
+)
+
+data class BackupCounts(
+    val done: Int = 0,
+    val pending: Int = 0,
+    val failed: Int = 0,
 )
 
 @Dao
@@ -79,11 +180,107 @@ interface IndexDao {
     @Query("DELETE FROM folders")
     suspend fun clearFolders()
 
-    @Query("SELECT COUNT(*) FROM files WHERE sha256 = :sha256 AND sha256 != ''")
+    @Query("SELECT COUNT(*) FROM files")
+    suspend fun fileCount(): Int
+
+    /**
+     * Complete files only: an incomplete split group (some parts still
+     * missing) must not make dedup skip the remaining parts.
+     */
+    @Query(
+        "SELECT COUNT(*) FROM files WHERE sha256 = :sha256 AND sha256 != '' " +
+            "AND partsPresent >= partCount",
+    )
     suspend fun countByHash(sha256: String): Int
+
+    /** One complete file with this hash, if the index knows it. */
+    @Query(
+        "SELECT * FROM files WHERE sha256 = :sha256 AND sha256 != '' " +
+            "AND partsPresent >= partCount LIMIT 1",
+    )
+    suspend fun fileByHash(sha256: String): FileEntity?
+
+    @Query("SELECT * FROM file_parts WHERE chatId = :chatId AND groupSha256 = :groupSha256 ORDER BY partIndex ASC")
+    suspend fun fileParts(chatId: Long, groupSha256: String): List<FilePartEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertFileParts(parts: List<FilePartEntity>)
+
+    @Query("DELETE FROM file_parts WHERE chatId = :chatId")
+    suspend fun deleteFilePartsInFolder(chatId: Long)
+
+    @Query("SELECT * FROM backup_parts WHERE mediaKey = :mediaKey ORDER BY partIndex ASC")
+    suspend fun backupParts(mediaKey: String): List<BackupPartEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertBackupPart(part: BackupPartEntity)
+
+    @Query("DELETE FROM backup_parts")
+    suspend fun clearBackupParts()
+
+    @Query("DELETE FROM backup_parts WHERE mediaKey = :mediaKey")
+    suspend fun deleteBackupParts(mediaKey: String)
+
+    // ---- Auto Backup (Phase 2) ----
+
+    @Query("SELECT * FROM backup_items WHERE mediaKey = :mediaKey")
+    suspend fun backupItem(mediaKey: String): BackupItemEntity?
+
+    @Query("SELECT * FROM backup_items")
+    suspend fun backupItems(): List<BackupItemEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertBackupItems(items: List<BackupItemEntity>)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertBackupItem(item: BackupItemEntity)
+
+    @Query(
+        "SELECT * FROM backup_items WHERE state IN ('pending', 'failed') " +
+            "ORDER BY dateTakenMs ASC, mediaKey ASC",
+    )
+    suspend fun backupQueue(): List<BackupItemEntity>
+
+    @Query("UPDATE backup_items SET state = 'pending' WHERE state = 'uploading'")
+    suspend fun resetUploadingBackupItems()
+
+    @Query(
+        "SELECT " +
+            "COALESCE(SUM(CASE WHEN state = 'done' THEN 1 ELSE 0 END), 0) AS done, " +
+            "COALESCE(SUM(CASE WHEN state IN ('pending', 'uploading') THEN 1 ELSE 0 END), 0) AS pending, " +
+            "COALESCE(SUM(CASE WHEN state = 'failed' THEN 1 ELSE 0 END), 0) AS failed " +
+            "FROM backup_items",
+    )
+    fun backupCountsFlow(): Flow<BackupCounts>
+
+    @Query(
+        "SELECT COUNT(*) FROM backup_items WHERE sha256 = :sha256 " +
+            "AND sha256 IS NOT NULL AND state = 'done'",
+    )
+    suspend fun backupDoneCountByHash(sha256: String): Int
+
+    @Query("SELECT * FROM backup_folders")
+    suspend fun backupFolders(): List<BackupFolderEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertBackupFolder(folder: BackupFolderEntity)
+
+    @Query("DELETE FROM backup_items")
+    suspend fun clearBackupItems()
+
+    @Query("DELETE FROM backup_folders")
+    suspend fun clearBackupFolders()
 }
 
-@Database(entities = [FolderEntity::class, FileEntity::class], version = 1, exportSchema = false)
+@Database(
+    entities = [
+        FolderEntity::class, FileEntity::class,
+        BackupItemEntity::class, BackupFolderEntity::class,
+        FilePartEntity::class, BackupPartEntity::class,
+    ],
+    version = 2,
+    exportSchema = false,
+)
 abstract class IndexDb : RoomDatabase() {
     abstract fun dao(): IndexDao
 
@@ -91,12 +288,66 @@ abstract class IndexDb : RoomDatabase() {
         @Volatile
         private var instance: IndexDb? = null
 
+
+        /** Phase 2: add Auto Backup tables without touching folders/files. */
+        val MIGRATION_1_2 = object : Migration(1, 2) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `backup_items` (" +
+                        "`mediaKey` TEXT NOT NULL, `mediaId` INTEGER NOT NULL, " +
+                        "`volume` TEXT NOT NULL, `uri` TEXT NOT NULL, " +
+                        "`displayName` TEXT NOT NULL, `mimeType` TEXT NOT NULL, " +
+                        "`sizeBytes` INTEGER NOT NULL, " +
+                        "`dateModifiedSeconds` INTEGER NOT NULL, " +
+                        "`dateTakenMs` INTEGER NOT NULL, `bucketId` INTEGER NOT NULL, " +
+                        "`bucketName` TEXT NOT NULL, `kind` TEXT NOT NULL, " +
+                        "`folderName` TEXT NOT NULL, `folderChatId` INTEGER NOT NULL, " +
+                        "`sha256` TEXT, `state` TEXT NOT NULL, " +
+                        "`attempts` INTEGER NOT NULL, `lastError` TEXT, " +
+                        "`messageId` INTEGER NOT NULL, `updatedAtMs` INTEGER NOT NULL, " +
+                        "PRIMARY KEY(`mediaKey`))",
+                )
+                db.execSQL(
+                    "ALTER TABLE `files` ADD COLUMN `partCount` INTEGER NOT NULL DEFAULT 1",
+                )
+                db.execSQL(
+                    "ALTER TABLE `files` ADD COLUMN `partsPresent` INTEGER NOT NULL DEFAULT 1",
+                )
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `file_parts` (" +
+                        "`chatId` INTEGER NOT NULL, `groupSha256` TEXT NOT NULL, " +
+                        "`partIndex` INTEGER NOT NULL, `totalParts` INTEGER NOT NULL, " +
+                        "`messageId` INTEGER NOT NULL, `tdFileId` INTEGER NOT NULL, " +
+                        "`partSizeBytes` INTEGER NOT NULL, `partSha256` TEXT NOT NULL, " +
+                        "PRIMARY KEY(`chatId`, `groupSha256`, `partIndex`))",
+                )
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `backup_parts` (" +
+                        "`mediaKey` TEXT NOT NULL, `partIndex` INTEGER NOT NULL, " +
+                        "`totalParts` INTEGER NOT NULL, `messageId` INTEGER NOT NULL, " +
+                        "`partSha256` TEXT NOT NULL, `updatedAtMs` INTEGER NOT NULL, " +
+                        "PRIMARY KEY(`mediaKey`, `partIndex`))",
+                )
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `backup_folders` (" +
+                        "`folderKey` TEXT NOT NULL, `bucketId` INTEGER NOT NULL, " +
+                        "`bucketName` TEXT NOT NULL, `kind` TEXT NOT NULL, " +
+                        "`folderName` TEXT NOT NULL, `chatId` INTEGER NOT NULL, " +
+                        "PRIMARY KEY(`folderKey`))",
+                )
+            }
+        }
+
         fun get(context: Context): IndexDb = instance ?: synchronized(this) {
             instance ?: Room.databaseBuilder(
                 context.applicationContext,
                 IndexDb::class.java,
                 "televault-index.db",
-            ).fallbackToDestructiveMigration().build().also { instance = it }
+            ).addMigrations(MIGRATION_1_2)
+                // Only unknown future/older schemas fall back; 1 -> 2 keeps
+                // the index and adds the backup tables.
+                .fallbackToDestructiveMigration()
+                .build().also { instance = it }
         }
     }
 }

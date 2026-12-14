@@ -125,7 +125,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     val transfer: StateFlow<TransferState> get() = repository.transfer
 
     fun isTransferActive(): Boolean = when (repository.transfer.value.phase) {
-        TransferPhase.Uploading, TransferPhase.Sending, TransferPhase.Downloading,
+        TransferPhase.Uploading, TransferPhase.Sending, TransferPhase.RateLimited,
+        TransferPhase.Downloading,
         TransferPhase.Verifying, TransferPhase.Preparing -> true
         else -> false
     }

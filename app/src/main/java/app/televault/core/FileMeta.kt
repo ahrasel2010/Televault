@@ -22,9 +22,11 @@ data class FileMeta(
         fun enc(s: String): String =
             URLEncoder.encode(s, StandardCharsets.UTF_8.name()).replace("+", "%20")
         // Telegram captions are limited to 1024 chars; shorten the name field if needed.
-        var caption = "MS1|name=${enc(name)}|size=$sizeBytes|sha256=$sha256|ts=$epochSeconds|mime=${enc(mimeType)}"
-        if (caption.length > CAPTION_LIMIT) {
-            val shortName = name.take(120)
+        var shortName = name
+        var caption = "MS1|name=${enc(shortName)}|size=$sizeBytes|sha256=$sha256|ts=$epochSeconds|mime=${enc(mimeType)}"
+        // URL-encoding can expand multibyte names ~9x, so shrink until it fits.
+        while (caption.length > CAPTION_LIMIT && shortName.isNotEmpty()) {
+            shortName = shortName.dropLast(maxOf(1, shortName.length / 4))
             caption = "MS1|name=${enc(shortName)}|size=$sizeBytes|sha256=$sha256|ts=$epochSeconds|mime=${enc(mimeType)}"
         }
         return caption

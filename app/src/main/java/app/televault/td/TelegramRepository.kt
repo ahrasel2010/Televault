@@ -7,11 +7,13 @@ import app.televault.core.FileMeta
 import app.televault.core.Hashing
 import app.televault.core.Redactor
 import app.televault.core.SpeedMeter
+import app.televault.core.TransferLogic
 import app.televault.data.ApiCredentials
 import app.televault.data.SecretStore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -29,7 +31,7 @@ data class MeInfo(val displayName: String, val isPremium: Boolean)
 data class TestChat(val chatId: Long, val title: String)
 
 enum class TransferPhase {
-    Idle, Preparing, Uploading, Paused, Sending, Sent, Downloading, Verifying, Done, Failed, Cancelled,
+    Idle, Preparing, Uploading, Paused, RateLimited, Sending, Sent, Downloading, Verifying, Done, Failed, Cancelled,
 }
 
 data class TransferState(
@@ -93,6 +95,19 @@ class TelegramRepository(
     private var sendingMessageId: Long = 0
     private val speedMeter = SpeedMeter()
 
+    // Upload-flow guards: a generation counter invalidates stale jobs after
+    // pause/cancel/restart, sendTriggered prevents duplicate sends when both
+    // an UpdateFile and the watchdog poll see 100% at the same time.
+    private var uploadGeneration = 0
+    private var sendTriggered = false
+    private var floodAttempts = 0
+    private var watchdogJob: Job? = null
+    private var retryJob: Job? = null
+    private var lastProgressBytes = -1L
+    private var lastProgressAtMs = 0L
+    private var readyHandled = false
+    private var verifying = false
+
     val isStarted: Boolean get() = client != null
 
     fun start(creds: ApiCredentials) {
@@ -107,6 +122,7 @@ class TelegramRepository(
             }
             val created = TdClient.create()
             client = created
+            readyHandled = false
             Diagnostics.log("auth", "TDLib client created, waiting for parameters state")
             updatesJob = scope.launch { created.updates.collect { onUpdate(it) } }
             created.sendAsync(TdApi.SetLogVerbosityLevel(2))
@@ -149,7 +165,9 @@ class TelegramRepository(
             }
             is TdApi.UpdateFile -> onFileUpdate(update.file)
             is TdApi.UpdateMessageSendSucceeded -> {
-                if (update.oldMessageId == sendingMessageId && sendingMessageId != 0L) {
+                if (update.oldMessageId == sendingMessageId && sendingMessageId != 0L &&
+                    _transfer.value.phase == TransferPhase.Sending
+                ) {
                     val message = update.message
                     val doc = (message.content as? TdApi.MessageDocument)?.document
                     val meta = uploadMeta
@@ -174,17 +192,29 @@ class TelegramRepository(
                 }
             }
             is TdApi.UpdateMessageSendFailed -> {
-                if (update.oldMessageId == sendingMessageId) {
+                if (update.oldMessageId == sendingMessageId && sendingMessageId != 0L) {
                     sendingMessageId = 0
                     val err = update.error
-                    _transfer.update {
-                        it.copy(
-                            phase = TransferPhase.Failed,
-                            speedBps = 0,
-                            message = "Send failed [${err.code}] ${err.message}",
-                        )
-                    }
                     Diagnostics.log("upload", "send failed [${err.code}] ${err.message}")
+                    val flood = TransferLogic.floodWaitSeconds(err.message)
+                    val chat = _testChat.value
+                    val meta = uploadMeta
+                    if (flood != null && chat != null && meta != null &&
+                        floodAttempts < TransferLogic.MAX_FLOOD_RETRIES
+                    ) {
+                        scheduleFloodRetry(flood, uploadGeneration) {
+                            sendUploadedMessage(chat.chatId, uploadFileId, meta, uploadGeneration)
+                        }
+                    } else {
+                        _transfer.update {
+                            it.copy(
+                                phase = TransferPhase.Failed,
+                                speedBps = 0,
+                                message = "Send failed [${err.code}] ${err.message}",
+                                retryableUpload = true,
+                            )
+                        }
+                    }
                 }
             }
             else -> Unit
@@ -224,6 +254,8 @@ class TelegramRepository(
     }
 
     private suspend fun onReady() {
+        if (readyHandled) return
+        readyHandled = true
         _fatalError.value = null
         try {
             val me = requireClient().send(TdApi.GetMe())
@@ -271,6 +303,9 @@ class TelegramRepository(
             } catch (e: TdException) {
                 Diagnostics.log("auth", "phone submit failed: ${e.message}")
                 _fatalError.value = friendlyAuthError(e)
+            } catch (e: Exception) {
+                Diagnostics.log("auth", "phone submit failed: ${e.message}")
+                _fatalError.value = "Could not submit phone number: ${e.message}"
             }
         }
     }
@@ -284,6 +319,9 @@ class TelegramRepository(
             } catch (e: TdException) {
                 Diagnostics.log("auth", "code check failed: ${e.message}")
                 _fatalError.value = friendlyAuthError(e)
+            } catch (e: Exception) {
+                Diagnostics.log("auth", "code check failed: ${e.message}")
+                _fatalError.value = "Telegram error: ${e.message}"
             }
         }
     }
@@ -296,6 +334,9 @@ class TelegramRepository(
             } catch (e: TdException) {
                 Diagnostics.log("auth", "resend failed: ${e.message}")
                 _fatalError.value = friendlyAuthError(e)
+            } catch (e: Exception) {
+                Diagnostics.log("auth", "resend failed: ${e.message}")
+                _fatalError.value = "Telegram error: ${e.message}"
             }
         }
     }
@@ -309,6 +350,9 @@ class TelegramRepository(
             } catch (e: TdException) {
                 Diagnostics.log("auth", "password check failed: ${e.message}")
                 _fatalError.value = friendlyAuthError(e)
+            } catch (e: Exception) {
+                Diagnostics.log("auth", "password check failed: ${e.message}")
+                _fatalError.value = "Telegram error: ${e.message}"
             }
         }
     }
@@ -442,6 +486,13 @@ class TelegramRepository(
         }
         uploadLocalFile = localFile
         uploadMeta = meta
+        uploadGeneration++
+        sendTriggered = false
+        floodAttempts = 0
+        lastProgressBytes = -1
+        lastProgressAtMs = System.currentTimeMillis()
+        watchdogJob?.cancel()
+        retryJob?.cancel()
         speedMeter.reset()
         _transfer.value = TransferState(
             phase = TransferPhase.Uploading,
@@ -449,10 +500,11 @@ class TelegramRepository(
             totalBytes = meta.sizeBytes,
             message = "Uploading… keep the app open. You can pause and resume to test.",
         )
-        scope.launch { preliminaryUpload(chat.chatId) }
+        val generation = uploadGeneration
+        scope.launch { preliminaryUpload(chat.chatId, generation) }
     }
 
-    private suspend fun preliminaryUpload(chatId: Long) {
+    private suspend fun preliminaryUpload(chatId: Long, generation: Int) {
         val file = uploadLocalFile ?: return
         val meta = uploadMeta ?: return
         try {
@@ -464,6 +516,7 @@ class TelegramRepository(
                     32,
                 ),
             )
+            if (generation != uploadGeneration) return
             uploadFileId = tdFile.id
             val already = tdFile.remote?.uploadedSize ?: 0
             Diagnostics.log(
@@ -474,8 +527,13 @@ class TelegramRepository(
             // uploadFileId was assigned.
             val fresh = runCatching { requireClient().send(TdApi.GetFile(tdFile.id)) }
                 .getOrNull() ?: tdFile
-            if (fresh.remote?.isUploadingCompleted == true) {
-                sendUploadedMessage(chatId, tdFile.id, meta)
+            if (generation != uploadGeneration) return
+            val freshUploaded = fresh.remote?.uploadedSize ?: already
+            if (TransferLogic.readyToSend(
+                    freshUploaded, meta.sizeBytes, fresh.remote?.isUploadingCompleted == true,
+                )
+            ) {
+                onUploadProgress(chatId, fresh, generation)
             } else {
                 _transfer.update {
                     it.copy(
@@ -489,54 +547,203 @@ class TelegramRepository(
                     )
                 }
                 Diagnostics.log("upload", "upload started in ${System.currentTimeMillis() - startedAt} ms")
+                startWatchdog(chatId, generation)
             }
         } catch (e: TdException) {
+            if (generation != uploadGeneration) return
             Diagnostics.log("upload", "preliminary upload failed: ${e.message}")
-            _transfer.update {
-                it.copy(phase = TransferPhase.Failed, speedBps = 0,
-                    message = "Upload failed: ${e.message}", retryableUpload = true)
+            val flood = e.floodWaitSeconds
+            if (flood != null && floodAttempts < TransferLogic.MAX_FLOOD_RETRIES) {
+                scheduleFloodRetry(flood, generation) { preliminaryUpload(chatId, generation) }
+            } else {
+                _transfer.update {
+                    it.copy(phase = TransferPhase.Failed, speedBps = 0,
+                        message = "Upload failed: ${e.message}", retryableUpload = true)
+                }
             }
+        }
+    }
+
+    /**
+     * Polls GetFile while uploading. UpdateFile alone is not a reliable
+     * completion signal for preliminary uploads (see TransferLogic), and a
+     * dropped update would otherwise hang the UI at "Uploading…" forever.
+     * Also declares a stall when no bytes move for TransferLogic.STALL_TIMEOUT_MS.
+     */
+    private fun startWatchdog(chatId: Long, generation: Int) {
+        watchdogJob?.cancel()
+        watchdogJob = scope.launch {
+            while (generation == uploadGeneration &&
+                _transfer.value.phase == TransferPhase.Uploading
+            ) {
+                delay(3_000)
+                if (generation != uploadGeneration ||
+                    _transfer.value.phase != TransferPhase.Uploading
+                ) break
+                val fileId = uploadFileId
+                if (fileId == 0) continue
+                val file = runCatching { requireClient().send(TdApi.GetFile(fileId)) }
+                    .getOrNull() ?: continue
+                onUploadProgress(chatId, file, generation)
+                if (_transfer.value.phase == TransferPhase.Uploading &&
+                    TransferLogic.isStalled(lastProgressAtMs, System.currentTimeMillis())
+                ) {
+                    Diagnostics.log(
+                        "upload",
+                        "stalled: no progress for ${TransferLogic.STALL_TIMEOUT_MS / 1000}s " +
+                            "at ${_transfer.value.doneBytes}/${_transfer.value.totalBytes} bytes",
+                    )
+                    runCatching {
+                        requireClient().send(TdApi.CancelPreliminaryUploadFile(fileId))
+                    }
+                    _transfer.update {
+                        it.copy(
+                            phase = TransferPhase.Failed,
+                            speedBps = 0,
+                            message = "Upload stalled (no progress for " +
+                                "${TransferLogic.STALL_TIMEOUT_MS / 1000} seconds). " +
+                                "Check the connection, then tap Retry upload — " +
+                                "bytes already on the server are kept.",
+                            retryableUpload = true,
+                        )
+                    }
+                    break
+                }
+            }
+        }
+    }
+
+    /** Shared progress handling for UpdateFile and watchdog polls. */
+    private fun onUploadProgress(chatId: Long, file: TdApi.File, generation: Int) {
+        if (generation != uploadGeneration) return
+        if (_transfer.value.phase != TransferPhase.Uploading) return
+        val meta = uploadMeta ?: return
+        val done = file.remote?.uploadedSize ?: 0
+        val now = System.currentTimeMillis()
+        if (done != lastProgressBytes) {
+            lastProgressBytes = done
+            lastProgressAtMs = now
+        }
+        val speed = speedMeter.add(now, done)
+        val ready = TransferLogic.readyToSend(
+            done, meta.sizeBytes, file.remote?.isUploadingCompleted == true,
+        )
+        _transfer.update {
+            it.copy(
+                doneBytes = done,
+                speedBps = if (ready) 0 else speed,
+                message = if (ready) "Upload complete, sending message…" else it.message,
+            )
+        }
+        if (ready && !sendTriggered) {
+            sendTriggered = true
+            watchdogJob?.cancel()
+            Diagnostics.log(
+                "upload",
+                "ready to send: uploaded=$done/${meta.sizeBytes} " +
+                    "isUploadingCompleted=${file.remote?.isUploadingCompleted}",
+            )
+            scope.launch { sendUploadedMessage(chatId, file.id, meta, generation) }
+        }
+    }
+
+    /**
+     * Shows a visible countdown and retries [action] after Telegram's flood
+     * wait plus backoff. Bounded by TransferLogic.MAX_FLOOD_RETRIES at the
+     * call sites; after that the caller surfaces a Failed state with Retry.
+     */
+    private fun scheduleFloodRetry(
+        floodWaitSeconds: Int,
+        generation: Int,
+        action: suspend () -> Unit,
+    ) {
+        floodAttempts++
+        val attempt = floodAttempts
+        val waitSeconds = TransferLogic.retryDelaySeconds(floodWaitSeconds, attempt)
+        Diagnostics.log(
+            "upload",
+            "flood wait ${floodWaitSeconds}s; retry $attempt/${TransferLogic.MAX_FLOOD_RETRIES} " +
+                "in ${waitSeconds}s",
+        )
+        watchdogJob?.cancel()
+        retryJob?.cancel()
+        retryJob = scope.launch {
+            for (remaining in waitSeconds downTo 1) {
+                if (generation != uploadGeneration) return@launch
+                _transfer.update {
+                    it.copy(
+                        phase = TransferPhase.RateLimited,
+                        speedBps = 0,
+                        message = "Telegram rate limit — retrying in ${remaining}s " +
+                            "(attempt $attempt/${TransferLogic.MAX_FLOOD_RETRIES}). " +
+                            "Keep the app open.",
+                    )
+                }
+                delay(1_000)
+            }
+            if (generation != uploadGeneration) return@launch
+            _transfer.update {
+                it.copy(phase = TransferPhase.Uploading, message = "Retrying…")
+            }
+            action()
         }
     }
 
     fun pauseUpload() {
         val fileId = uploadFileId
         if (fileId == 0) return
+        uploadGeneration++
+        watchdogJob?.cancel()
+        retryJob?.cancel()
+        // State first: a late UpdateFile must not trigger a send after pausing.
+        _transfer.update {
+            it.copy(
+                phase = TransferPhase.Paused,
+                speedBps = 0,
+                message = "Paused at ${it.doneBytes} bytes. Resume re-checks server progress.",
+            )
+        }
         scope.launch {
             runCatching { requireClient().send(TdApi.CancelPreliminaryUploadFile(fileId)) }
-            _transfer.update {
-                it.copy(
-                    phase = TransferPhase.Paused,
-                    speedBps = 0,
-                    message = "Paused at ${it.doneBytes} bytes. Resume re-checks server progress.",
-                )
-            }
             Diagnostics.log("upload", "paused fileId=$fileId")
         }
     }
 
     fun resumeUpload() {
         val chat = _testChat.value ?: return
+        uploadGeneration++
+        sendTriggered = false
+        floodAttempts = 0
+        lastProgressBytes = -1
+        lastProgressAtMs = System.currentTimeMillis()
+        watchdogJob?.cancel()
+        retryJob?.cancel()
         speedMeter.reset()
-        _transfer.update { it.copy(phase = TransferPhase.Uploading, message = "Resuming…") }
-        scope.launch { preliminaryUpload(chat.chatId) }
+        _transfer.update {
+            it.copy(phase = TransferPhase.Uploading, message = "Resuming…", retryableUpload = false)
+        }
+        val generation = uploadGeneration
+        scope.launch { preliminaryUpload(chat.chatId, generation) }
     }
 
     fun cancelUpload() {
         val fileId = uploadFileId
+        uploadGeneration++
+        watchdogJob?.cancel()
+        retryJob?.cancel()
+        sendingMessageId = 0
+        _transfer.update {
+            it.copy(phase = TransferPhase.Cancelled, speedBps = 0, message = "Upload cancelled.")
+        }
         scope.launch {
             if (fileId != 0) {
                 runCatching { requireClient().send(TdApi.CancelPreliminaryUploadFile(fileId)) }
-            }
-            uploadFileId = 0
-            _transfer.update {
-                it.copy(phase = TransferPhase.Cancelled, speedBps = 0, message = "Upload cancelled.")
             }
             Diagnostics.log("upload", "cancelled")
         }
     }
 
-    private suspend fun sendUploadedMessage(chatId: Long, fileId: Int, meta: FileMeta) {
+    private suspend fun sendUploadedMessage(chatId: Long, fileId: Int, meta: FileMeta, generation: Int) {
         _transfer.update {
             it.copy(phase = TransferPhase.Sending, doneBytes = it.totalBytes, speedBps = 0,
                 message = "Upload complete, sending message…")
@@ -560,6 +767,28 @@ class TelegramRepository(
             )
             sendingMessageId = message.id
             Diagnostics.log("upload", "send requested, temporary message id=${message.id}")
+            // Never sit in "Sending…" forever: if neither success nor failure
+            // arrives, surface a retryable failure. (A late success after this
+            // can duplicate the message in the test channel; Phase 1 dedups
+            // by caption hash.)
+            scope.launch {
+                delay(SEND_TIMEOUT_MS)
+                if (generation == uploadGeneration &&
+                    _transfer.value.phase == TransferPhase.Sending &&
+                    sendingMessageId == message.id
+                ) {
+                    sendingMessageId = 0
+                    Diagnostics.log("upload", "send timed out after ${SEND_TIMEOUT_MS / 1000}s")
+                    _transfer.update {
+                        it.copy(
+                            phase = TransferPhase.Failed,
+                            speedBps = 0,
+                            message = "Sending timed out. Tap Retry upload to try again.",
+                            retryableUpload = true,
+                        )
+                    }
+                }
+            }
             // If TDLib already marked it sent (fast path), the update may have raced us;
             // check sendingState directly.
             if (message.sendingState == null) {
@@ -574,10 +803,18 @@ class TelegramRepository(
                 }
             }
         } catch (e: TdException) {
+            if (generation != uploadGeneration) return
             Diagnostics.log("upload", "send failed: ${e.message}")
-            _transfer.update {
-                it.copy(phase = TransferPhase.Failed,
-                    message = "Send failed: ${e.message}", retryableUpload = true)
+            val flood = e.floodWaitSeconds
+            if (flood != null && floodAttempts < TransferLogic.MAX_FLOOD_RETRIES) {
+                scheduleFloodRetry(flood, generation) {
+                    sendUploadedMessage(chatId, fileId, meta, generation)
+                }
+            } else {
+                _transfer.update {
+                    it.copy(phase = TransferPhase.Failed,
+                        message = "Send failed: ${e.message}", retryableUpload = true)
+                }
             }
         }
     }
@@ -630,16 +867,8 @@ class TelegramRepository(
         val state = _transfer.value
         when (state.phase) {
             TransferPhase.Uploading -> {
-                val done = file.remote?.uploadedSize ?: 0
-                val speed = speedMeter.add(System.currentTimeMillis(), done)
-                _transfer.update { it.copy(doneBytes = done, speedBps = speed) }
-                if (file.remote?.isUploadingCompleted == true) {
-                    val chat = _testChat.value
-                    val meta = uploadMeta
-                    if (chat != null && meta != null) {
-                        scope.launch { sendUploadedMessage(chat.chatId, file.id, meta) }
-                    }
-                }
+                val chat = _testChat.value
+                if (chat != null) onUploadProgress(chat.chatId, file, uploadGeneration)
             }
             TransferPhase.Downloading -> {
                 val done = file.local?.downloadedSize ?: 0
@@ -655,6 +884,16 @@ class TelegramRepository(
     }
 
     private suspend fun verifyDownloaded(file: TdApi.File, meta: FileMeta) {
+        if (verifying) return
+        verifying = true
+        try {
+            verifyDownloadedInner(file, meta)
+        } finally {
+            verifying = false
+        }
+    }
+
+    private suspend fun verifyDownloadedInner(file: TdApi.File, meta: FileMeta) {
         _transfer.update {
             it.copy(phase = TransferPhase.Verifying, speedBps = 0,
                 doneBytes = it.totalBytes, message = "Downloaded. Verifying SHA-256…")
@@ -687,5 +926,6 @@ class TelegramRepository(
     companion object {
         const val TEST_CHANNEL_TITLE = "TeleVault: Phase0 Test"
         const val APP_VERSION = "0.0.1-phase0"
+        const val SEND_TIMEOUT_MS = 300_000L
     }
 }

@@ -276,6 +276,7 @@ private fun HomeScreen(viewModel: AppViewModel) {
                 enabled = testChat != null && !preparing &&
                     transfer.phase !in listOf(
                         TransferPhase.Uploading, TransferPhase.Sending,
+                        TransferPhase.RateLimited,
                         TransferPhase.Downloading, TransferPhase.Verifying,
                     ),
                 modifier = Modifier.fillMaxWidth(),
@@ -298,6 +299,11 @@ private fun HomeScreen(viewModel: AppViewModel) {
                         OutlinedButton(onClick = { viewModel.repository.pauseUpload() }) {
                             Text("Pause")
                         }
+                        OutlinedButton(onClick = { viewModel.repository.cancelUpload() }) {
+                            Text("Cancel")
+                        }
+                    }
+                    if (transfer.phase == TransferPhase.RateLimited) {
                         OutlinedButton(onClick = { viewModel.repository.cancelUpload() }) {
                             Text("Cancel")
                         }

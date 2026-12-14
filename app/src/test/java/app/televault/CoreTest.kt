@@ -129,3 +129,56 @@ class FormatTest {
         assertEquals("1.5 GB", formatBytes(1_610_612_736L))
     }
 }
+
+class TransferLogicTest {
+    @Test
+    fun preliminaryUploadReadyAtFullSizeWithoutCompletedFlag() {
+        // TDLib never sets isUploadingCompleted for preliminary uploads;
+        // uploadedSize reaching the file size is the send signal.
+        assertTrue(app.televault.core.TransferLogic.readyToSend(100, 100, false))
+        assertTrue(app.televault.core.TransferLogic.readyToSend(150, 100, false))
+        assertTrue(app.televault.core.TransferLogic.readyToSend(0, 100, true))
+        assertTrue(!app.televault.core.TransferLogic.readyToSend(99, 100, false))
+        assertTrue(!app.televault.core.TransferLogic.readyToSend(0, 0, false))
+    }
+
+    @Test
+    fun floodWaitParsing() {
+        assertEquals(61, app.televault.core.TransferLogic.floodWaitSeconds("[420] FLOOD_WAIT_61"))
+        assertEquals(5, app.televault.core.TransferLogic.floodWaitSeconds("FLOOD_WAIT_5"))
+        assertNull(app.televault.core.TransferLogic.floodWaitSeconds("PHONE_CODE_INVALID"))
+        assertNull(app.televault.core.TransferLogic.floodWaitSeconds(null))
+    }
+
+    @Test
+    fun retryDelayRespectsFloodWaitPlusBackoff() {
+        assertEquals(66, app.televault.core.TransferLogic.retryDelaySeconds(61, 1))
+        assertEquals(71, app.televault.core.TransferLogic.retryDelaySeconds(61, 2))
+        assertEquals(91, app.televault.core.TransferLogic.retryDelaySeconds(61, 10))
+    }
+
+    @Test
+    fun stallDetection() {
+        assertTrue(!app.televault.core.TransferLogic.isStalled(1_000, 60_000))
+        assertTrue(app.televault.core.TransferLogic.isStalled(1_000, 121_000))
+        assertTrue(!app.televault.core.TransferLogic.isStalled(0, 999_999))
+    }
+}
+
+class CaptionLimitTest {
+    @Test
+    fun longMultibyteNameStillFitsCaptionLimit() {
+        val meta = FileMeta(
+            name = "ছবি".repeat(200) + ".jpg",
+            sizeBytes = 123,
+            sha256 = "c".repeat(64),
+            epochSeconds = 1,
+            mimeType = "image/jpeg",
+        )
+        val caption = meta.encodeCaption()
+        assertTrue(caption.length <= FileMeta.CAPTION_LIMIT)
+        val decoded = FileMeta.decodeCaption(caption)
+        assertEquals(123L, decoded?.sizeBytes)
+        assertEquals("c".repeat(64), decoded?.sha256)
+    }
+}

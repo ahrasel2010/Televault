@@ -26,6 +26,7 @@ object Diagnostics {
         _lines.value = if (next.size > MAX_LINES) next.takeLast(MAX_LINES) else next
     }
 
+    @Synchronized
     fun clear() {
         _lines.value = emptyList()
     }

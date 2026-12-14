@@ -22,7 +22,7 @@ class MainActivity : ComponentActivity() {
         lifecycleScope.launch {
             viewModel.repository.transfer.collectLatest { state ->
                 val active = state.phase in setOf(
-                    TransferPhase.Uploading, TransferPhase.Sending,
+                    TransferPhase.Uploading, TransferPhase.Sending, TransferPhase.RateLimited,
                     TransferPhase.Downloading, TransferPhase.Verifying,
                 )
                 if (active) {

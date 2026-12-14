@@ -1,6 +1,7 @@
 package app.televault.td
 
 import app.televault.core.Diagnostics
+import app.televault.core.TransferLogic
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
@@ -13,7 +14,7 @@ import kotlin.coroutines.resumeWithException
 class TdException(val code: Int, message: String) : Exception("[$code] $message") {
     /** Seconds to wait when Telegram rate-limits us (FLOOD_WAIT_x), else null. */
     val floodWaitSeconds: Int?
-        get() = Regex("FLOOD_WAIT_(\\d+)").find(message ?: "")?.groupValues?.get(1)?.toIntOrNull()
+        get() = TransferLogic.floodWaitSeconds(message)
 }
 
 /**
@@ -29,6 +30,9 @@ class TdClient private constructor(
     suspend fun <T : TdApi.Object> send(function: TdApi.Function<T>): T =
         suspendCancellableCoroutine { cont ->
             client.send(function) { result ->
+                // The caller may have been cancelled (pause/cancel/reset);
+                // resuming a dead continuation must never crash the handler.
+                if (!cont.isActive) return@send
                 when (result) {
                     is TdApi.Error -> cont.resumeWithException(
                         TdException(result.code, result.message ?: "TDLib error"),
@@ -55,7 +59,7 @@ class TdClient private constructor(
          * fired immediately by TDLib can never be lost to an uninitialized holder.
          */
         fun create(): TdClient {
-            val flow = MutableSharedFlow<TdApi.Update>(extraBufferCapacity = 256)
+            val flow = MutableSharedFlow<TdApi.Update>(extraBufferCapacity = 1024)
             val client = Client.create(
                 { obj -> if (obj is TdApi.Update) flow.tryEmit(obj) },
                 { e -> Diagnostics.log("tdlib", "handler exception: ${e.message}") },

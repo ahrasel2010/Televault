@@ -21,6 +21,7 @@ import app.televault.data.FilePartEntity
 import app.televault.data.FolderEntity
 import app.televault.data.IndexDb
 import app.televault.data.SecretStore
+import app.televault.media.Thumbnails
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -129,6 +130,11 @@ class TelegramRepository(
     // handleSent should index it as a gallery file (parts must not).
     private var currentCaptionOverride: String? = null
     private var currentIndexOnSent: Boolean = true
+    // Thumbnail/duration for the upload in flight. Documents get no
+    // server-generated thumbnail from Telegram, so we generate a small
+    // JPEG locally and attach it as the document thumbnail.
+    private var currentThumbnailFile: File? = null
+    private var currentDurationSeconds: Int = 0
     // True when a coroutine (Auto Backup / split part) is suspended in
     // uploadAndAwait: terminal failure must wake it, not wait for a
     // manual Retry tap that may never come in the background.
@@ -567,6 +573,8 @@ class TelegramRepository(
         captionOverride: String? = null,
         indexOnSent: Boolean = true,
         awaited: Boolean = false,
+        thumbnailFile: File? = null,
+        durationSeconds: Int = 0,
     ): Boolean {
         if (isTransferBusy()) {
             // One transfer at a time (manual queue vs Auto Backup): never
@@ -588,6 +596,8 @@ class TelegramRepository(
         currentCaptionOverride = captionOverride
         currentIndexOnSent = indexOnSent
         currentAwaited = awaited
+        currentThumbnailFile = thumbnailFile
+        currentDurationSeconds = durationSeconds
         uploadLocalFile = localFile
         uploadMeta = meta
         uploadGeneration++
@@ -624,6 +634,8 @@ class TelegramRepository(
         chatId: Long,
         captionOverride: String? = null,
         indexOnSent: Boolean = true,
+        thumbnailFile: File? = null,
+        durationSeconds: Int = 0,
     ): UploadOutcome {
         // Wait for a manual transfer to finish, but not forever: a paused
         // manual upload must not hold the backup worker (and its
@@ -653,6 +665,8 @@ class TelegramRepository(
                 captionOverride = captionOverride,
                 indexOnSent = indexOnSent,
                 awaited = true,
+                thumbnailFile = thumbnailFile,
+                durationSeconds = durationSeconds,
             )
             if (!accepted && cont.isActive) cont.resume(UploadOutcome.Busy)
         }
@@ -670,6 +684,7 @@ class TelegramRepository(
         chatId: Long,
         captionOverride: String? = null,
         indexOnSent: Boolean = true,
+        thumbnailFile: File? = null,
     ): UploadOutcome {
         val waitDeadline = System.currentTimeMillis() + BUSY_WAIT_TIMEOUT_MS
         while (isTransferBusy()) {
@@ -683,6 +698,8 @@ class TelegramRepository(
             uploadFileId = tdFileId
             currentCaptionOverride = captionOverride
             currentIndexOnSent = indexOnSent
+            currentThumbnailFile = thumbnailFile
+            currentDurationSeconds = meta.durationSeconds
             currentAwaited = true
             uploadGeneration++
             sendTriggered = true
@@ -727,6 +744,7 @@ class TelegramRepository(
         onPartDone: suspend (SplitLogic.PartPlan, Long, String) -> Unit,
         shouldStop: () -> Boolean = { false },
         onPartStarted: (SplitLogic.PartPlan, Int) -> Unit = { _, _ -> },
+        thumbnailFile: File? = null,
     ): UploadOutcome {
         val plan = SplitLogic.plan(meta.sizeBytes, splitThresholdBytes)
         Diagnostics.log(
@@ -751,6 +769,8 @@ class TelegramRepository(
                 partSizeBytes = part.length,
                 epochSeconds = meta.epochSeconds,
                 mimeType = meta.mimeType,
+                durationSeconds = meta.durationSeconds,
+                relativePath = meta.relativePath,
             )
             val partFileMeta = FileMeta(
                 name = SplitLogic.partFileName(meta.name, part.index, plan.size),
@@ -763,6 +783,11 @@ class TelegramRepository(
                 partFile, partFileMeta, chatId,
                 captionOverride = partMeta.encodeCaption(),
                 indexOnSent = false,
+                // Every part carries the thumbnail: whichever part the
+                // rescan sees, the group gets a thumbnail. ~30 KB next to
+                // a ~1.9 GB part is negligible, and resume-safe.
+                thumbnailFile = thumbnailFile,
+                durationSeconds = meta.durationSeconds,
             )) {
                 UploadOutcome.Success -> {
                     val messageId = _lastUpload.value
@@ -841,6 +866,28 @@ class TelegramRepository(
         val file = uploadLocalFile ?: return
         val meta = uploadMeta ?: return
         try {
+            if (currentThumbnailFile == null && currentCaptionOverride == null) {
+                // Whole-file upload (manual or Auto Backup): make the
+                // thumbnail + duration now, while the local copy exists.
+                val generated = withContext(Dispatchers.IO) {
+                    Thumbnails.generate(context, file, meta.sha256, meta.mimeType, meta.name)
+                }
+                if (generation != uploadGeneration) return
+                if (generated != null) currentThumbnailFile = generated.file
+                if (currentDurationSeconds <= 0 &&
+                    meta.mimeType.startsWith("video/")
+                ) {
+                    val seconds = withContext(Dispatchers.IO) {
+                        Thumbnails.durationSeconds(file)
+                    }
+                    if (generation != uploadGeneration) return
+                    if (seconds > 0) {
+                        currentDurationSeconds = seconds
+                        // Caption carries dur= so a rescan restores the badge.
+                        uploadMeta = meta.copy(durationSeconds = seconds)
+                    }
+                }
+            }
             val startedAt = System.currentTimeMillis()
             val tdFile = requireClient().send(
                 TdApi.PreliminaryUploadFile(
@@ -1093,6 +1140,18 @@ class TelegramRepository(
         }
     }
 
+    /** Local JPEG as a TDLib document thumbnail, or null when none. */
+    private fun inputThumbnail(): TdApi.InputThumbnail? {
+        val file = currentThumbnailFile?.takeIf { it.exists() && it.length() > 0 }
+            ?: return null
+        val bounds = android.graphics.BitmapFactory.Options()
+            .apply { inJustDecodeBounds = true }
+        android.graphics.BitmapFactory.decodeFile(file.absolutePath, bounds)
+        val width = bounds.outWidth.takeIf { it > 0 } ?: 320
+        val height = bounds.outHeight.takeIf { it > 0 } ?: 240
+        return TdApi.InputThumbnail(TdApi.InputFileLocal(file.absolutePath), width, height)
+    }
+
     private suspend fun sendUploadedMessage(chatId: Long, fileId: Int, meta: FileMeta, generation: Int) {
         _transfer.update {
             it.copy(phase = TransferPhase.Sending, doneBytes = it.totalBytes, speedBps = 0,
@@ -1110,7 +1169,11 @@ class TelegramRepository(
                     ),
                     null,
                     TdApi.InputMessageDocument(
-                        TdApi.InputDocument(TdApi.InputFileId(fileId), null, true),
+                        TdApi.InputDocument(
+                            TdApi.InputFileId(fileId),
+                            inputThumbnail(),
+                            true,
+                        ),
                         TdApi.FormattedText(caption, emptyArray()),
                     ),
                 ),
@@ -1293,6 +1356,10 @@ class TelegramRepository(
                             tdFileId = doc.document.id,
                             thumbTdFileId = doc.thumbnail?.file?.id ?: 0,
                             localPath = uploadLocalFile?.absolutePath,
+                            thumbPath = currentThumbnailFile?.absolutePath,
+                            durationSeconds = currentDurationSeconds
+                                .takeIf { it > 0 } ?: meta.durationSeconds,
+                            relativePath = meta.relativePath,
                             accountId = accountStamp(),
                         ),
                     )
@@ -1342,8 +1409,21 @@ class TelegramRepository(
                 runCatching { scanFolder(chatId) }
                 val alreadyDone = dao.fileParts(chatId, meta.sha256)
                     .map { it.partIndex }.toSet()
+                // Thumbnail/duration come from the whole original: part
+                // files are byte ranges and cannot be decoded as video.
+                val thumb = withContext(Dispatchers.IO) {
+                    Thumbnails.generate(context, file, meta.sha256, meta.mimeType, meta.name)
+                }
+                val duration = if (meta.mimeType.startsWith("video/")) {
+                    withContext(Dispatchers.IO) { Thumbnails.durationSeconds(file) }
+                } else {
+                    0
+                }
                 uploadSplitParts(
-                    meta = meta,
+                    meta = meta.copy(
+                        durationSeconds = duration.takeIf { it > 0 }
+                            ?: meta.durationSeconds,
+                    ),
                     chatId = chatId,
                     alreadyDoneParts = alreadyDone,
                     createPartFile = { part ->
@@ -1356,6 +1436,7 @@ class TelegramRepository(
                         }
                     },
                     onPartDone = { _, _, _ -> },
+                    thumbnailFile = thumb?.file,
                 )
             } else {
                 uploadAndAwait(file, meta, chatId)
@@ -1424,6 +1505,10 @@ class TelegramRepository(
                 if (!missing) return@withLock existing
                 Diagnostics.log("folders", "folder '$name' channel gone; recreating")
                 dao.deleteFilesInFolder(existing.chatId)
+                dao.deleteFilePartsInFolder(existing.chatId)
+                dao.deleteBackupPartsInFolder(existing.chatId)
+                dao.deleteBackupItemsInFolder(existing.chatId)
+                dao.deleteBackupFolderMapping(existing.chatId)
                 dao.deleteFolder(existing.chatId)
             }
             createFolderInternal(name)
@@ -1588,6 +1673,10 @@ class TelegramRepository(
                 dao.upsertFolder(
                     FolderEntity(chatId, clean, existing?.createdAtEpochSeconds ?: 0, accountStamp()),
                 )
+                // Auto Backup mapping must follow, or the next run would
+                // recreate a folder under the old name.
+                dao.updateBackupFolderName(chatId, clean)
+                dao.updateBackupItemFolderName(chatId, clean)
                 persistRegistryFromDb()
             }.onFailure {
                 Diagnostics.log("folders", "rename failed: ${it.message}")
@@ -1602,6 +1691,13 @@ class TelegramRepository(
                 requireClient().send(TdApi.DeleteChat(chatId))
                 dao.deleteFilesInFolder(chatId)
                 dao.deleteFilePartsInFolder(chatId)
+                // Backup queue/mapping for this folder go too: counts stay
+                // true, and if the source folder is still ticked the next
+                // backup recreates the folder and re-uploads. To remove a
+                // backup folder for good, untick its source folder first.
+                dao.deleteBackupPartsInFolder(chatId)
+                dao.deleteBackupItemsInFolder(chatId)
+                dao.deleteBackupFolderMapping(chatId)
                 dao.deleteFolder(chatId)
                 persistRegistryFromDb()
                 Diagnostics.log("folders", "deleted folder id=$chatId")
@@ -1647,8 +1743,13 @@ class TelegramRepository(
                         tdFileId = doc.document.document.id,
                         thumbTdFileId = doc.document.thumbnail?.file?.id ?: 0,
                         localPath = prev?.localPath,
-                        thumbPath = prev?.thumbPath,
-                        durationSeconds = prev?.durationSeconds ?: 0,
+                        thumbPath = prev?.thumbPath?.takeIf { File(it).exists() }
+                            ?: Thumbnails.existing(context, captionMeta?.sha256 ?: "")
+                                ?.absolutePath,
+                        durationSeconds = captionMeta?.durationSeconds
+                            ?.takeIf { it > 0 } ?: prev?.durationSeconds ?: 0,
+                        relativePath = captionMeta?.relativePath
+                            ?: prev?.relativePath ?: "",
                         accountId = accountStamp(),
                     ),
                 )
@@ -1680,10 +1781,16 @@ class TelegramRepository(
                     mimeType = meta.mimeType,
                     epochSeconds = meta.epochSeconds,
                     tdFileId = representative.third.document.id,
-                    thumbTdFileId = 0,
+                    thumbTdFileId = byIndex.values
+                        .firstNotNullOfOrNull { it.third.thumbnail?.file?.id } ?: 0,
                     localPath = prev?.localPath,
-                    thumbPath = prev?.thumbPath,
-                    durationSeconds = prev?.durationSeconds ?: 0,
+                    thumbPath = prev?.thumbPath?.takeIf { File(it).exists() }
+                        ?: Thumbnails.existing(context, groupSha)?.absolutePath,
+                    durationSeconds = meta.durationSeconds.takeIf { it > 0 }
+                        ?: prev?.durationSeconds ?: 0,
+                    relativePath = meta.relativePath.ifBlank {
+                        prev?.relativePath ?: ""
+                    },
                     partCount = totalParts,
                     partsPresent = byIndex.size,
                     accountId = accountStamp(),
@@ -1713,6 +1820,168 @@ class TelegramRepository(
         dao.deleteFilePartsInFolder(chatId)
         if (fileParts.isNotEmpty()) dao.upsertFileParts(fileParts)
         Diagnostics.log("folders", "scanned folder $chatId: ${found.size} file(s)")
+    }
+
+
+    /**
+     * Permanently deletes files from Telegram + the local index. Split
+     * files lose every part message. There is no Trash yet (Phase 3):
+     * the UI confirmation must say this cannot be undone. Backed-up
+     * files get a 'deleted' tombstone so Auto Backup does not resurrect
+     * a file the user deliberately deleted.
+     * Returns how many files were deleted.
+     */
+    suspend fun deleteFiles(entities: List<FileEntity>): Int {
+        if (entities.isEmpty()) return 0
+        val client = requireClient()
+        var deleted = 0
+        for ((chatId, group) in entities.groupBy { it.chatId }) {
+            val messageIds = ArrayList<Long>()
+            for (entity in group) {
+                if (entity.partCount > 1) {
+                    val parts = dao.fileParts(chatId, entity.sha256)
+                    if (parts.isNotEmpty()) {
+                        messageIds += parts.map { it.messageId }
+                    } else {
+                        messageIds += entity.messageId
+                    }
+                } else {
+                    messageIds += entity.messageId
+                }
+            }
+            client.send(
+                TdApi.DeleteMessages(
+                    chatId,
+                    messageIds.distinct().toLongArray(),
+                    true,
+                ),
+            )
+            for (entity in group) {
+                dao.deleteFile(chatId, entity.messageId)
+                if (entity.partCount > 1) {
+                    dao.deleteFilePartsForGroup(chatId, entity.sha256)
+                }
+                if (entity.sha256.isNotBlank()) {
+                    dao.markBackupDeletedByHash(entity.sha256, chatId)
+                }
+                deleted++
+            }
+            Diagnostics.log(
+                "gallery",
+                "deleted ${group.size} file(s) (${messageIds.size} message(s)) from folder $chatId",
+            )
+        }
+        return deleted
+    }
+
+    /**
+     * Renames a file: caption metadata on Telegram (every part for split
+     * files) + the local index, so a rescan keeps the new name.
+     */
+    suspend fun renameFile(entity: FileEntity, newName: String) {
+        val clean = newName.trim().take(200)
+        require(clean.isNotEmpty()) { "Name must not be empty" }
+        val client = requireClient()
+        if (entity.partCount > 1) {
+            val parts = dao.fileParts(entity.chatId, entity.sha256)
+                .distinctBy { it.partIndex }
+            require(parts.isNotEmpty()) { "Split parts not found in index" }
+            for (part in parts) {
+                val partMeta = PartMeta(
+                    groupSha256 = entity.sha256,
+                    partIndex = part.partIndex,
+                    totalParts = entity.partCount,
+                    name = clean,
+                    totalSizeBytes = entity.sizeBytes,
+                    sha256 = entity.sha256,
+                    partSha256 = part.partSha256,
+                    partSizeBytes = part.partSizeBytes,
+                    epochSeconds = entity.epochSeconds,
+                    mimeType = entity.mimeType,
+                    durationSeconds = entity.durationSeconds,
+                    relativePath = entity.relativePath,
+                )
+                client.send(
+                    TdApi.EditMessageCaption(
+                        entity.chatId,
+                        part.messageId,
+                        null,
+                        TdApi.FormattedText(partMeta.encodeCaption(), emptyArray()),
+                        false,
+                    ),
+                )
+            }
+        } else {
+            val meta = FileMeta(
+                name = clean,
+                sizeBytes = entity.sizeBytes,
+                sha256 = entity.sha256,
+                epochSeconds = entity.epochSeconds,
+                mimeType = entity.mimeType,
+                durationSeconds = entity.durationSeconds,
+                relativePath = entity.relativePath,
+            )
+            client.send(
+                TdApi.EditMessageCaption(
+                    entity.chatId,
+                    entity.messageId,
+                    null,
+                    TdApi.FormattedText(meta.encodeCaption(), emptyArray()),
+                    false,
+                ),
+            )
+        }
+        dao.renameFile(entity.chatId, entity.messageId, clean)
+        Diagnostics.log("gallery", "renamed '${entity.name}' to '$clean'")
+    }
+
+    /**
+     * Best-effort: attach a locally generated thumbnail to an older
+     * message that has none on the server (uploaded before thumbnails
+     * existed), by editing its media with the same file + caption.
+     * Failure is harmless: the local thumbnail cache still works.
+     */
+    suspend fun backfillThumbnail(entity: FileEntity, thumbnailFile: File) {
+        if (entity.thumbTdFileId != 0 || entity.tdFileId == 0) return
+        if (entity.partCount > 1) return // part messages keep local thumb
+        val bounds = android.graphics.BitmapFactory.Options()
+            .apply { inJustDecodeBounds = true }
+        android.graphics.BitmapFactory.decodeFile(thumbnailFile.absolutePath, bounds)
+        val width = bounds.outWidth.takeIf { it > 0 } ?: return
+        val height = bounds.outHeight.takeIf { it > 0 } ?: return
+        val meta = FileMeta(
+            name = entity.name,
+            sizeBytes = entity.sizeBytes,
+            sha256 = entity.sha256,
+            epochSeconds = entity.epochSeconds,
+            mimeType = entity.mimeType,
+            durationSeconds = entity.durationSeconds,
+            relativePath = entity.relativePath,
+        )
+        runCatching {
+            requireClient().send(
+                TdApi.EditMessageMedia(
+                    entity.chatId,
+                    entity.messageId,
+                    null,
+                    TdApi.InputMessageDocument(
+                        TdApi.InputDocument(
+                            TdApi.InputFileId(entity.tdFileId),
+                            TdApi.InputThumbnail(
+                                TdApi.InputFileLocal(thumbnailFile.absolutePath),
+                                width,
+                                height,
+                            ),
+                            true,
+                        ),
+                        TdApi.FormattedText(meta.encodeCaption(), emptyArray()),
+                    ),
+                ),
+            )
+            Diagnostics.log("thumb", "backfilled server thumbnail for '${entity.name}'")
+        }.onFailure {
+            Diagnostics.log("thumb", "thumbnail backfill failed: ${it.message}")
+        }
     }
 
     /**
@@ -1802,7 +2071,7 @@ class TelegramRepository(
 
     companion object {
         const val TEST_CHANNEL_TITLE = "TeleVault: Phase0 Test"
-        const val APP_VERSION = "0.2.0-phase2"
+        const val APP_VERSION = "0.2.1-phase2"
         const val SEND_TIMEOUT_MS = 300_000L
         const val BUSY_WAIT_TIMEOUT_MS = 30 * 60_000L
     }

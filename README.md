@@ -2,9 +2,14 @@
 
 Telegram-কে ক্লাউড স্টোরেজ হিসেবে ব্যবহার করা Android অ্যাপ — নিজের Telegram
 অ্যাকাউন্টে MTProto/TDLib লগইন (বট নয়), ফোল্ডার = private channel, ফাইল
-document হিসেবে (original quality)। Public-এ ছাড়ার উপযোগী করে বানানো হচ্ছে:
-প্রত্যেক ব্যবহারকারী নিজের api_id/api_hash ব্যবহার করবে, public APK-তে কারো
-credential embedded থাকবে না।
+document হিসেবে (original quality)।
+
+**সিদ্ধান্ত (২০২৬-১২-১৫):** TeleVault Play Store-এর জন্য নয় — শুধু মালিক ও
+তাঁর বন্ধুদের জন্য। তাই Play policy-র সীমা প্রযোজ্য নয়: folder upload ও
+ভবিষ্যৎ local file manager-এর জন্য `MANAGE_EXTERNAL_STORAGE` (All files
+access) ব্যবহার করা হয়। তবে repo public, তাই কোনো secret/api_hash কোডে
+বা build-এ থাকে না: **প্রত্যেকে নিজের api_id/api_hash বসাবে** (setup wizard
+যেমন আছে তেমনই), embedded credential নেই।
 
 পুরো পরিকল্পনা: `My-Storage-Plan.md` (Phase 0 → Phase 6)।
 
@@ -39,8 +44,18 @@ credential embedded থাকবে না।
   Gallery-তে একটাই item; ডাউনলোডে সব part জোড়া লেগে SHA-256 যাচাই
   হয়ে হুবহু আসল ফাইল ফেরত আসে।
 
-Vault, Trash, Face Recognition পরের phase-গুলোতে আসবে।
-Public release-এর আগে signing key, privacy policy ও Play Store প্রস্তুতি বাকি।
+- **0.2.1 fix:** Auto Backup আর app icon/resource ফোল্ডার (drawable-*,
+  mipmap-*, cache, hidden, Android/data…) বা 10KB-র ছোট ছবি তোলে না;
+  Settings-এ কোন কোন source folder ব্যাকআপ হবে tick দিয়ে বাছা যায়।
+  Gallery-তে long-press করে mark/select, select-all, Delete (স্থায়ী,
+  Trash Phase 3-তে), Rename, Download, Share/Open, Details। Video
+  thumbnail আপলোডের সময় বানিয়ে document-এর সঙ্গে পাঠানো হয় +
+  duration badge। **Folder upload:** Gallery → Upload folder → All files
+  access দিয়ে যেকোনো ফোল্ডার বেছে পুরোটা (subfolderসহ) একই নামের
+  TeleVault ফোল্ডারে ওঠে; system picker (SAF) fallback হিসেবেও আছে।
+
+Vault, Trash, Face Recognition ও পূর্ণ local file manager পরের
+phase-গুলোতে আসবে (Phase 3: file manager + multi-account + Trash)।
 
 ## TDLib কীভাবে আসে
 

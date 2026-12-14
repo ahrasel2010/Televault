@@ -110,6 +110,10 @@ data class PartMeta(
     val partSizeBytes: Long,
     val epochSeconds: Long,
     val mimeType: String,
+    /** Whole-file video duration in seconds, 0 when unknown. */
+    val durationSeconds: Int = 0,
+    /** Path inside an uploaded folder, empty for single files. */
+    val relativePath: String = "",
 ) {
     fun encodeCaption(): String {
         fun enc(s: String): String =
@@ -119,7 +123,9 @@ data class PartMeta(
             "MS1P|group=$groupSha256|part=$partIndex|parts=$totalParts" +
                 "|name=${enc(shortName)}|size=$totalSizeBytes|sha256=$sha256" +
                 "|psha256=$partSha256|psize=$partSizeBytes|ts=$epochSeconds" +
-                "|mime=${enc(mimeType)}"
+                "|mime=${enc(mimeType)}" +
+                (if (durationSeconds > 0) "|dur=$durationSeconds" else "") +
+                (if (relativePath.isNotBlank()) "|rp=${enc(relativePath)}" else "")
         var caption = build()
         while (caption.length > FileMeta.CAPTION_LIMIT && shortName.isNotEmpty()) {
             shortName = shortName.dropLast(maxOf(1, shortName.length / 4))
@@ -162,6 +168,8 @@ data class PartMeta(
                 partSizeBytes = partSize,
                 epochSeconds = fields["ts"]?.toLongOrNull() ?: 0L,
                 mimeType = dec(fields["mime"]) ?: "application/octet-stream",
+                durationSeconds = fields["dur"]?.toIntOrNull()?.takeIf { it > 0 } ?: 0,
+                relativePath = dec(fields["rp"]) ?: "",
             )
         }
     }

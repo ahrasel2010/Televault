@@ -1,6 +1,10 @@
 package app.televault.ui
 
 import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import android.os.Environment
+import android.provider.Settings
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.widget.MediaController
@@ -9,11 +13,16 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
@@ -22,6 +31,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
@@ -613,8 +623,11 @@ private fun TransferCard(viewModel: AppViewModel) {
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun GalleryScreen(viewModel: AppViewModel) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val folders by viewModel.folders.collectAsState()
     val files by viewModel.files.collectAsState()
     val preparing by viewModel.preparing.collectAsState()
@@ -623,6 +636,19 @@ private fun GalleryScreen(viewModel: AppViewModel) {
     var selected by remember { mutableStateOf<FileEntity?>(null) }
     var uploadFolder by remember { mutableStateOf<FolderEntity?>(null) }
     var chooseFolderForUpload by remember { mutableStateOf(false) }
+    // Long-press marking (multi-select).
+    var marked by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var showDeleteConfirm by remember { mutableStateOf(false) }
+    var renameTarget by remember { mutableStateOf<FileEntity?>(null) }
+    var detailsTarget by remember { mutableStateOf<FileEntity?>(null) }
+    var showFolderBrowser by remember { mutableStateOf(false) }
+    var downloadingSelection by remember { mutableStateOf(false) }
+
+    fun fileKey(file: FileEntity) = "${file.chatId}:${file.messageId}"
+    fun toggleMarked(file: FileEntity) {
+        val key = fileKey(file)
+        marked = if (key in marked) marked - key else marked + key
+    }
 
     val picker = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenMultipleDocuments(),
@@ -630,6 +656,44 @@ private fun GalleryScreen(viewModel: AppViewModel) {
         val folder = uploadFolder
         if (uris.isNotEmpty() && folder != null) {
             viewModel.onFilesPicked(uris, folder.chatId)
+        }
+    }
+    val folderPicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocumentTree(),
+    ) { uri ->
+        if (uri != null) viewModel.onFolderPicked(uri)
+    }
+
+    val visible = files.filter {
+        (folderFilter == null || it.chatId == folderFilter) &&
+            mediaKindOf(it.mimeType, it.name) == kind
+    }
+    val markedFiles = files.filter { fileKey(it) in marked }
+
+    fun downloadThen(targets: List<FileEntity>, action: String) {
+        if (downloadingSelection || targets.isEmpty()) return
+        downloadingSelection = true
+        scope.launch {
+            val downloaded = ArrayList<Pair<FileEntity, String>>()
+            for (file in targets) {
+                val path = runCatching { viewModel.ensureDownloaded(file) }.getOrNull()
+                if (path != null) downloaded += file to path
+            }
+            downloadingSelection = false
+            when {
+                downloaded.isEmpty() ->
+                    viewModel.showNotice("Download failed. Check connection and try again.")
+                action == "share" -> shareFiles(
+                    context,
+                    downloaded.map { (file, path) -> path to file.mimeType },
+                )
+                action == "open" -> openExternally(
+                    context, downloaded.first().second, downloaded.first().first.mimeType,
+                )
+                else -> viewModel.showNotice(
+                    "${downloaded.size} file(s) downloaded to this phone.",
+                )
+            }
         }
     }
 
@@ -640,27 +704,30 @@ private fun GalleryScreen(viewModel: AppViewModel) {
         ) {
             FilterChip(
                 selected = folderFilter == null,
-                onClick = { folderFilter = null },
+                onClick = { folderFilter = null; marked = emptySet() },
                 label = { Text("All folders") },
             )
             folders.forEach { folder ->
                 FilterChip(
                     selected = folderFilter == folder.chatId,
-                    onClick = { folderFilter = folder.chatId },
+                    onClick = { folderFilter = folder.chatId; marked = emptySet() },
                     label = { Text(folder.name) },
                 )
             }
         }
-        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
             listOf(MediaKind.Photo to "Photos", MediaKind.Video to "Videos", MediaKind.File to "Files")
                 .forEach { (k, label) ->
                     FilterChip(
                         selected = kind == k,
-                        onClick = { kind = k },
+                        onClick = { kind = k; marked = emptySet() },
                         label = { Text(label) },
                     )
                 }
-            Spacer(Modifier.weight(1f))
             Button(
                 onClick = {
                     val target = folders.firstOrNull { it.chatId == folderFilter }
@@ -676,12 +743,67 @@ private fun GalleryScreen(viewModel: AppViewModel) {
                 },
                 enabled = folders.isNotEmpty() && !preparing,
             ) { Text(if (preparing) "Preparing…" else "Upload") }
+            OutlinedButton(
+                onClick = { showFolderBrowser = true },
+                enabled = !preparing,
+            ) { Text("Upload folder") }
         }
 
-        val visible = files.filter {
-            (folderFilter == null || it.chatId == folderFilter) &&
-                mediaKindOf(it.mimeType, it.name) == kind
+        if (markedFiles.isNotEmpty()) {
+            Card(modifier = Modifier.fillMaxWidth()) {
+                Column(
+                    Modifier.padding(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text(
+                        "${markedFiles.size} selected" +
+                            if (downloadingSelection) " • downloading…" else "",
+                        style = MaterialTheme.typography.titleSmall,
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        OutlinedButton(
+                            onClick = { marked = visible.map { fileKey(it) }.toSet() },
+                        ) { Text("Select all") }
+                        OutlinedButton(onClick = { marked = emptySet() }) {
+                            Text("Clear")
+                        }
+                        OutlinedButton(
+                            onClick = { downloadThen(markedFiles, "download") },
+                            enabled = !downloadingSelection,
+                        ) { Text("Download") }
+                        OutlinedButton(
+                            onClick = { downloadThen(markedFiles, "share") },
+                            enabled = !downloadingSelection,
+                        ) { Text("Share") }
+                        OutlinedButton(
+                            onClick = { downloadThen(markedFiles, "open") },
+                            enabled = !downloadingSelection && markedFiles.size == 1,
+                        ) { Text("Open") }
+                        OutlinedButton(
+                            onClick = { renameTarget = markedFiles.firstOrNull() },
+                            enabled = markedFiles.size == 1,
+                        ) { Text("Rename") }
+                        OutlinedButton(
+                            onClick = { detailsTarget = markedFiles.firstOrNull() },
+                            enabled = markedFiles.size == 1,
+                        ) { Text("Details") }
+                        Button(onClick = { showDeleteConfirm = true }) {
+                            Text("Delete")
+                        }
+                    }
+                }
+            }
+        } else if (visible.isNotEmpty()) {
+            Text(
+                "Long-press a photo/video/file to select it for delete, " +
+                    "rename, download or share.",
+                style = MaterialTheme.typography.bodySmall,
+            )
         }
+
         if (visible.isEmpty()) {
             Text(
                 when {
@@ -708,7 +830,19 @@ private fun GalleryScreen(viewModel: AppViewModel) {
                         )
                     }
                     items(dayFiles, key = { "${it.chatId}:${it.messageId}" }) { file ->
-                        GalleryCell(viewModel, file) { selected = file }
+                        GalleryCell(
+                            viewModel = viewModel,
+                            file = file,
+                            marked = fileKey(file) in marked,
+                            onClick = {
+                                if (marked.isNotEmpty()) {
+                                    toggleMarked(file)
+                                } else {
+                                    selected = file
+                                }
+                            },
+                            onLongClick = { toggleMarked(file) },
+                        )
                     }
                 }
             }
@@ -737,15 +871,333 @@ private fun GalleryScreen(viewModel: AppViewModel) {
         )
     }
 
+    if (showFolderBrowser) {
+        FolderBrowserDialog(
+            onDismiss = { showFolderBrowser = false },
+            onUploadFolder = { dir ->
+                showFolderBrowser = false
+                viewModel.onFolderPathPicked(dir)
+            },
+            onUseSystemPicker = {
+                showFolderBrowser = false
+                folderPicker.launch(null)
+            },
+        )
+    }
+
+    if (showDeleteConfirm && markedFiles.isNotEmpty()) {
+        DeleteFilesDialog(
+            files = markedFiles,
+            onDismiss = { showDeleteConfirm = false },
+            onConfirm = {
+                showDeleteConfirm = false
+                viewModel.deleteFiles(markedFiles)
+                marked = emptySet()
+            },
+        )
+    }
+
+    renameTarget?.let { file ->
+        NameDialog(
+            title = "Rename file",
+            initial = file.name,
+            confirmLabel = "Rename",
+            label = "File name",
+            onDismiss = { renameTarget = null },
+            onConfirm = { newName ->
+                renameTarget = null
+                marked = emptySet()
+                viewModel.renameFile(file, newName)
+            },
+        )
+    }
+
+    detailsTarget?.let { file ->
+        FileDetailsDialog(
+            file = file,
+            folderName = folders.firstOrNull { it.chatId == file.chatId }?.name,
+            onDismiss = { detailsTarget = null },
+        )
+    }
+
     selected?.let { file ->
-        FileDetailDialog(viewModel, file) { selected = null }
+        // Re-read the freshest copy (rename/download updates the index).
+        val fresh = files.firstOrNull {
+            it.chatId == file.chatId && it.messageId == file.messageId
+        } ?: file
+        FileDetailDialog(
+            viewModel = viewModel,
+            file = fresh,
+            folderName = folders.firstOrNull { it.chatId == fresh.chatId }?.name,
+            onClose = { selected = null },
+        )
     }
 }
 
 @Composable
-private fun GalleryCell(viewModel: AppViewModel, file: FileEntity, onClick: () -> Unit) {
+private fun DeleteFilesDialog(
+    files: List<FileEntity>,
+    onDismiss: () -> Unit,
+    onConfirm: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Text(
+                if (files.size == 1) "Delete '${files.first().name}'?"
+                else "Delete ${files.size} files?",
+            )
+        },
+        text = {
+            Text(
+                "This permanently deletes " +
+                    if (files.size == 1) "the file" else "these files" +
+                    " from Telegram (split files lose every part). " +
+                    "There is no Trash yet, so this cannot be undone. " +
+                    "Auto Backup will not re-upload a deleted file. " +
+                    "The original on your phone, if it still exists, is not touched.",
+            )
+        },
+        confirmButton = {
+            Button(onClick = onConfirm) { Text("Delete permanently") }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel") }
+        },
+    )
+}
+
+@Composable
+private fun FileDetailsDialog(
+    file: FileEntity,
+    folderName: String?,
+    onDismiss: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Details") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(file.name, style = MaterialTheme.typography.titleSmall)
+                Text("Size: ${formatBytes(file.sizeBytes)}")
+                Text("Date: ${dayLabel(file.epochSeconds)}")
+                if (folderName != null) Text("Folder: $folderName")
+                if (file.relativePath.isNotBlank()) {
+                    Text("Inside folder: ${file.relativePath}/")
+                }
+                Text("Type: ${file.mimeType}")
+                if (file.durationSeconds > 0) {
+                    Text("Duration: ${formatDuration(file.durationSeconds)}")
+                }
+                if (file.partCount > 1) {
+                    Text("Stored in ${file.partsPresent}/${file.partCount} parts")
+                }
+                if (file.sha256.isNotBlank()) {
+                    SelectionContainer {
+                        Text(
+                            "SHA-256: ${file.sha256}",
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) { Text("Close") }
+        },
+    )
+}
+
+/**
+ * Direct-path folder browser for folder upload (All files access).
+ * TeleVault is a private owner+friends app, not a Play Store release,
+ * so MANAGE_EXTERNAL_STORAGE is used deliberately; the system SAF
+ * picker stays available as a fallback.
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun FolderBrowserDialog(
+    onDismiss: () -> Unit,
+    onUploadFolder: (File) -> Unit,
+    onUseSystemPicker: () -> Unit,
+) {
+    val context = LocalContext.current
+    var refreshTick by remember { mutableStateOf(0) }
+    val hasAllFilesAccess = remember(refreshTick) {
+        Build.VERSION.SDK_INT < 30 || Environment.isExternalStorageManager()
+    }
+    val storageRoot = remember { Environment.getExternalStorageDirectory() }
+    var currentDir by remember { mutableStateOf(storageRoot) }
+    val subDirs = remember(currentDir, hasAllFilesAccess, refreshTick) {
+        if (!hasAllFilesAccess) {
+            emptyList()
+        } else {
+            currentDir.listFiles()
+                ?.filter { it.isDirectory }
+                ?.sortedBy { it.name.lowercase() }
+                ?: emptyList()
+        }
+    }
+    val fileCountHere = remember(currentDir, hasAllFilesAccess, refreshTick) {
+        if (!hasAllFilesAccess) {
+            0
+        } else {
+            runCatching {
+                currentDir.walkTopDown()
+                    .onEnter { dir -> dir == currentDir || !dir.name.startsWith(".") }
+                    .count { it.isFile }
+            }.getOrDefault(0)
+        }
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Upload a folder") },
+        text = {
+            Column(
+                modifier = Modifier
+                    .heightIn(max = 460.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                if (!hasAllFilesAccess) {
+                    Text(
+                        "To browse and upload any folder on the phone, " +
+                            "TeleVault needs \"All files access\". Tap below, " +
+                            "turn it on for TeleVault, then come back and " +
+                            "tap \"I granted it\".",
+                    )
+                    Text(
+                        "ফোনের যেকোনো ফোল্ডার আপলোড করতে \"All files access\" " +
+                            "অনুমতি লাগবে — নিচের বোতামে গিয়ে TeleVault-এর " +
+                            "জন্য চালু করে ফিরে আসুন।",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    Button(
+                        onClick = { openAllFilesAccessSettings(context) },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) { Text("Grant All files access") }
+                    OutlinedButton(
+                        onClick = { refreshTick++ },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) { Text("I granted it") }
+                    OutlinedButton(
+                        onClick = onUseSystemPicker,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) { Text("Use system folder picker instead") }
+                } else {
+                    Text(
+                        currentDir.absolutePath,
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    Text(
+                        "$fileCountHere file(s) in this folder including " +
+                            "subfolders (hidden folders are skipped). They " +
+                            "upload into a TeleVault folder named " +
+                            "\"${currentDir.name}\".",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    if (currentDir.absolutePath != storageRoot.absolutePath) {
+                        OutlinedButton(
+                            onClick = {
+                                currentDir.parentFile?.let { currentDir = it }
+                            },
+                        ) { Text("Up one folder") }
+                    }
+                    subDirs.forEach { dir ->
+                        TextButton(
+                            onClick = { currentDir = dir },
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(
+                                dir.name,
+                                modifier = Modifier.fillMaxWidth(),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                    if (subDirs.isEmpty()) {
+                        Text(
+                            "No subfolders here.",
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            if (hasAllFilesAccess) {
+                Button(
+                    onClick = { onUploadFolder(currentDir) },
+                    enabled = fileCountHere > 0,
+                ) { Text("Upload this folder") }
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel") }
+        },
+    )
+}
+
+private fun openAllFilesAccessSettings(context: android.content.Context) {
+    val opened = runCatching {
+        context.startActivity(
+            Intent(
+                Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                Uri.parse("package:${context.packageName}"),
+            ),
+        )
+    }.isSuccess
+    if (!opened) {
+        runCatching {
+            context.startActivity(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION))
+        }
+    }
+}
+
+private fun shareFiles(
+    context: android.content.Context,
+    files: List<Pair<String, String>>,
+) {
+    if (files.isEmpty()) return
+    runCatching {
+        val uris = files.map { (path, _) ->
+            FileProvider.getUriForFile(
+                context, context.packageName + ".fileprovider", File(path),
+            )
+        }
+        val intent = if (uris.size == 1) {
+            Intent(Intent.ACTION_SEND).apply {
+                type = files.first().second.ifBlank { "*/*" }
+                putExtra(Intent.EXTRA_STREAM, uris.first())
+            }
+        } else {
+            Intent(Intent.ACTION_SEND_MULTIPLE).apply {
+                type = "*/*"
+                putParcelableArrayListExtra(Intent.EXTRA_STREAM, ArrayList(uris))
+            }
+        }
+        intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        context.startActivity(Intent.createChooser(intent, "Share file"))
+    }.onFailure {
+        Diagnostics.log("share", "share failed: ${it.message}")
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun GalleryCell(
+    viewModel: AppViewModel,
+    file: FileEntity,
+    marked: Boolean,
+    onClick: () -> Unit,
+    onLongClick: () -> Unit,
+) {
     val kind = mediaKindOf(file.mimeType, file.name)
-    val thumbPath by produceState<String?>(null, file.chatId, file.messageId, file.thumbPath) {
+    val thumbPath by produceState<String?>(
+        null, file.chatId, file.messageId, file.thumbPath, file.thumbTdFileId,
+    ) {
         value = runCatching { viewModel.ensureThumbnail(file) }.getOrNull()
     }
     Box(
@@ -753,7 +1205,18 @@ private fun GalleryCell(viewModel: AppViewModel, file: FileEntity, onClick: () -
             .aspectRatio(1f)
             .clip(RoundedCornerShape(8.dp))
             .background(MaterialTheme.colorScheme.surfaceVariant)
-            .clickable { onClick() },
+            .then(
+                if (marked) {
+                    Modifier.border(
+                        3.dp,
+                        MaterialTheme.colorScheme.primary,
+                        RoundedCornerShape(8.dp),
+                    )
+                } else {
+                    Modifier
+                },
+            )
+            .combinedClickable(onClick = onClick, onLongClick = onLongClick),
     ) {
         val bitmap = rememberBitmap(thumbPath)
         if (bitmap != null) {
@@ -773,6 +1236,37 @@ private fun GalleryCell(viewModel: AppViewModel, file: FileEntity, onClick: () -
                 modifier = Modifier.align(Alignment.Center),
                 style = MaterialTheme.typography.labelMedium,
             )
+        }
+        if (kind == MediaKind.Video) {
+            Text(
+                if (file.durationSeconds > 0) {
+                    "▶ ${formatDuration(file.durationSeconds)}"
+                } else {
+                    "▶"
+                },
+                color = Color.White,
+                fontSize = 10.sp,
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(4.dp)
+                    .background(Color.Black.copy(alpha = 0.55f), RoundedCornerShape(4.dp))
+                    .padding(horizontal = 4.dp, vertical = 1.dp),
+            )
+        }
+        if (marked) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .padding(4.dp)
+                    .size(22.dp)
+                    .background(
+                        MaterialTheme.colorScheme.primary,
+                        RoundedCornerShape(11.dp),
+                    ),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text("✓", color = MaterialTheme.colorScheme.onPrimary, fontSize = 13.sp)
+            }
         }
         Column(
             modifier = Modifier
@@ -807,8 +1301,14 @@ private fun GalleryCell(viewModel: AppViewModel, file: FileEntity, onClick: () -
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun FileDetailDialog(viewModel: AppViewModel, file: FileEntity, onClose: () -> Unit) {
+private fun FileDetailDialog(
+    viewModel: AppViewModel,
+    file: FileEntity,
+    folderName: String?,
+    onClose: () -> Unit,
+) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var localPath by remember(file.chatId, file.messageId) {
@@ -816,9 +1316,12 @@ private fun FileDetailDialog(viewModel: AppViewModel, file: FileEntity, onClose:
     }
     var downloading by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
+    var showDelete by remember { mutableStateOf(false) }
+    var showRename by remember { mutableStateOf(false) }
+    var showDetails by remember { mutableStateOf(false) }
     val kind = mediaKindOf(file.mimeType, file.name)
 
-    fun download(thenOpen: Boolean) {
+    fun download(then: String) {
         if (downloading) return
         downloading = true
         error = null
@@ -835,7 +1338,10 @@ private fun FileDetailDialog(viewModel: AppViewModel, file: FileEntity, onClose:
                 }
             } else {
                 localPath = path
-                if (thenOpen) openExternally(context, path, file.mimeType)
+                when (then) {
+                    "open" -> openExternally(context, path, file.mimeType)
+                    "share" -> shareFiles(context, listOf(path to file.mimeType))
+                }
             }
         }
     }
@@ -848,12 +1354,16 @@ private fun FileDetailDialog(viewModel: AppViewModel, file: FileEntity, onClose:
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
-                    "${formatBytes(file.sizeBytes)} • ${dayLabel(file.epochSeconds)}" +
+                    buildString {
+                        append("${formatBytes(file.sizeBytes)} • ${dayLabel(file.epochSeconds)}")
                         if (file.durationSeconds > 0) {
-                            " • ${formatDuration(file.durationSeconds)}"
-                        } else {
-                            ""
-                        },
+                            append(" • ${formatDuration(file.durationSeconds)}")
+                        }
+                        if (folderName != null) append(" • $folderName")
+                        if (file.relativePath.isNotBlank()) {
+                            append(" • ${file.relativePath}/")
+                        }
+                    },
                 )
                 val path = localPath
                 when {
@@ -914,12 +1424,37 @@ private fun FileDetailDialog(viewModel: AppViewModel, file: FileEntity, onClose:
                 if (error != null) {
                     Text(error!!, color = MaterialTheme.colorScheme.error)
                 }
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    OutlinedButton(onClick = { showRename = true }) {
+                        Text("Rename")
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            val existing = localPath
+                            if (existing != null) {
+                                shareFiles(context, listOf(existing to file.mimeType))
+                            } else {
+                                download(then = "share")
+                            }
+                        },
+                        enabled = !downloading,
+                    ) { Text("Share") }
+                    OutlinedButton(onClick = { showDetails = true }) {
+                        Text("Details")
+                    }
+                    OutlinedButton(onClick = { showDelete = true }) {
+                        Text("Delete")
+                    }
+                }
             }
         },
         confirmButton = {
             when {
                 localPath == null -> Button(
-                    onClick = { download(thenOpen = false) },
+                    onClick = { download(then = "none") },
                     enabled = !downloading,
                 ) { Text("Download") }
                 kind == MediaKind.File -> Button(
@@ -934,6 +1469,38 @@ private fun FileDetailDialog(viewModel: AppViewModel, file: FileEntity, onClose:
             TextButton(onClick = onClose) { Text("Close") }
         },
     )
+
+    if (showDelete) {
+        DeleteFilesDialog(
+            files = listOf(file),
+            onDismiss = { showDelete = false },
+            onConfirm = {
+                showDelete = false
+                viewModel.deleteFiles(listOf(file))
+                onClose()
+            },
+        )
+    }
+    if (showRename) {
+        NameDialog(
+            title = "Rename file",
+            initial = file.name,
+            confirmLabel = "Rename",
+            label = "File name",
+            onDismiss = { showRename = false },
+            onConfirm = { newName ->
+                showRename = false
+                viewModel.renameFile(file, newName)
+            },
+        )
+    }
+    if (showDetails) {
+        FileDetailsDialog(
+            file = file,
+            folderName = folderName,
+            onDismiss = { showDetails = false },
+        )
+    }
 }
 
 private fun openExternally(context: android.content.Context, path: String, mimeType: String) {
@@ -1025,8 +1592,12 @@ private fun FoldersScreen(viewModel: AppViewModel) {
             title = { Text("Delete folder?") },
             text = {
                 Text(
-                    "\"${folder.name}\" and all files in it will be deleted from " +
-                        "Telegram. This cannot be undone.",
+                    "\"${folder.name}\" and all files in it will be permanently " +
+                        "deleted from Telegram. There is no Trash yet, so this " +
+                        "cannot be undone. If this is an Auto Backup folder and " +
+                        "its source folder is still ticked in Settings, the next " +
+                        "backup will recreate it and re-upload — untick the " +
+                        "source folder first to remove it for good.",
                 )
             },
             confirmButton = {
@@ -1049,6 +1620,7 @@ private fun NameDialog(
     confirmLabel: String,
     onDismiss: () -> Unit,
     onConfirm: (String) -> Unit,
+    label: String = "Folder name",
 ) {
     var name by remember { mutableStateOf(initial) }
     AlertDialog(
@@ -1058,7 +1630,7 @@ private fun NameDialog(
             OutlinedTextField(
                 value = name,
                 onValueChange = { name = it },
-                label = { Text("Folder name") },
+                label = { Text(label) },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
             )

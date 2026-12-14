@@ -47,6 +47,8 @@ data class FileEntity(
      */
     @ColumnInfo(defaultValue = "1") val partCount: Int = 1,
     @ColumnInfo(defaultValue = "1") val partsPresent: Int = 1,
+    /** Subfolder path for folder uploads ("sub/inner"), else empty. */
+    @ColumnInfo(defaultValue = "''") val relativePath: String = "",
     @ColumnInfo(defaultValue = "'default'") val accountId: String = "default",
 )
 
@@ -85,6 +87,8 @@ object BackupItemState {
     const val UPLOADING = "uploading"
     const val DONE = "done"
     const val FAILED = "failed"
+    /** User deleted the backed-up file from Gallery: never re-upload it. */
+    const val DELETED = "deleted"
 }
 
 /**
@@ -275,6 +279,62 @@ interface IndexDao {
     @Query("DELETE FROM backup_items")
     suspend fun clearBackupItems()
 
+    @Query("DELETE FROM backup_items WHERE mediaKey = :mediaKey")
+    suspend fun deleteBackupItem(mediaKey: String)
+
+    @Query("DELETE FROM backup_folders WHERE folderKey = :folderKey")
+    suspend fun deleteBackupFolderByKey(folderKey: String)
+
+    /** Folder deleted: drop its backup queue rows so counts stay true and
+     *  a still-selected source folder can be backed up afresh. */
+    @Query("DELETE FROM backup_items WHERE folderChatId = :chatId")
+    suspend fun deleteBackupItemsInFolder(chatId: Long)
+
+    @Query(
+        "DELETE FROM backup_parts WHERE mediaKey IN " +
+            "(SELECT mediaKey FROM backup_items WHERE folderChatId = :chatId)",
+    )
+    suspend fun deleteBackupPartsInFolder(chatId: Long)
+
+    @Query("DELETE FROM backup_folders WHERE chatId = :chatId")
+    suspend fun deleteBackupFolderMapping(chatId: Long)
+
+    /** Folder renamed: keep the source-folder mapping pointing at it, or
+     *  the next backup would recreate a folder under the old name. */
+    @Query("UPDATE backup_folders SET folderName = :name WHERE chatId = :chatId")
+    suspend fun updateBackupFolderName(chatId: Long, name: String)
+
+    @Query(
+        "UPDATE backup_items SET folderName = :name WHERE folderChatId = :chatId",
+    )
+    suspend fun updateBackupItemFolderName(chatId: Long, name: String)
+
+    // ---- Gallery delete / rename ----
+
+    @Query("DELETE FROM files WHERE chatId = :chatId AND messageId = :messageId")
+    suspend fun deleteFile(chatId: Long, messageId: Long)
+
+    @Query(
+        "DELETE FROM file_parts WHERE chatId = :chatId AND groupSha256 = :groupSha256",
+    )
+    suspend fun deleteFilePartsForGroup(chatId: Long, groupSha256: String)
+
+    @Query(
+        "UPDATE files SET name = :name WHERE chatId = :chatId AND messageId = :messageId",
+    )
+    suspend fun renameFile(chatId: Long, messageId: Long, name: String)
+
+    /**
+     * Tombstone for a Gallery-deleted backup file: the row stays (state
+     * 'deleted') so Auto Backup does not resurrect a file the user
+     * deliberately deleted. Only the copy in that folder is tombstoned.
+     */
+    @Query(
+        "UPDATE backup_items SET state = 'deleted' " +
+            "WHERE sha256 = :sha256 AND folderChatId = :chatId",
+    )
+    suspend fun markBackupDeletedByHash(sha256: String, chatId: Long)
+
     @Query("DELETE FROM backup_folders")
     suspend fun clearBackupFolders()
 }
@@ -285,7 +345,7 @@ interface IndexDao {
         BackupItemEntity::class, BackupFolderEntity::class,
         FilePartEntity::class, BackupPartEntity::class,
     ],
-    version = 2,
+    version = 3,
     exportSchema = false,
 )
 abstract class IndexDb : RoomDatabase() {
@@ -356,12 +416,22 @@ abstract class IndexDb : RoomDatabase() {
             }
         }
 
+        /** 0.2.1: folder-upload subfolder path on files. */
+        val MIGRATION_2_3 = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "ALTER TABLE `files` ADD COLUMN `relativePath` " +
+                        "TEXT NOT NULL DEFAULT ''",
+                )
+            }
+        }
+
         fun get(context: Context): IndexDb = instance ?: synchronized(this) {
             instance ?: Room.databaseBuilder(
                 context.applicationContext,
                 IndexDb::class.java,
                 "televault-index.db",
-            ).addMigrations(MIGRATION_1_2)
+            ).addMigrations(MIGRATION_1_2, MIGRATION_2_3)
                 // Only unknown future/older schemas fall back; 1 -> 2 keeps
                 // the index and adds the backup tables.
                 .fallbackToDestructiveMigration()

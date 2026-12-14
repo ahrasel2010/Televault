@@ -9,7 +9,9 @@ import java.nio.charset.StandardCharsets
  * rebuilt by scanning a channel (Restore All foundation, see plan section 3).
  *
  * Format (versioned, single line, caption-limit safe):
- *   MS1|name=<url-encoded>|size=<bytes>|sha256=<hex>|ts=<epoch seconds>|mime=<url-encoded>
+ *   MS1|name=<url-encoded>|size=<bytes>|sha256=<hex>|ts=<epoch seconds>|mime=<url-encoded>[|dur=<seconds>]
+ * dur is optional (video duration for the Gallery badge after a rescan);
+ * older captions without it still decode, with duration 0.
  */
 data class FileMeta(
     val name: String,
@@ -17,17 +19,26 @@ data class FileMeta(
     val sha256: String,
     val epochSeconds: Long,
     val mimeType: String,
+    /** Video duration in seconds, 0 when unknown/not a video. */
+    val durationSeconds: Int = 0,
+    /**
+     * Path inside an uploaded folder ("sub/inner/file.txt" relative part
+     * is "sub/inner"), empty for single-file uploads. Caption field rp=.
+     */
+    val relativePath: String = "",
 ) {
     fun encodeCaption(): String {
         fun enc(s: String): String =
             URLEncoder.encode(s, StandardCharsets.UTF_8.name()).replace("+", "%20")
         // Telegram captions are limited to 1024 chars; shorten the name field if needed.
         var shortName = name
-        var caption = "MS1|name=${enc(shortName)}|size=$sizeBytes|sha256=$sha256|ts=$epochSeconds|mime=${enc(mimeType)}"
+        val durPart = if (durationSeconds > 0) "|dur=$durationSeconds" else ""
+        val rpPart = if (relativePath.isNotBlank()) "|rp=${enc(relativePath)}" else ""
+        var caption = "MS1|name=${enc(shortName)}|size=$sizeBytes|sha256=$sha256|ts=$epochSeconds|mime=${enc(mimeType)}$durPart$rpPart"
         // URL-encoding can expand multibyte names ~9x, so shrink until it fits.
         while (caption.length > CAPTION_LIMIT && shortName.isNotEmpty()) {
             shortName = shortName.dropLast(maxOf(1, shortName.length / 4))
-            caption = "MS1|name=${enc(shortName)}|size=$sizeBytes|sha256=$sha256|ts=$epochSeconds|mime=${enc(mimeType)}"
+            caption = "MS1|name=${enc(shortName)}|size=$sizeBytes|sha256=$sha256|ts=$epochSeconds|mime=${enc(mimeType)}$durPart$rpPart"
         }
         return caption
     }
@@ -51,7 +62,8 @@ data class FileMeta(
             if (!Regex("[0-9a-f]{64}").matches(sha)) return null
             val ts = fields["ts"]?.toLongOrNull() ?: 0L
             val mime = dec(fields["mime"]) ?: "application/octet-stream"
-            return FileMeta(name, size, sha, ts, mime)
+            val dur = fields["dur"]?.toIntOrNull()?.takeIf { it > 0 } ?: 0
+            return FileMeta(name, size, sha, ts, mime, dur, dec(fields["rp"]) ?: "")
         }
     }
 }

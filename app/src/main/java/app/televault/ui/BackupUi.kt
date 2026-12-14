@@ -13,10 +13,13 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Button
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.Card
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.LinearProgressIndicator
@@ -25,6 +28,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -42,6 +46,7 @@ import app.televault.backup.MediaAccess
 import app.televault.core.BackupLogic
 import app.televault.core.BackupNetwork
 import app.televault.core.BackupSchedule
+import app.televault.core.MediaKind
 import app.televault.core.formatBytes
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -51,12 +56,15 @@ import java.util.Locale
  * Settings > Auto Backup. Main UI is English; permission explanations are
  * bilingual (English + Bangla) because that is where users get stuck.
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun AutoBackupCard(viewModel: AppViewModel) {
     val context = LocalContext.current
     val settings by viewModel.backupSettings.collectAsState()
     val progress by viewModel.backupProgress.collectAsState()
     val counts by viewModel.backupCounts.collectAsState()
+    val sourceFolders by viewModel.sourceFolders.collectAsState()
+    val sourceFoldersLoading by viewModel.sourceFoldersLoading.collectAsState()
 
     var mediaAccess by remember { mutableStateOf(BackupPermissions.mediaAccess(context)) }
     var notifications by remember {
@@ -69,7 +77,10 @@ fun AutoBackupCard(viewModel: AppViewModel) {
         notifications = BackupPermissions.notificationsGranted(context)
         batteryExempt = isBatteryExempt(context)
         viewModel.refreshBackupSettings()
+        viewModel.refreshSourceFolders()
     }
+
+    LaunchedEffect(Unit) { viewModel.refreshSourceFolders() }
 
     // Permission can change in system Settings while we are backgrounded.
     val activity = context as? ComponentActivity
@@ -219,6 +230,103 @@ fun AutoBackupCard(viewModel: AppViewModel) {
                 )
             }
 
+            // ---- Source folders ----
+            Text("Folders to back up", style = MaterialTheme.typography.titleSmall)
+            Text(
+                "Tick the phone folders that should back up. App icon/cache " +
+                    "folders (drawable-*, mipmap-*, …) are never backed up and " +
+                    "do not appear here.",
+                style = MaterialTheme.typography.bodySmall,
+            )
+            when {
+                mediaAccess == MediaAccess.None -> Text(
+                    "Grant photo/video permission above to see your folders.",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                sourceFoldersLoading && sourceFolders.isEmpty() -> Text(
+                    "Scanning folders…",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                sourceFolders.isEmpty() -> Text(
+                    "No photo/video folders found yet.",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                else -> {
+                    val selectedCount = sourceFolders.count {
+                        BackupLogic.isSourceFolderSelected(
+                            it.folderKey, settings.excludedSourceFolders,
+                        )
+                    }
+                    Text(
+                        "$selectedCount of ${sourceFolders.size} folders selected",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        OutlinedButton(
+                            onClick = { viewModel.setAllSourceFoldersEnabled(true) },
+                        ) { Text("Select all") }
+                        OutlinedButton(
+                            onClick = { viewModel.setAllSourceFoldersEnabled(false) },
+                        ) { Text("Select none") }
+                        OutlinedButton(
+                            onClick = { viewModel.refreshSourceFolders() },
+                        ) { Text("Refresh list") }
+                    }
+                    sourceFolders.forEach { folder ->
+                        val selected = BackupLogic.isSourceFolderSelected(
+                            folder.folderKey, settings.excludedSourceFolders,
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Checkbox(
+                                checked = selected,
+                                onCheckedChange = {
+                                    viewModel.setSourceFolderEnabled(folder.folderKey, it)
+                                },
+                            )
+                            Column(Modifier.weight(1f)) {
+                                Text(
+                                    folder.bucketName + when (folder.kind) {
+                                        MediaKind.Photo -> " (Photos)"
+                                        MediaKind.Video -> " (Videos)"
+                                        MediaKind.File -> " (Files)"
+                                    },
+                                )
+                                Text(
+                                    "${folder.itemCount} item(s) • " +
+                                        formatBytes(folder.totalBytes),
+                                    style = MaterialTheme.typography.bodySmall,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text("Include very small photos")
+                    Text(
+                        "Photos under 10 KB are skipped by default — they are " +
+                            "usually app icons/thumbnails, not real photos. " +
+                            "Turn this on only if you really want them.",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
+                Switch(
+                    checked = settings.includeSmallPhotos,
+                    onCheckedChange = { viewModel.setIncludeSmallPhotos(it) },
+                )
+            }
+
             // ---- Status ----
             Text(
                 "Backed up: ${counts.done}  •  Remaining: ${counts.pending}" +
@@ -317,39 +425,41 @@ fun AutoBackupCard(viewModel: AppViewModel) {
                 },
                 style = MaterialTheme.typography.bodySmall,
             )
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
                 OutlinedButton(onClick = { openBatterySettings(context) }) {
-                    Text("Battery settings")
+                    Text("Battery settings", maxLines = 1)
                 }
                 OutlinedButton(onClick = { openAutostartSettings(context) }) {
-                    Text("Autostart")
+                    Text("Autostart", maxLines = 1)
                 }
                 OutlinedButton(onClick = { openAppSettings(context) }) {
-                    Text("App settings")
+                    Text("App settings", maxLines = 1)
                 }
             }
         }
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ChipRows(
     options: List<String>,
     selectedIndex: Int,
     onSelect: (Int) -> Unit,
 ) {
-    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        options.chunked(3).forEachIndexed { rowIndex, rowOptions ->
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                rowOptions.forEachIndexed { columnIndex, label ->
-                    val index = rowIndex * 3 + columnIndex
-                    FilterChip(
-                        selected = index == selectedIndex,
-                        onClick = { onSelect(index) },
-                        label = { Text(label) },
-                    )
-                }
-            }
+    FlowRow(
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        options.forEachIndexed { index, label ->
+            FilterChip(
+                selected = index == selectedIndex,
+                onClick = { onSelect(index) },
+                label = { Text(label, maxLines = 1) },
+            )
         }
     }
 }

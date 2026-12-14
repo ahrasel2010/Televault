@@ -5,6 +5,7 @@ import android.content.Context
 import android.net.Uri
 import android.os.Build
 import android.provider.MediaStore
+import app.televault.core.BackupLogic
 import app.televault.core.Diagnostics
 import app.televault.core.MediaKind
 
@@ -21,29 +22,70 @@ data class ScannedMedia(
     val bucketId: Long,
     val bucketName: String,
     val kind: MediaKind,
+    /** MediaStore RELATIVE_PATH (or derived from DATA pre-API 29). */
+    val relativePath: String? = null,
 ) {
     /** Stable identity across runs: volume + MediaStore id. */
     val mediaKey: String get() = "$volume:$mediaId"
 
     /** Mapping key for the target folder: volume + bucket + kind. */
-    val folderKey: String get() = "$volume|$bucketId|${kind.name}"
+    val folderKey: String get() = BackupLogic.sourceFolderKey(volume, bucketId, kind)
 }
 
 /**
- * Reads every photo and video from MediaStore (Camera, Screenshots,
- * WhatsApp, downloads, SD card, …). Photos and Videos are scanned
- * separately and never mixed. With Android 14 limited access this simply
- * returns the selected items — no special handling, no crash.
+ * Reads photos and videos from MediaStore (Camera, Screenshots, WhatsApp,
+ * downloads, SD card, …). Photos and Videos are scanned separately and
+ * never mixed. With Android 14 limited access this simply returns the
+ * selected items — no special handling, no crash.
+ *
+ * Junk is filtered here, before anything reaches Room or Telegram: app
+ * resource folders (drawable-*, mipmap-*, …), assets/cache/hidden folders,
+ * Android/data and Android/obb, and (unless the user opted in) photos
+ * under [BackupLogic.MIN_PHOTO_BYTES] — leaked app icons/thumbnails.
+ * See [BackupLogic.shouldBackUp] for the exact rules.
  */
 object MediaScanner {
 
-    fun scan(context: Context): List<ScannedMedia> {
-        val out = ArrayList<ScannedMedia>()
-        out += scanKind(context, MediaKind.Photo)
-        out += scanKind(context, MediaKind.Video)
-        Diagnostics.log("backup", "MediaStore scan: ${out.size} photo(s)/video(s)")
+    fun scan(context: Context, includeSmallPhotos: Boolean = false): List<ScannedMedia> {
+        val all = ArrayList<ScannedMedia>()
+        all += scanKind(context, MediaKind.Photo)
+        all += scanKind(context, MediaKind.Video)
+        val out = all.filter {
+            BackupLogic.shouldBackUp(
+                relativePath = it.relativePath,
+                bucketName = it.bucketName,
+                kind = it.kind,
+                sizeBytes = it.sizeBytes,
+                includeSmallPhotos = includeSmallPhotos,
+            )
+        }
+        val skipped = all.size - out.size
+        Diagnostics.log(
+            "backup",
+            "MediaStore scan: ${out.size} photo(s)/video(s)" +
+                if (skipped > 0) " ($skipped junk/tiny item(s) skipped)" else "",
+        )
         return out
     }
+
+    /**
+     * Source folders for the Settings picker, with item counts. Junk
+     * folders never appear: the same filter as the backup scan applies.
+     */
+    fun scanSourceFolders(
+        context: Context,
+        includeSmallPhotos: Boolean = false,
+    ): List<BackupLogic.SourceFolderSummary> =
+        BackupLogic.summarizeSourceFolders(
+            scan(context, includeSmallPhotos).map {
+                BackupLogic.SourceFolderItem(
+                    folderKey = it.folderKey,
+                    bucketName = it.bucketName,
+                    kind = it.kind,
+                    sizeBytes = it.sizeBytes,
+                )
+            },
+        )
 
     private fun collectionUri(kind: MediaKind): Uri = when {
         Build.VERSION.SDK_INT >= 29 -> when (kind) {
@@ -71,6 +113,11 @@ object MediaScanner {
         if (Build.VERSION.SDK_INT >= 29) {
             projection += MediaStore.MediaColumns.RELATIVE_PATH
             projection += MediaStore.MediaColumns.VOLUME_NAME
+        } else {
+            // Pre-scoped-storage: derive the folder path from DATA so the
+            // junk filter still sees drawable-*/cache/etc. segments.
+            @Suppress("DEPRECATION")
+            projection += MediaStore.Images.Media.DATA
         }
         // Skip files still being written / in the trash: they are not
         // stable backup candidates yet. Columns exist from API 29/30,
@@ -109,17 +156,30 @@ object MediaScanner {
                 } else {
                     -1
                 }
+                @Suppress("DEPRECATION")
+                val dataIdx = if (Build.VERSION.SDK_INT < 29) {
+                    cursor.getColumnIndex(MediaStore.Images.Media.DATA)
+                } else {
+                    -1
+                }
                 while (cursor.moveToNext()) {
                     val id = cursor.getLong(idIdx)
                     val size = if (sizeIdx >= 0) cursor.getLong(sizeIdx) else 0
                     if (size <= 0) continue
+                    val relativePath = when {
+                        pathIdx >= 0 -> cursor.getString(pathIdx)
+                        dataIdx >= 0 -> cursor.getString(dataIdx)
+                            ?.substringBeforeLast('/', "")
+                            ?.takeIf { it.isNotBlank() }
+                        else -> null
+                    }
                     val bucketName = bucketNameFrom(
                         bucketDisplayName = if (bucketNameIdx >= 0) {
                             cursor.getString(bucketNameIdx)
                         } else {
                             null
                         },
-                        relativePath = if (pathIdx >= 0) cursor.getString(pathIdx) else null,
+                        relativePath = relativePath,
                     )
                     val volume = (if (volumeIdx >= 0) cursor.getString(volumeIdx) else null)
                         ?.takeIf { it.isNotBlank() } ?: "external"
@@ -140,6 +200,7 @@ object MediaScanner {
                         bucketId = if (bucketIdIdx >= 0) cursor.getLong(bucketIdIdx) else 0,
                         bucketName = bucketName,
                         kind = kind,
+                        relativePath = relativePath,
                     )
                 }
             }

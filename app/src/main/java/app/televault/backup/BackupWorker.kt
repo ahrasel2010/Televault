@@ -10,6 +10,7 @@ import androidx.work.WorkerParameters
 import app.televault.core.BackupLogic
 import app.televault.core.Diagnostics
 import app.televault.core.FileMeta
+import app.televault.core.MediaKind
 import app.televault.core.SplitLogic
 import app.televault.data.AccountScope
 import app.televault.data.BackupFolderEntity
@@ -20,6 +21,7 @@ import app.televault.data.BackupSettingsStore
 import app.televault.data.CredentialResolver
 import app.televault.data.IndexDb
 import app.televault.data.SecretStore
+import app.televault.media.Thumbnails
 import app.televault.td.AuthState
 import app.televault.td.RepositoryProvider
 import app.televault.td.TelegramRepository
@@ -195,10 +197,49 @@ class BackupWorker(
         }
 
         BackupProgress.update { it.copy(message = "Scanning photos and videos…") }
-        val scanned = withContext(Dispatchers.IO) { MediaScanner.scan(context) }
+        val runSettings = settingsStore.refresh()
+        // Clean up junk queued by older versions (leaked app icons in
+        // drawable-* folders etc.): drop those rows so they never upload
+        // and the counts stop including them. The Telegram folder itself
+        // is the user's to delete from Folders (see PHASE2_TEST cleanup).
+        purgeJunkRows(dao, runSettings.includeSmallPhotos)
+        val scannedAll = withContext(Dispatchers.IO) {
+            MediaScanner.scan(context, runSettings.includeSmallPhotos)
+        }
+        // Only source folders the user left ticked in Settings.
+        val scanned = scannedAll.filter {
+            BackupLogic.isSourceFolderSelected(
+                it.folderKey, runSettings.excludedSourceFolders,
+            )
+        }
+        if (scanned.size < scannedAll.size) {
+            Diagnostics.log(
+                "backup",
+                "${scannedAll.size - scanned.size} item(s) in unticked folders skipped",
+            )
+        }
         mergeScan(dao, scanned)
 
-        val queue = dao.backupQueue().filter { it.attempts < MAX_AUTO_ATTEMPTS }
+        val queue = dao.backupQueue().filter { item ->
+            item.attempts < MAX_AUTO_ATTEMPTS &&
+                BackupLogic.isSourceFolderSelected(
+                    BackupLogic.sourceFolderKey(
+                        item.volume,
+                        item.bucketId,
+                        runCatching { MediaKind.valueOf(item.kind) }
+                            .getOrDefault(MediaKind.File),
+                    ),
+                    runSettings.excludedSourceFolders,
+                ) &&
+                BackupLogic.shouldBackUp(
+                    relativePath = null,
+                    bucketName = item.bucketName,
+                    kind = runCatching { MediaKind.valueOf(item.kind) }
+                        .getOrDefault(MediaKind.File),
+                    sizeBytes = item.sizeBytes,
+                    includeSmallPhotos = runSettings.includeSmallPhotos,
+                )
+        }
         BackupProgress.update {
             it.copy(
                 totalToDo = queue.size,
@@ -324,6 +365,39 @@ class BackupWorker(
                     applicationContext, BackupProgress.state.value,
                 )
             }
+        }
+    }
+
+    /** Removes backup rows/mappings that the junk filter now rejects. */
+    private suspend fun purgeJunkRows(
+        dao: app.televault.data.IndexDao,
+        includeSmallPhotos: Boolean,
+    ) {
+        var purged = 0
+        for (item in dao.backupItems()) {
+            val kind = runCatching { MediaKind.valueOf(item.kind) }
+                .getOrDefault(MediaKind.File)
+            val keep = BackupLogic.shouldBackUp(
+                relativePath = null,
+                bucketName = item.bucketName,
+                kind = kind,
+                sizeBytes = item.sizeBytes,
+                includeSmallPhotos = includeSmallPhotos,
+            )
+            if (!keep && item.state != BackupItemState.DELETED) {
+                dao.deleteBackupParts(item.mediaKey)
+                dao.deleteBackupItem(item.mediaKey)
+                purged++
+            }
+        }
+        for (mapping in dao.backupFolders()) {
+            if (BackupLogic.isJunkSourcePath(null, mapping.bucketName)) {
+                dao.deleteBackupFolderByKey(mapping.folderKey)
+                purged++
+            }
+        }
+        if (purged > 0) {
+            Diagnostics.log("backup", "purged $purged junk backup row(s)/mapping(s)")
         }
     }
 
@@ -649,6 +723,7 @@ class BackupWorker(
             if (existing.tdFileId == 0) return false
             return repository.sendExistingFileAndAwait(
                 existing.tdFileId, meta, targetChatId,
+                thumbnailFile = Thumbnails.existing(applicationContext, meta.sha256),
             ) == TelegramRepository.UploadOutcome.Success
         }
         val parts = dao.fileParts(existing.chatId, existing.sha256)
@@ -673,6 +748,7 @@ class BackupWorker(
                 partSizeBytes = part.partSizeBytes,
                 epochSeconds = meta.epochSeconds,
                 mimeType = meta.mimeType,
+                durationSeconds = existing.durationSeconds,
             )
             val partFileMeta = FileMeta(
                 name = SplitLogic.partFileName(meta.name, part.partIndex, existing.partCount),
@@ -686,6 +762,7 @@ class BackupWorker(
                 part.tdFileId, partFileMeta, targetChatId,
                 captionOverride = partMeta.encodeCaption(),
                 indexOnSent = false,
+                thumbnailFile = Thumbnails.existing(applicationContext, meta.sha256),
             )
             if (outcome != TelegramRepository.UploadOutcome.Success) {
                 currentPartName = ""
@@ -750,8 +827,23 @@ class BackupWorker(
             return ItemOutcome.FailedRetryable
         }
         currentBaseBytes = plan.filter { it.index in alreadyDone }.sumOf { it.length }
+        // Thumbnail/duration from the MediaStore original (the whole file
+        // is never copied for split uploads).
+        val itemUri = Uri.parse(item.uri)
+        val thumb = withContext(Dispatchers.IO) {
+            Thumbnails.generateFromUri(
+                context, itemUri, meta.sha256, meta.mimeType, meta.name,
+            )
+        }
+        val duration = if (meta.mimeType.startsWith("video/")) {
+            withContext(Dispatchers.IO) { Thumbnails.durationSeconds(context, itemUri) }
+        } else {
+            0
+        }
         val outcome = repository.uploadSplitParts(
-            meta = meta,
+            meta = meta.copy(
+                durationSeconds = duration.takeIf { it > 0 } ?: meta.durationSeconds,
+            ),
             chatId = chatId,
             alreadyDoneParts = alreadyDone,
             createPartFile = { part ->
@@ -778,6 +870,7 @@ class BackupWorker(
                     it.copy(partInfo = "Part ${part.index} of $total")
                 }
             },
+            thumbnailFile = thumb?.file,
         )
         currentPartName = ""
         currentBaseBytes = 0

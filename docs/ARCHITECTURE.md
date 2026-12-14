@@ -16,6 +16,23 @@ Package: `app.televault` · Kotlin + Jetpack Compose · TDLib (MTProto)
 - `td/` — TDLib wrapper ও repository। TDLib type এই layer-এর বাইরে যাবে না,
   যাতে UI/gallery/vault TDLib বদলালেও অটুট থাকে।
 - `ui/` — Compose স্ক্রিন + ViewModel (StateFlow)।
+- `media/` — thumbnail তৈরি (video frame/photo → ছোট JPEG, hash নামে
+  `filesDir/thumbnails/<sha256>.jpg`)। Document হিসেবে ওঠা ফাইলে
+  Telegram নিজে thumbnail বানায় না, তাই আপলোডের সময় অ্যাপ বানিয়ে
+  document thumbnail হিসেবে পাঠায় (rescan/নতুন ফোনেও ফিরে আসে) আর
+  local cache-ও রাখে। Duration caption-এ `dur=`, folder-upload-এর
+  subfolder path `rp=` হিসেবে থাকে (পুরোনো caption-ও decode হয়)।
+
+## সিদ্ধান্ত (২০২৬-১২-১৫, ব্যবহারকারী)
+
+- TeleVault **Play Store-এর জন্য নয়** — শুধু মালিক ও বন্ধুদের জন্য।
+  Play policy-র সীমা মানতে হবে না: `MANAGE_EXTERNAL_STORAGE`
+  (All files access) ব্যবহার করা যাবে এবং করা হচ্ছে (folder upload;
+  Phase 3 file manager-ও এই ভিত্তিতে)। Permission runtime-এ system
+  settings screen থেকে চাওয়া হয়; SAF picker fallback থাকে।
+- Repo public বলে **কোনো secret/api_hash কোডে/build-এ নয়**।
+  Embedded credential হবে না: প্রত্যেকে setup wizard-এ নিজের
+  api_id/api_hash বসাবে (বর্তমান ব্যবস্থাই চূড়ান্ত)।
 
 ## ভবিষ্যৎ ফিচারের জায়গা (ব্যবহারকারীর নির্দেশ, ২০২৬-১২-১৪)
 
@@ -75,3 +92,20 @@ Phase 2 single-account, কিন্তু data model account-scoped হওয�
   accountId যোগ (chatId/mediaKey accountভেদে মিলে যেতে পারে),
   (৪) account switch UI + কোন account-এ backup চলবে তার নিয়ম,
   (৫) placeholder row migration।
+
+
+### Phase 3 — Local file manager (নকশা, ২০২৬-১২-১৫)
+TeleVault ফোনের file manager হিসেবেও কাজ করবে। ভিত্তি All files access
+(উপরের সিদ্ধান্ত অনুযায়ী; SAF শুধু fallback):
+- Internal storage (+ SD card) সরাসরি path দিয়ে browse: folder/file
+  তালিকা, sort, search, hidden দেখানো toggle।
+- Copy/move/rename/delete/create folder (local), একাধিক select,
+  properties/details।
+- Local ↔ TeleVault: যেকোনো ফাইল/folder upload (0.2.1-এ folder upload
+  এসেছে), Gallery থেকে download নির্দিষ্ট local folder-এ।
+- সতর্কতা: system/Android/data-র সংবেদনশীল জায়গায় delete-এ বাড়তি
+  confirmation; বড় copy/move-তে progress + cancel; একই নামে overwrite
+  হলে জিজ্ঞেস করা।
+- একই Phase 3-তে Trash (Gallery delete তখন স্থায়ী না হয়ে Trash-এ
+  যাবে; এখন delete স্থায়ী, confirmation-এ স্পষ্ট লেখা থাকে) ও
+  multi-account (উপরে)।

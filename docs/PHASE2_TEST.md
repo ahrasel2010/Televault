@@ -1,11 +1,9 @@
 # Phase 2 — Auto Backup + বড় ফাইল (split) ফোনে টেস্ট checklist
 
 APK: GitHub Actions artifact থেকে নামিয়ে install করো।
-**গুরুত্বপূর্ণ:** এইবার একবার পুরোনো TeleVault uninstall করে তারপর install
-করতে হবে (stable signing চালু হওয়ার পরের প্রথম build বলে)। এরপর থেকে
-প্রতিবার আগেরটার ওপরেই update install হবে, ডাটা থাকবে। Uninstall করলে
-আবার setup wizard-এ নিজের api_id/api_hash বসিয়ে লগইন করতে হবে;
-Telegram-এ থাকা ফোল্ডার/ফাইল Registry থেকে ফিরে আসবে।
+**0.2.1-phase2 update:** আগেরটার ওপরেই update install হবে (stable
+signing), uninstall লাগবে না, ডাটা/লগইন থাকবে। (Phase 2-র প্রথম build-এর
+সময় একবার uninstall লেগেছিল; সেটা হয়ে গেছে।)
 
 ## ১. Auto Backup চালু করা
 - [ ] Settings → Auto Backup: switch চালু করলে ছবি/ভিডিওর অনুমতি চায়;
@@ -93,6 +91,45 @@ Telegram-এ থাকা ফোল্ডার/ফাইল Registry থেক�
   আসে। আগের account-এ ফিরলে তার ফোল্ডার আবার restore হয়, তবে
   backup আবার যাচাই হয়ে (dedup hash দিয়ে) চলবে — ফাইল দ্বিতীয়বার
   উঠবে না। একসঙ্গে অনেক account switch Phase 3-তে আসবে।
+
+## ১০. 0.2.1 cleanup: জঞ্জাল ফোল্ডার (drawable-*) মোছা
+আগের build app icon/resource ফোল্ডারও তুলে ফেলেছিল
+(যেমন "drawable-hdpi-v4 (Photos)")। 0.2.1-এ এগুলো আর উঠবে না।
+- [ ] নতুন APK update install করো (uninstall নয়)
+- [ ] Folders ট্যাবে "drawable-hdpi-v4 (Photos)"-এর মতো জঞ্জাল
+  ফোল্ডারগুলোতে Delete চাপো → confirmation-এ Delete দাও
+  (Telegram channel-সহ স্থায়ীভাবে মুছবে)
+- [ ] Settings → Auto Backup → "Folders to back up" তালিকায়
+  drawable/mipmap/cache জাতীয় কোনো ফোল্ডার নেই; Camera/Screenshots/
+  WhatsApp ইত্যাদি আসল ফোল্ডার সংখ্যাসহ আছে, tick দিয়ে বাছা যায়
+- [ ] কোনো ফোল্ডার untick করে "Back up now" দিলে ওই ফোল্ডারের
+  ফাইল ওঠে না; আবার tick করলে পরের run-এ ওঠে
+- [ ] "Back up now" দিলে জঞ্জাল ফোল্ডার আর তৈরি হয় না, icon
+  জাতীয় ছোট PNG ওঠে না; আসল ছবি-ভিডিও আগের মতোই ওঠে
+- [ ] (ঐচ্ছিক) "Include very small photos" চালু করলে 10KB-র ছোট
+  ছবিও তালিকা/ব্যাকআপে আসে; বন্ধ থাকলে আসে না
+- [ ] Battery/Autostart/App settings বোতামগুলোর লেখা আর লম্বালম্বি
+  ভাঙে না
+
+## ১১. 0.2.1 Gallery: select/delete/rename/thumbnail/folder upload
+- [ ] Gallery-তে ছবি/ভিডিও long-press করলে mark হয় (টিক চিহ্ন),
+  উপরে action bar আসে; একাধিক mark করা যায়, Select all/Clear কাজ করে
+- [ ] Delete: confirmation-এ "স্থায়ী, Trash এখনো নেই" স্পষ্ট লেখা;
+  মুছলে Gallery ও Telegram দুটো থেকেই যায়; split ফাইল মুছলে সব part যায়
+- [ ] Auto Backup করা ছবি Gallery থেকে মুছলে পরের backup-এ আবার ওঠে না
+- [ ] Rename: নাম বদলালে Gallery-তে নতুন নাম; Refresh/rescan-এর পরও
+  নতুন নামই থাকে (caption আপডেট হয়)
+- [ ] Download/Share/Open/Details কাজ করে; Details-এ নাম/আকার/তারিখ/
+  ফোল্ডার দেখায়
+- [ ] নতুন আপলোড করা ভিডিওর thumbnail Gallery-তে দেখায়, duration
+  badge (▶ 1:23) থাকে; split (বড়) ভিডিওরও thumbnail থাকে
+- [ ] পুরোনো ভিডিও: একবার Download করলে তারপর thumbnail এসে যায়
+  (এরপর rescan-এও থাকে)
+- [ ] Upload folder: All files access চায় → অনুমতি দিয়ে ফিরে এলে
+  ফোল্ডার browse করা যায়; একটা ফোল্ডার বেছে "Upload this folder"
+  দিলে subfolderসহ সব ফাইল একই নামের TeleVault ফোল্ডারে ওঠে,
+  Details-এ subfolder path দেখায়; duplicate আবার ওঠে না
+- [ ] Folders ট্যাবে প্রতিটি ফোল্ডারে Rename/Delete বোতাম স্পষ্ট আছে
 
 ## ফল জানানো
 কোন ধাপে আটকালে Settings-এর Diagnostics screenshot পাঠাও

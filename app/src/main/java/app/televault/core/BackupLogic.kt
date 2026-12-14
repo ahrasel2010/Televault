@@ -151,6 +151,165 @@ object BackupLogic {
         return segments.lastOrNull() ?: "Other"
     }
 
+    // ---- Junk filtering (app resources, icons, caches) ----
+
+    /**
+     * Photos smaller than this are not backed up by default. Real photos
+     * and screenshots are far bigger; sub-10 KB "photos" in MediaStore are
+     * almost always app icons, notification glyphs, stickers or thumbnails
+     * that some app leaked into the media database. Videos are exempt (a
+     * short clip can legitimately be small, and video icons do not exist).
+     * The user can opt back in from Settings ("Include very small photos").
+     */
+    const val MIN_PHOTO_BYTES = 10L * 1024
+
+    /**
+     * Android resource directory names. A MediaStore item living under one
+     * of these (plain or with qualifiers, e.g. "drawable-hdpi-v4",
+     * "mipmap-xxxhdpi", "values-v21", "layout-land") is part of an app's
+     * UI, never a user photo. "res" is the parent of all of them.
+     */
+    private val RESOURCE_DIR_NAMES = setOf(
+        "drawable", "mipmap", "layout", "values", "raw", "res",
+    )
+
+    /**
+     * Resource dirs whose plain name is also a plausible user folder
+     * ("Color", "Font", "Menu"…): only the qualified Android forms
+     * ("color-night", "xml-v26", …) count as junk.
+     */
+    private val QUALIFIED_ONLY_RESOURCE_DIRS = setOf(
+        "menu", "anim", "animator", "color", "font", "xml",
+        "transition", "interpolator", "navigation",
+    )
+
+    /** Plain names that are junk even without qualifiers. */
+    private val JUNK_DIR_NAMES = setOf(
+        "assets", "cache", "caches", "thumbnails", "thumbnail",
+        "app_cache", "image_cache", "disk_cache",
+    )
+
+    private fun pathSegments(path: String?): List<String> =
+        (path ?: "")
+            .replace('\\', '/')
+            .split('/')
+            .map { it.trim().lowercase() }
+            .filter { it.isNotEmpty() && it != "." }
+
+    private fun isJunkSegment(segment: String): Boolean {
+        // Hidden folders (.thumbnails, .cache, .trashed, …) are app-private.
+        if (segment.startsWith(".")) return true
+        if (segment in JUNK_DIR_NAMES) return true
+        if (segment.endsWith("_cache") || segment.endsWith("-cache")) return true
+        // Resource dirs: "drawable" or qualified "drawable-hdpi-v4".
+        // The qualifier must look like an Android qualifier (starts with a
+        // letter/digit chunk), so a user folder literally named e.g.
+        // "raw-photos-2024" still counts as junk by this rule — accepted:
+        // such names are vanishingly rare next to leaked resource dirs,
+        // and the folder picker shows what is included either way.
+        val base = segment.substringBefore('-')
+        val qualified = segment != base &&
+            segment.removePrefix("$base-").firstOrNull()?.isLetterOrDigit() == true
+        if (base in RESOURCE_DIR_NAMES && (segment == base || qualified)) return true
+        if (base in QUALIFIED_ONLY_RESOURCE_DIRS && qualified) return true
+        return false
+    }
+
+    /**
+     * True when a MediaStore item's location marks it as app junk rather
+     * than a user photo/video. Both the relative path and the bucket
+     * (source folder) name are checked, because either can be missing
+     * depending on Android version. Note "Android/media/…" is NOT junk:
+     * WhatsApp/Telegram media lives there. Only "Android/data" and
+     * "Android/obb" (app-private storage) are excluded.
+     */
+    fun isJunkSourcePath(relativePath: String?, bucketName: String?): Boolean {
+        val segments = pathSegments(relativePath)
+        if (segments.any { isJunkSegment(it) }) return true
+        for (i in 0 until segments.size - 1) {
+            if (segments[i] == "android" &&
+                (segments[i + 1] == "data" || segments[i + 1] == "obb")
+            ) {
+                return true
+            }
+        }
+        // Bucket name alone (e.g. "drawable-hdpi-v4") when no path is known.
+        val bucketSegments = pathSegments(bucketName)
+        if (bucketSegments.any { isJunkSegment(it) }) return true
+        return false
+    }
+
+    /**
+     * Final gate for one scanned item: junk locations never back up, and
+     * tiny photos are skipped unless the user opted in. [relativePath] may
+     * be null for rows queued by older versions; bucket + size still catch
+     * the leaked-icon case.
+     */
+    fun shouldBackUp(
+        relativePath: String?,
+        bucketName: String?,
+        kind: MediaKind,
+        sizeBytes: Long,
+        includeSmallPhotos: Boolean = false,
+    ): Boolean {
+        if (sizeBytes <= 0) return false
+        if (isJunkSourcePath(relativePath, bucketName)) return false
+        if (kind == MediaKind.Photo && !includeSmallPhotos && sizeBytes < MIN_PHOTO_BYTES) {
+            return false
+        }
+        return true
+    }
+
+    // ---- Source folder selection ----
+
+    /** Stable key for one source folder: volume + bucket + kind. */
+    fun sourceFolderKey(volume: String, bucketId: Long, kind: MediaKind): String =
+        "$volume|$bucketId|${kind.name}"
+
+    /** Default is selected; only folders the user unticked are excluded. */
+    fun isSourceFolderSelected(folderKey: String, excludedKeys: Set<String>): Boolean =
+        folderKey !in excludedKeys
+
+    /** One scanned item, reduced to what folder grouping needs. */
+    data class SourceFolderItem(
+        val folderKey: String,
+        val bucketName: String,
+        val kind: MediaKind,
+        val sizeBytes: Long,
+    )
+
+    /** One row of the Settings folder picker. */
+    data class SourceFolderSummary(
+        val folderKey: String,
+        val bucketName: String,
+        val kind: MediaKind,
+        val itemCount: Int,
+        val totalBytes: Long,
+    )
+
+    /**
+     * Groups scanned items into source folders for the picker, biggest
+     * folders first (Camera/Screenshots/WhatsApp on top), name as tiebreak.
+     * Junk must already be filtered out by the caller, so junk folders
+     * never appear in the list at all.
+     */
+    fun summarizeSourceFolders(items: List<SourceFolderItem>): List<SourceFolderSummary> =
+        items.groupBy { it.folderKey }
+            .map { (key, group) ->
+                SourceFolderSummary(
+                    folderKey = key,
+                    bucketName = group.first().bucketName,
+                    kind = group.first().kind,
+                    itemCount = group.size,
+                    totalBytes = group.sumOf { it.sizeBytes },
+                )
+            }
+            .sortedWith(
+                compareByDescending<SourceFolderSummary> { it.itemCount }
+                    .thenBy { it.bucketName.lowercase() }
+                    .thenBy { it.kind.name },
+            )
+
     // ---- Deduplication ----
 
     enum class DedupDecision {

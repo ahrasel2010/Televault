@@ -25,6 +25,14 @@ data class BackupSettings(
     val lastRunFinishedMs: Long = 0,
     /** Human-readable result of the last run, for the Settings screen. */
     val lastRunSummary: String = "",
+    /**
+     * Source folders the user unticked in Settings (folderKeys, see
+     * BackupLogic.sourceFolderKey). Empty = every real folder backs up.
+     * Junk folders are filtered before this and never listed.
+     */
+    val excludedSourceFolders: Set<String> = emptySet(),
+    /** Opt-in: also back up photos under 10 KB (icons/thumbnails). */
+    val includeSmallPhotos: Boolean = false,
 )
 
 class BackupSettingsStore(context: Context) {
@@ -45,6 +53,10 @@ class BackupSettingsStore(context: Context) {
         chargingOnly = prefs.getBoolean(KEY_CHARGING, true),
         lastRunFinishedMs = prefs.getLong(KEY_LAST_RUN, 0),
         lastRunSummary = prefs.getString(KEY_LAST_SUMMARY, "") ?: "",
+        // Copy: SharedPreferences string sets must not be mutated in place.
+        excludedSourceFolders =
+            prefs.getStringSet(KEY_EXCLUDED_FOLDERS, emptySet())?.toSet() ?: emptySet(),
+        includeSmallPhotos = prefs.getBoolean(KEY_INCLUDE_SMALL, false),
     )
 
     /** Re-read from disk (the worker may have updated the last-run fields). */
@@ -59,6 +71,8 @@ class BackupSettingsStore(context: Context) {
             .putBoolean(KEY_CHARGING, next.chargingOnly)
             .putLong(KEY_LAST_RUN, next.lastRunFinishedMs)
             .putString(KEY_LAST_SUMMARY, next.lastRunSummary)
+            .putStringSet(KEY_EXCLUDED_FOLDERS, next.excludedSourceFolders)
+            .putBoolean(KEY_INCLUDE_SMALL, next.includeSmallPhotos)
             .apply()
         _settings.value = next
         return next
@@ -81,6 +95,8 @@ class BackupSettingsStore(context: Context) {
         private const val KEY_CHARGING = "charging_only"
         private const val KEY_LAST_RUN = "last_run_finished_ms"
         private const val KEY_LAST_SUMMARY = "last_run_summary"
+        private const val KEY_EXCLUDED_FOLDERS = "excluded_source_folders"
+        private const val KEY_INCLUDE_SMALL = "include_small_photos"
 
         @Volatile
         private var instance: BackupSettingsStore? = null

@@ -413,3 +413,142 @@ class AccountLogicTest {
         assertEquals("12345", app.televault.core.AccountLogic.stamp(12345))
     }
 }
+
+class BackupJunkFilterTest {
+    private fun photo(path: String?, bucket: String?, size: Long = 500_000) =
+        BackupLogic.shouldBackUp(path, bucket, MediaKind.Photo, size)
+
+    @Test
+    fun leakedAppIconsAreSkipped() {
+        // The exact phone bug: drawable-hdpi-v4 bucket with tiny icon PNGs.
+        assertFalse(photo("Pictures/drawable-hdpi-v4/", "drawable-hdpi-v4", 98))
+        assertFalse(photo(null, "drawable-hdpi-v4", 1_400))
+        assertFalse(photo(null, "drawable-xxhdpi", 50_000))
+        assertFalse(photo("Android/data/com.example.app/files/", "files", 50_000))
+        assertFalse(photo("Android/obb/com.example.app/", "com.example.app", 50_000))
+        assertFalse(photo("Pictures/.thumbnails/", ".thumbnails", 50_000))
+        assertFalse(photo("DCIM/.hidden/", ".hidden", 50_000))
+        assertFalse(photo("app/assets/", "assets", 50_000))
+        assertFalse(photo("Pictures/cache/", "cache", 50_000))
+        assertFalse(photo("res/mipmap-xxxhdpi/", "mipmap-xxxhdpi", 50_000))
+        assertFalse(photo("res/layout-land/", "layout-land", 50_000))
+        assertFalse(photo("res/values-v21/", "values-v21", 50_000))
+        assertFalse(photo("res/raw/", "raw", 50_000))
+        assertFalse(photo(null, "mipmap-anydpi-v26", 50_000))
+    }
+
+    @Test
+    fun realFoldersAreKept() {
+        assertTrue(photo("DCIM/Camera/", "Camera"))
+        assertTrue(photo("Pictures/Screenshots/", "Screenshots"))
+        // WhatsApp lives under Android/media — must NOT be treated as junk.
+        assertTrue(
+            photo(
+                "Android/media/com.whatsapp/WhatsApp/Media/WhatsApp Images/",
+                "WhatsApp Images",
+            ),
+        )
+        assertTrue(photo("Download/", "Download"))
+        assertTrue(photo("Pictures/Color/", "Color"))
+        assertTrue(photo(null, "Camera"))
+        assertTrue(photo(null, null))
+    }
+
+    @Test
+    fun tinyPhotosSkippedByDefaultButVideosAreNot() {
+        assertFalse(photo("DCIM/Camera/", "Camera", BackupLogic.MIN_PHOTO_BYTES - 1))
+        assertTrue(photo("DCIM/Camera/", "Camera", BackupLogic.MIN_PHOTO_BYTES))
+        assertTrue(
+            BackupLogic.shouldBackUp(
+                "DCIM/Camera/", "Camera", MediaKind.Video, 500,
+            ),
+        )
+        // User opt-in brings tiny photos back (junk paths stay excluded).
+        assertTrue(
+            BackupLogic.shouldBackUp(
+                "DCIM/Camera/", "Camera", MediaKind.Photo, 500,
+                includeSmallPhotos = true,
+            ),
+        )
+        assertFalse(
+            BackupLogic.shouldBackUp(
+                null, "drawable-hdpi-v4", MediaKind.Photo, 500,
+                includeSmallPhotos = true,
+            ),
+        )
+        assertFalse(photo("DCIM/Camera/", "Camera", 0))
+    }
+
+    @Test
+    fun sourceFolderSelectionDefaultsToAll() {
+        val key = BackupLogic.sourceFolderKey("external", 42, MediaKind.Photo)
+        assertEquals("external|42|Photo", key)
+        assertTrue(BackupLogic.isSourceFolderSelected(key, emptySet()))
+        assertFalse(BackupLogic.isSourceFolderSelected(key, setOf(key)))
+    }
+
+    @Test
+    fun sourceFolderSummaryGroupsAndSorts() {
+        val items = listOf(
+            BackupLogic.SourceFolderItem("v|1|Photo", "Camera", MediaKind.Photo, 100),
+            BackupLogic.SourceFolderItem("v|1|Photo", "Camera", MediaKind.Photo, 200),
+            BackupLogic.SourceFolderItem("v|1|Video", "Camera", MediaKind.Video, 900),
+            BackupLogic.SourceFolderItem("v|2|Photo", "Screenshots", MediaKind.Photo, 50),
+        )
+        val summary = BackupLogic.summarizeSourceFolders(items)
+        assertEquals(3, summary.size)
+        // Biggest folder first; Photos/Videos never merged.
+        assertEquals("Camera", summary[0].bucketName)
+        assertEquals(MediaKind.Photo, summary[0].kind)
+        assertEquals(2, summary[0].itemCount)
+        assertEquals(300L, summary[0].totalBytes)
+        assertEquals(MediaKind.Video, summary[1].kind)
+        assertEquals("Screenshots", summary[2].bucketName)
+    }
+}
+
+class CaptionMetadataV21Test {
+    @Test
+    fun durationAndRelativePathRoundTrip() {
+        val meta = app.televault.core.FileMeta(
+            name = "clip.mp4",
+            sizeBytes = 123_456,
+            sha256 = "a".repeat(64),
+            epochSeconds = 1_700_000_000,
+            mimeType = "video/mp4",
+            durationSeconds = 95,
+            relativePath = "sub/inner",
+        )
+        val decoded = app.televault.core.FileMeta.decodeCaption(meta.encodeCaption())
+        assertEquals(meta, decoded)
+    }
+
+    @Test
+    fun oldCaptionsWithoutDurationStillDecode() {
+        val decoded = app.televault.core.FileMeta.decodeCaption(
+            "MS1|name=a.mp4|size=5|sha256=${"b".repeat(64)}|ts=1|mime=video%2Fmp4",
+        )
+        assertEquals(0, decoded?.durationSeconds)
+        assertEquals("", decoded?.relativePath)
+    }
+
+    @Test
+    fun partCaptionCarriesDurationAndPath() {
+        val part = app.televault.core.PartMeta(
+            groupSha256 = "c".repeat(64),
+            partIndex = 1,
+            totalParts = 2,
+            name = "big.mp4",
+            totalSizeBytes = 3_000_000_000,
+            sha256 = "c".repeat(64),
+            partSha256 = "d".repeat(64),
+            partSizeBytes = 1_900_000_000,
+            epochSeconds = 1_700_000_000,
+            mimeType = "video/mp4",
+            durationSeconds = 600,
+            relativePath = "movies",
+        )
+        val decoded = app.televault.core.PartMeta.decodeCaption(part.encodeCaption())
+        assertEquals(part, decoded)
+    }
+}

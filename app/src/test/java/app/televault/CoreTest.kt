@@ -1,0 +1,131 @@
+package app.televault
+
+import app.televault.core.FileMeta
+import app.televault.core.Hashing
+import app.televault.core.Redactor
+import app.televault.core.SpeedMeter
+import app.televault.core.formatBytes
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.ByteArrayInputStream
+
+class FileMetaTest {
+    private val meta = FileMeta(
+        name = "ছবি 01 (final).jpg",
+        sizeBytes = 1_572_864_000L,
+        sha256 = "a".repeat(64),
+        epochSeconds = 1_767_000_000L,
+        mimeType = "image/jpeg",
+    )
+
+    @Test
+    fun captionRoundTrip() {
+        val caption = meta.encodeCaption()
+        assertTrue(caption.length <= FileMeta.CAPTION_LIMIT)
+        assertEquals(meta, FileMeta.decodeCaption(caption))
+    }
+
+    @Test
+    fun decodeRejectsGarbage() {
+        assertNull(FileMeta.decodeCaption(null))
+        assertNull(FileMeta.decodeCaption(""))
+        assertNull(FileMeta.decodeCaption("hello world"))
+        assertNull(FileMeta.decodeCaption("MS1|name=x|size=abc|sha256=${"a".repeat(64)}"))
+        assertNull(FileMeta.decodeCaption("MS1|name=x|size=10|sha256=nothex"))
+        assertNull(FileMeta.decodeCaption("MS2|name=x|size=10|sha256=${"a".repeat(64)}"))
+    }
+
+    @Test
+    fun decodeToleratesMissingOptionalFields() {
+        val decoded = FileMeta.decodeCaption("MS1|name=a.txt|size=5|sha256=${"b".repeat(64)}")
+        assertEquals("a.txt", decoded?.name)
+        assertEquals(5L, decoded?.sizeBytes)
+        assertEquals(0L, decoded?.epochSeconds)
+    }
+}
+
+class HashingTest {
+    @Test
+    fun sha256KnownVector() {
+        // SHA-256("abc")
+        val hash = Hashing.sha256Hex(ByteArrayInputStream("abc".toByteArray()))
+        assertEquals(
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            hash,
+        )
+    }
+
+    @Test
+    fun sha256Empty() {
+        val hash = Hashing.sha256Hex(ByteArrayInputStream(ByteArray(0)))
+        assertEquals(
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            hash,
+        )
+    }
+}
+
+class RedactorTest {
+    @Test
+    fun hidesApiHash() {
+        val hash = "0123456789abcdef0123456789abcdef"
+        val out = Redactor.redact("api_hash=$hash done")
+        assertTrue(out.contains("<api_hash hidden>"))
+        assertTrue(!out.contains(hash))
+    }
+
+    @Test
+    fun masksPhone() {
+        val out = Redactor.redact("phone +8801712345678 submitted")
+        assertTrue(!out.contains("1712345678"))
+        assertTrue(out.contains("+880****78"))
+    }
+
+    @Test
+    fun keepsNormalText() {
+        assertEquals("upload started", Redactor.redact("upload started"))
+    }
+
+    @Test
+    fun keepsByteCountsAndIdsReadable() {
+        // Resume evidence in diagnostics must stay readable.
+        val out = Redactor.redact("already uploaded=1572864000/2097152000 bytes id=-1001234567890")
+        assertTrue(out.contains("1572864000"))
+        assertTrue(out.contains("2097152000"))
+    }
+
+    @Test
+    fun masksBangladeshiNumberWithoutPlus() {
+        val out = Redactor.redact("phone 01712345678 submitted")
+        assertTrue(!out.contains("01712345678"))
+    }
+}
+
+class SpeedMeterTest {
+    @Test
+    fun computesSpeed() {
+        val meter = SpeedMeter(windowMs = 10_000)
+        assertEquals(0L, meter.add(0, 0))
+        // 1 MB in 1 second.
+        assertEquals(1_000_000L, meter.add(1_000, 1_000_000))
+    }
+
+    @Test
+    fun resetsOnBackwardJump() {
+        val meter = SpeedMeter(windowMs = 10_000)
+        meter.add(0, 5_000_000)
+        // Resume restart: bytes go backwards, estimate must not go negative.
+        assertEquals(0L, meter.add(1_000, 100))
+    }
+}
+
+class FormatTest {
+    @Test
+    fun formatsBytes() {
+        assertEquals("512 B", formatBytes(512))
+        assertEquals("1.0 KB", formatBytes(1024))
+        assertEquals("1.5 GB", formatBytes(1_610_612_736L))
+    }
+}

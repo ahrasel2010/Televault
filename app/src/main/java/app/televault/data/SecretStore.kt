@@ -1,0 +1,137 @@
+package app.televault.data
+
+import android.content.Context
+import android.content.SharedPreferences
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import android.util.Base64
+import java.security.KeyStore
+import java.security.SecureRandom
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
+
+data class ApiCredentials(val apiId: Int, val apiHash: String) {
+    companion object {
+        /** Returns an error message, or null when the input looks usable. Pure logic, unit-tested. */
+        fun validate(apiIdText: String, apiHashText: String): String? {
+            val id = apiIdText.trim().toIntOrNull()
+                ?: return "api_id must be a number (from my.telegram.org)."
+            if (id <= 0) return "api_id must be a positive number."
+            val hash = apiHashText.trim()
+            if (!Regex("[0-9a-fA-F]{32}").matches(hash)) {
+                return "api_hash must be 32 hex characters (from my.telegram.org)."
+            }
+            return null
+        }
+
+        fun parse(apiIdText: String, apiHashText: String): ApiCredentials =
+            ApiCredentials(apiIdText.trim().toInt(), apiHashText.trim().lowercase())
+    }
+}
+
+/** AES-256-GCM helpers. Key source is injected so this is unit-testable off-device. */
+object SecretCrypto {
+    private const val IV_BYTES = 12
+    private const val TAG_BITS = 128
+
+    fun encrypt(key: SecretKey, plaintext: ByteArray): ByteArray {
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, key)
+        val iv = cipher.iv
+        require(iv.size == IV_BYTES)
+        return iv + cipher.doFinal(plaintext)
+    }
+
+    fun decrypt(key: SecretKey, blob: ByteArray): ByteArray {
+        require(blob.size > IV_BYTES) { "ciphertext too short" }
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(
+            Cipher.DECRYPT_MODE, key,
+            GCMParameterSpec(TAG_BITS, blob.copyOfRange(0, IV_BYTES)),
+        )
+        return cipher.doFinal(blob.copyOfRange(IV_BYTES, blob.size))
+    }
+}
+
+/**
+ * Stores api_id/api_hash and the TDLib database encryption key, encrypted with an
+ * Android Keystore key (hardware-backed where available). Values never touch logs,
+ * and the app sets allowBackup=false so they are not extracted via backup.
+ */
+class SecretStore(context: Context) {
+    private val prefs: SharedPreferences =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+
+    private fun keystoreKey(): SecretKey {
+        val keyStore = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+        (keyStore.getEntry(KEY_ALIAS, null) as? KeyStore.SecretKeyEntry)?.let { return it.secretKey }
+        val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
+        generator.init(
+            KeyGenParameterSpec.Builder(
+                KEY_ALIAS,
+                KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
+            )
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                .setKeySize(256)
+                .build(),
+        )
+        return generator.generateKey()
+    }
+
+    private fun putSecret(name: String, value: ByteArray) {
+        val blob = SecretCrypto.encrypt(keystoreKey(), value)
+        prefs.edit().putString(name, Base64.encodeToString(blob, Base64.NO_WRAP)).apply()
+    }
+
+    private fun getSecret(name: String): ByteArray? {
+        val encoded = prefs.getString(name, null) ?: return null
+        return runCatching {
+            SecretCrypto.decrypt(keystoreKey(), Base64.decode(encoded, Base64.NO_WRAP))
+        }.getOrNull()
+    }
+
+    fun saveCredentials(credentials: ApiCredentials) {
+        putSecret(KEY_API_ID, credentials.apiId.toString().toByteArray(Charsets.UTF_8))
+        putSecret(KEY_API_HASH, credentials.apiHash.toByteArray(Charsets.UTF_8))
+    }
+
+    fun loadCredentials(): ApiCredentials? {
+        val id = getSecret(KEY_API_ID)?.toString(Charsets.UTF_8)?.toIntOrNull() ?: return null
+        val hash = getSecret(KEY_API_HASH)?.toString(Charsets.UTF_8) ?: return null
+        if (ApiCredentials.validate(id.toString(), hash) != null) return null
+        return ApiCredentials(id, hash)
+    }
+
+    /** Random 32-byte key encrypting the TDLib database at rest; created once. */
+    fun databaseEncryptionKey(): ByteArray {
+        getSecret(KEY_DB_KEY)?.let { if (it.size == 32) return it }
+        val key = ByteArray(32).also { SecureRandom().nextBytes(it) }
+        putSecret(KEY_DB_KEY, key)
+        return key
+    }
+
+    var testChatId: Long
+        get() = prefs.getLong(KEY_TEST_CHAT, 0L)
+        set(value) = prefs.edit().putLong(KEY_TEST_CHAT, value).apply()
+
+    /** Wipes credentials and keys. Caller must also delete the TDLib database directory. */
+    fun clearAll() {
+        prefs.edit().clear().apply()
+        runCatching {
+            val keyStore = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+            if (keyStore.containsAlias(KEY_ALIAS)) keyStore.deleteEntry(KEY_ALIAS)
+        }
+    }
+
+    companion object {
+        private const val PREFS = "televault_secrets"
+        private const val KEY_ALIAS = "televault_master_key"
+        private const val KEY_API_ID = "api_id"
+        private const val KEY_API_HASH = "api_hash"
+        private const val KEY_DB_KEY = "tdlib_db_key"
+        private const val KEY_TEST_CHAT = "test_chat_id"
+    }
+}

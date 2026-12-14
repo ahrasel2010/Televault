@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Simple folder + up-arrow mark; final logo is a Phase 6 decision. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="108" android:viewportHeight="108">
+    <path android:fillColor="#FFFFFF"
+        android:pathData="M28,38 L44,38 L50,46 L80,46 L80,76 L28,76 Z" />
+    <path android:fillColor="#0B3D5C"
+        android:pathData="M54,50 L63,60 L57,60 L57,70 L51,70 L51,60 L45,60 Z" />
+</vector>

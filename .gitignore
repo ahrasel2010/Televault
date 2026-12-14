@@ -1,0 +1,12 @@
+*.iml
+.gradle/
+build/
+app/build/
+local.properties
+# TDLib build output (generated in CI from pinned tdlib/td commit; never commit binaries)
+tdlib-out/
+tdlib-src/
+# Secrets / signing — never commit
+*.keystore
+*.jks
+key.properties

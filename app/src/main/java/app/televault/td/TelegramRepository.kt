@@ -105,6 +105,18 @@ class TelegramRepository(
     private val _fatalError = MutableStateFlow<String?>(null)
     val fatalError: StateFlow<String?> = _fatalError.asStateFlow()
 
+    /**
+     * Channel create/delete queue status (throttle + flood-wait countdown),
+     * shown in the UI so the user never has to guess or tap again.
+     */
+    private val _channelOpStatus = MutableStateFlow<String?>(null)
+    val channelOpStatus: StateFlow<String?> = _channelOpStatus.asStateFlow()
+
+    private data class ChannelOp(val delete: Boolean, val chatId: Long, val name: String)
+    private val channelOpQueue = ArrayDeque<ChannelOp>()
+    private var channelOpProcessing = false
+    private var lastChannelOpAtMs = 0L
+
     // Current upload bookkeeping (single transfer at a time in Phase 0).
     private var uploadLocalFile: File? = null
     private var uploadMeta: FileMeta? = null
@@ -1470,6 +1482,7 @@ class TelegramRepository(
             syncFolders(scan = false)
             foldersLoaded = true
         }
+        resumePendingChannelOps()
     }
 
     /** Folder list + full history scan into the local index, once per login. */
@@ -1562,10 +1575,24 @@ class TelegramRepository(
         return null
     }
 
-    private suspend fun createPrivateChannel(title: String, description: String): TdApi.Chat =
-        requireClient().send(
+    /**
+     * Spaces channel create/delete operations out. Auto Backup creating
+     * many folder channels in a burst is what triggered Telegram's 429
+     * ("retry after 842") when the user then tried to delete a folder.
+     */
+    private suspend fun throttleChannelOp() {
+        val waitMs = lastChannelOpAtMs + TransferLogic.CHANNEL_OP_THROTTLE_MS -
+            System.currentTimeMillis()
+        if (waitMs > 0) delay(waitMs)
+        lastChannelOpAtMs = System.currentTimeMillis()
+    }
+
+    private suspend fun createPrivateChannel(title: String, description: String): TdApi.Chat {
+        throttleChannelOp()
+        return requireClient().send(
             TdApi.CreateNewSupergroupChat(title, false, true, description, null, 0, false),
         )
+    }
 
     private suspend fun ensureRegistryChat(): Long {
         val c = requireClient()
@@ -1637,8 +1664,30 @@ class TelegramRepository(
         saveRegistry(folders, registryChatId)
     }
 
-    private suspend fun createFolderInternal(name: String): FolderEntity {
-        val chat = createPrivateChannel(name, "TeleVault folder: $name")
+    private suspend fun createFolderInternal(
+        name: String,
+        retryOnFlood: Boolean = true,
+    ): FolderEntity {
+        var attempt = 0
+        val chat = while (true) {
+            try {
+                break createPrivateChannel(name, "TeleVault folder: $name")
+            } catch (e: TdException) {
+                val flood = e.floodWaitSeconds ?: throw e
+                attempt++
+                if (!retryOnFlood) throw e // queue processor waits it out
+                if (flood > 90 || attempt > TransferLogic.MAX_FLOOD_RETRIES) {
+                    // Long limit: surface a friendly message; Auto Backup
+                    // retries on its next run, folder upload tells the user.
+                    throw IllegalStateException(
+                        TransferLogic.floodWaitMessage(
+                            "Creating folder '$name'", flood,
+                        ),
+                    )
+                }
+                waitWithCountdown("Creating folder '$name'", flood)
+            }
+        }
         val entity = FolderEntity(
             chatId = chat.id,
             name = name,
@@ -1651,16 +1700,173 @@ class TelegramRepository(
         return entity
     }
 
+    /** Waits out a flood limit, ticking the UI status down each second. */
+    private suspend fun waitWithCountdown(action: String, floodSeconds: Int) {
+        val total = TransferLogic.retryDelaySeconds(floodSeconds, 1)
+        Diagnostics.log("folders", "flood wait ${floodSeconds}s before: $action")
+        var remaining = total
+        while (remaining > 0) {
+            _channelOpStatus.value =
+                TransferLogic.floodWaitMessage(action, floodSeconds) +
+                    " (${TransferLogic.formatCountdown(remaining)})"
+            delay(1_000)
+            remaining--
+        }
+        _channelOpStatus.value = "$action…"
+    }
+
+    private val channelOpPrefs
+        get() = context.getSharedPreferences("televault_channel_ops", Context.MODE_PRIVATE)
+
+    private fun persistChannelOp(op: ChannelOp) {
+        val prefs = channelOpPrefs
+        if (op.delete) {
+            val current = prefs.getStringSet("pending_deletes", emptySet())
+                ?.toMutableSet() ?: mutableSetOf()
+            current += op.chatId.toString()
+            prefs.edit().putStringSet("pending_deletes", current).apply()
+        } else {
+            val current = prefs.getStringSet("pending_creates", emptySet())
+                ?.toMutableSet() ?: mutableSetOf()
+            current += op.name
+            prefs.edit().putStringSet("pending_creates", current).apply()
+        }
+    }
+
+    private fun unpersistChannelOp(op: ChannelOp) {
+        val prefs = channelOpPrefs
+        if (op.delete) {
+            val current = prefs.getStringSet("pending_deletes", emptySet())
+                ?.toMutableSet() ?: mutableSetOf()
+            current -= op.chatId.toString()
+            prefs.edit().putStringSet("pending_deletes", current).apply()
+        } else {
+            val current = prefs.getStringSet("pending_creates", emptySet())
+                ?.toMutableSet() ?: mutableSetOf()
+            current -= op.name
+            prefs.edit().putStringSet("pending_creates", current).apply()
+        }
+    }
+
+    /** Re-queues channel ops persisted before an app kill/restart. */
+    fun resumePendingChannelOps() {
+        val prefs = channelOpPrefs
+        val deletes = prefs.getStringSet("pending_deletes", emptySet()) ?: emptySet()
+        val creates = prefs.getStringSet("pending_creates", emptySet()) ?: emptySet()
+        if (deletes.isEmpty() && creates.isEmpty()) return
+        synchronized(channelOpQueue) {
+            deletes.forEach { id ->
+                id.toLongOrNull()?.let { chatId ->
+                    if (channelOpQueue.none { it.delete && it.chatId == chatId }) {
+                        channelOpQueue.addLast(ChannelOp(true, chatId, ""))
+                    }
+                }
+            }
+            creates.forEach { name ->
+                if (channelOpQueue.none { !it.delete && it.name == name }) {
+                    channelOpQueue.addLast(ChannelOp(false, 0, name))
+                }
+            }
+        }
+        Diagnostics.log(
+            "folders",
+            "resuming ${deletes.size} pending delete(s), ${creates.size} pending create(s)",
+        )
+        processChannelOps()
+    }
+
+    private fun enqueueChannelOp(op: ChannelOp) {
+        synchronized(channelOpQueue) {
+            if (channelOpQueue.any {
+                    it.delete == op.delete && it.chatId == op.chatId && it.name == op.name
+                }
+            ) {
+                return
+            }
+            channelOpQueue.addLast(op)
+        }
+        persistChannelOp(op)
+        processChannelOps()
+    }
+
+    /**
+     * Sequential channel create/delete queue: one at a time, throttled,
+     * flood-wait retried automatically with a countdown. The user taps
+     * Delete once — even a 14-minute Telegram limit resolves itself.
+     */
+    private fun processChannelOps() {
+        synchronized(channelOpQueue) {
+            if (channelOpProcessing) return
+            channelOpProcessing = true
+        }
+        scope.launch {
+            try {
+                while (true) {
+                    val op = synchronized(channelOpQueue) {
+                        channelOpQueue.firstOrNull()
+                    } ?: break
+                    val label = if (op.delete) {
+                        val name = dao.folders()
+                            .firstOrNull { it.chatId == op.chatId }?.name
+                        if (name != null) "Deleting folder '$name'" else "Deleting folder"
+                    } else {
+                        "Creating folder '${op.name}'"
+                    }
+                    var attempt = 0
+                    var done = false
+                    while (!done) {
+                        try {
+                            _channelOpStatus.value = "$label…"
+                            if (op.delete) {
+                                deleteFolderNow(op.chatId)
+                            } else {
+                                createFolderInternal(op.name, retryOnFlood = false)
+                            }
+                            done = true
+                        } catch (e: TdException) {
+                            val flood = e.floodWaitSeconds
+                            attempt++
+                            if (flood == null ||
+                                attempt > TransferLogic.MAX_CHANNEL_OP_RETRIES
+                            ) {
+                                Diagnostics.log(
+                                    "folders", "$label failed: ${e.message}",
+                                )
+                                _fatalError.value = if (flood != null) {
+                                    TransferLogic.floodWaitMessage(label, flood)
+                                } else {
+                                    "$label failed: ${e.message}"
+                                }
+                                done = true
+                            } else {
+                                waitWithCountdown(label, flood)
+                            }
+                        } catch (e: Exception) {
+                            // e.g. client not started yet: keep the op
+                            // persisted and stop; resumePendingChannelOps
+                            // runs again after login/folder load.
+                            Diagnostics.log(
+                                "folders", "$label deferred: ${e.message}",
+                            )
+                            _channelOpStatus.value =
+                                "$label is queued and will run automatically."
+                            return@launch
+                        }
+                    }
+                    synchronized(channelOpQueue) { channelOpQueue.remove(op) }
+                    unpersistChannelOp(op)
+                }
+                _channelOpStatus.value = null
+            } finally {
+                synchronized(channelOpQueue) { channelOpProcessing = false }
+            }
+        }
+    }
+
     fun createFolder(name: String) {
         val clean = name.trim().take(80)
         if (clean.isEmpty()) return
-        scope.launch {
-            runCatching { createFolderInternal(clean) }
-                .onFailure {
-                    Diagnostics.log("folders", "create failed: ${it.message}")
-                    _fatalError.value = "Could not create folder: ${it.message}"
-                }
-        }
+        enqueueChannelOp(ChannelOp(delete = false, chatId = 0, name = clean))
     }
 
     fun renameFolder(chatId: Long, newName: String) {
@@ -1668,7 +1874,19 @@ class TelegramRepository(
         if (clean.isEmpty()) return
         scope.launch {
             runCatching {
-                requireClient().send(TdApi.SetChatTitle(chatId, clean))
+                var attempt = 0
+                while (true) {
+                    try {
+                        throttleChannelOp()
+                        requireClient().send(TdApi.SetChatTitle(chatId, clean))
+                        break
+                    } catch (e: TdException) {
+                        val flood = e.floodWaitSeconds ?: throw e
+                        attempt++
+                        if (attempt > TransferLogic.MAX_CHANNEL_OP_RETRIES) throw e
+                        waitWithCountdown("Renaming folder to '$clean'", flood)
+                    }
+                }
                 val existing = dao.folders().firstOrNull { it.chatId == chatId }
                 dao.upsertFolder(
                     FolderEntity(chatId, clean, existing?.createdAtEpochSeconds ?: 0, accountStamp()),
@@ -1680,32 +1898,42 @@ class TelegramRepository(
                 persistRegistryFromDb()
             }.onFailure {
                 Diagnostics.log("folders", "rename failed: ${it.message}")
-                _fatalError.value = "Could not rename folder: ${it.message}"
+                val flood = (it as? TdException)?.floodWaitSeconds
+                _fatalError.value = if (flood != null) {
+                    TransferLogic.floodWaitMessage("Renaming folder", flood)
+                } else {
+                    "Could not rename folder: ${it.message}"
+                }
+                _channelOpStatus.value = null
             }
         }
     }
 
+    /**
+     * Queues a folder delete. Sequential + throttled + flood-wait
+     * auto-retry (see processChannelOps): deleting several junk folders
+     * one after another no longer trips Telegram's 429, and if it does,
+     * the queue waits it out with a countdown instead of failing.
+     */
     fun deleteFolder(chatId: Long) {
-        scope.launch {
-            runCatching {
-                requireClient().send(TdApi.DeleteChat(chatId))
-                dao.deleteFilesInFolder(chatId)
-                dao.deleteFilePartsInFolder(chatId)
-                // Backup queue/mapping for this folder go too: counts stay
-                // true, and if the source folder is still ticked the next
-                // backup recreates the folder and re-uploads. To remove a
-                // backup folder for good, untick its source folder first.
-                dao.deleteBackupPartsInFolder(chatId)
-                dao.deleteBackupItemsInFolder(chatId)
-                dao.deleteBackupFolderMapping(chatId)
-                dao.deleteFolder(chatId)
-                persistRegistryFromDb()
-                Diagnostics.log("folders", "deleted folder id=$chatId")
-            }.onFailure {
-                Diagnostics.log("folders", "delete failed: ${it.message}")
-                _fatalError.value = "Could not delete folder: ${it.message}"
-            }
-        }
+        enqueueChannelOp(ChannelOp(delete = true, chatId = chatId, name = ""))
+    }
+
+    private suspend fun deleteFolderNow(chatId: Long) {
+        throttleChannelOp()
+        requireClient().send(TdApi.DeleteChat(chatId))
+        dao.deleteFilesInFolder(chatId)
+        dao.deleteFilePartsInFolder(chatId)
+        // Backup queue/mapping for this folder go too: counts stay
+        // true, and if the source folder is still ticked the next
+        // backup recreates the folder and re-uploads. To remove a
+        // backup folder for good, untick its source folder first.
+        dao.deleteBackupPartsInFolder(chatId)
+        dao.deleteBackupItemsInFolder(chatId)
+        dao.deleteBackupFolderMapping(chatId)
+        dao.deleteFolder(chatId)
+        persistRegistryFromDb()
+        Diagnostics.log("folders", "deleted folder id=$chatId")
     }
 
     /** Rebuilds one folder's index by scanning its channel history. */
@@ -1849,13 +2077,20 @@ class TelegramRepository(
                     messageIds += entity.messageId
                 }
             }
-            client.send(
-                TdApi.DeleteMessages(
-                    chatId,
-                    messageIds.distinct().toLongArray(),
-                    true,
-                ),
-            )
+            try {
+                client.send(
+                    TdApi.DeleteMessages(
+                        chatId,
+                        messageIds.distinct().toLongArray(),
+                        true,
+                    ),
+                )
+            } catch (e: TdException) {
+                val flood = e.floodWaitSeconds ?: throw e
+                throw IllegalStateException(
+                    TransferLogic.floodWaitMessage("Deleting these files", flood),
+                )
+            }
             for (entity in group) {
                 dao.deleteFile(chatId, entity.messageId)
                 if (entity.partCount > 1) {

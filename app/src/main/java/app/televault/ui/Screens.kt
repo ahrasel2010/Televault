@@ -503,7 +503,17 @@ private fun MainScreen(viewModel: AppViewModel) {
     val transfer by viewModel.repository.transfer.collectAsState()
 
     val notice by viewModel.notice.collectAsState()
+    val channelOpStatus by viewModel.repository.channelOpStatus.collectAsState()
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        if (channelOpStatus != null) {
+            Card(modifier = Modifier.fillMaxWidth()) {
+                Text(
+                    channelOpStatus!!,
+                    modifier = Modifier.padding(12.dp),
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
+        }
         if (notice != null) {
             Card(modifier = Modifier.fillMaxWidth()) {
                 Row(

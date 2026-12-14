@@ -552,3 +552,41 @@ class CaptionMetadataV21Test {
         assertEquals(part, decoded)
     }
 }
+
+
+class FloodWaitParseTest {
+    @Test
+    fun parsesBothTelegramPhrasings() {
+        assertEquals(
+            842,
+            app.televault.core.TransferLogic.floodWaitSeconds("FLOOD_WAIT_842"),
+        )
+        assertEquals(
+            842,
+            app.televault.core.TransferLogic.floodWaitSeconds(
+                "[429] Too Many Requests: retry after 842",
+            ),
+        )
+        assertEquals(
+            null,
+            app.televault.core.TransferLogic.floodWaitSeconds("Chat not found"),
+        )
+        assertEquals(null, app.televault.core.TransferLogic.floodWaitSeconds(null))
+    }
+
+    @Test
+    fun friendlyWaitAndCountdown() {
+        assertEquals("45 seconds", app.televault.core.TransferLogic.formatWait(45))
+        assertEquals(
+            "about 14 minutes",
+            app.televault.core.TransferLogic.formatWait(842),
+        )
+        assertEquals("14:02", app.televault.core.TransferLogic.formatCountdown(842))
+        assertEquals("0:09", app.televault.core.TransferLogic.formatCountdown(9))
+        val message = app.televault.core.TransferLogic.floodWaitMessage(
+            "Deleting folder 'drawable-hdpi-v4 (Photos)'", 842,
+        )
+        assertTrue(message.contains("about 14 minutes"))
+        assertTrue(message.contains("retry automatically"))
+    }
+}

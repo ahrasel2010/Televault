@@ -23,9 +23,55 @@ object TransferLogic {
     fun readyToSend(uploadedBytes: Long, totalBytes: Long, isUploadingCompleted: Boolean): Boolean =
         isUploadingCompleted || (totalBytes > 0 && uploadedBytes >= totalBytes)
 
-    /** Seconds from a FLOOD_WAIT_x error message, or null if it is not one. */
-    fun floodWaitSeconds(message: String?): Int? =
-        Regex("FLOOD_WAIT_(\\d+)").find(message ?: "")?.groupValues?.get(1)?.toIntOrNull()
+    /**
+     * Seconds to wait from a rate-limit error, or null if it is not one.
+     * Telegram phrases it two ways: "FLOOD_WAIT_842" (MTProto) and
+     * "Too Many Requests: retry after 842" (429, seen when deleting
+     * channels after Auto Backup created many in a short time).
+     */
+    fun floodWaitSeconds(message: String?): Int? {
+        val text = message ?: return null
+        Regex("FLOOD_WAIT_(\\d+)").find(text)?.let {
+            return it.groupValues[1].toIntOrNull()
+        }
+        if (text.contains("Too Many Requests", ignoreCase = true) ||
+            text.contains("429")
+        ) {
+            return Regex("retry after (\\d+)", RegexOption.IGNORE_CASE)
+                .find(text)?.groupValues?.get(1)?.toIntOrNull()
+        }
+        return null
+    }
+
+    /** Minimum gap between channel create/delete operations. */
+    const val CHANNEL_OP_THROTTLE_MS = 3_000L
+
+    /** How long a queued channel operation keeps auto-retrying. */
+    const val MAX_CHANNEL_OP_RETRIES = 10
+
+    /** Human wait: "45 seconds" / "about 14 minutes". */
+    fun formatWait(seconds: Int): String = when {
+        seconds < 60 -> "$seconds seconds"
+        seconds < 120 -> "about 1 minute"
+        else -> "about ${(seconds + 30) / 60} minutes"
+    }
+
+    /** Countdown clock "14:02" for status lines. */
+    fun formatCountdown(seconds: Int): String {
+        val safe = seconds.coerceAtLeast(0)
+        return "%d:%02d".format(safe / 60, safe % 60)
+    }
+
+    /**
+     * Friendly bilingual rate-limit explanation. [action] is what will
+     * happen automatically, e.g. "Deleting 'drawable-hdpi-v4 (Photos)'".
+     */
+    fun floodWaitMessage(action: String, seconds: Int): String =
+        "Telegram limit reached (too many folders created/deleted in a " +
+            "short time). $action will retry automatically in " +
+            "${formatWait(seconds)} — you do not need to tap again. " +
+            "টেলিগ্রামের সীমা পূর্ণ হয়েছে; ${formatWait(seconds)} পর " +
+            "নিজে থেকেই আবার চেষ্টা হবে, আবার চাপতে হবে না।"
 
     /**
      * Delay before retry number [attempt] (1-based) after a flood wait:

@@ -98,7 +98,11 @@ signing), uninstall লাগবে না, ডাটা/লগইন থাক�
 - [ ] নতুন APK update install করো (uninstall নয়)
 - [ ] Folders ট্যাবে "drawable-hdpi-v4 (Photos)"-এর মতো জঞ্জাল
   ফোল্ডারগুলোতে Delete চাপো → confirmation-এ Delete দাও
-  (Telegram channel-সহ স্থায়ীভাবে মুছবে)
+  (Telegram channel-সহ স্থায়ীভাবে মুছবে)। একসঙ্গে অনেকগুলো delete
+  দিলেও queue-তে একটা একটা করে হবে; Telegram 429/flood limit দিলে
+  (যেমন "retry after 842") অ্যাপ countdown দেখিয়ে নিজে থেকেই পরে
+  retry করবে — বারবার চাপতে হবে না, অ্যাপ বন্ধ করে খুললেও বাকি
+  delete নিজে থেকে চলবে
 - [ ] Settings → Auto Backup → "Folders to back up" তালিকায়
   drawable/mipmap/cache জাতীয় কোনো ফোল্ডার নেই; Camera/Screenshots/
   WhatsApp ইত্যাদি আসল ফোল্ডার সংখ্যাসহ আছে, tick দিয়ে বাছা যায়

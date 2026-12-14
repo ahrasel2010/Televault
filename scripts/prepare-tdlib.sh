@@ -69,6 +69,8 @@ dump_tree() {
   echo "----------------------------------------------" >&2
 }
 
+echo "==> Locating TdApi.java / Client.java / libtdjni.so under $SRC"
+
 # --- Locate TdApi.java -------------------------------------------------------
 TDAPI_JAVA="$(first_existing \
   "$SRC/example/android/tdlib/java/org/drinkless/tdlib/TdApi.java" \
@@ -124,26 +126,70 @@ echo "Client.java: $CLIENT_JAVA"
 echo "libtdjni.so: $LIBTDJNI"
 
 # Record provenance + checksums of exactly what goes into the APK.
+echo "==> Copying TDLib output into $OUT"
 mkdir -p "$OUT/java/org/drinkless/tdlib" "$OUT/libs/arm64-v8a" "$OUT/classes"
 cp "$TDAPI_JAVA" "$OUT/java/org/drinkless/tdlib/"
 cp "$CLIENT_JAVA" "$OUT/java/org/drinkless/tdlib/"
 cp "$LIBTDJNI" "$OUT/libs/arm64-v8a/"
+echo "==> Copy done"
 
 # Compile the Java API into a jar so Gradle never has to compile the huge
-# generated TdApi.java itself. AddIntDef annotations need androidx.annotation,
-# which build-tdlib.sh downloads next to the sources.
+# generated TdApi.java itself. The generated TdApi.java carries
+# androidx.annotation annotations (inserted by AddIntDef.php), so javac
+# needs annotation-1.4.0.jar on the classpath. build-tdlib.sh downloads
+# that jar for its javadoc step but then deletes it
+# (rm android.jar annotation-1.4.0.jar), so it is normally NOT present
+# after the build — download the same pinned version ourselves if missing.
+ANNOTATION_VERSION="1.4.0"
+ANNOTATION_URL="https://maven.google.com/androidx/annotation/annotation/$ANNOTATION_VERSION/annotation-$ANNOTATION_VERSION.jar"
+echo "==> Looking for annotation-$ANNOTATION_VERSION.jar in the TDLib checkout"
 ANNOTATION_JAR="$(first_existing \
-  "$SRC/example/android/annotation-1.4.0.jar" \
-  || find_in_tree 'annotation-*.jar' || true)"
-JAVAC_CP=""
-[ -n "$ANNOTATION_JAR" ] && JAVAC_CP="-cp $ANNOTATION_JAR"
-# shellcheck disable=SC2086
-javac $JAVAC_CP -d "$OUT/classes" \
+  "$SRC/example/android/annotation-$ANNOTATION_VERSION.jar" \
+  || find_in_tree "annotation-$ANNOTATION_VERSION.jar" || true)"
+DOWNLOADED_ANNOTATION_JAR=""
+if [ -n "$ANNOTATION_JAR" ] && [ -f "$ANNOTATION_JAR" ]; then
+  echo "==> Found annotation jar: $ANNOTATION_JAR"
+else
+  ANNOTATION_JAR="$OUT/annotation-$ANNOTATION_VERSION.jar"
+  DOWNLOADED_ANNOTATION_JAR="$ANNOTATION_JAR"
+  echo "==> Annotation jar not in checkout (build-tdlib.sh deletes it); downloading pinned $ANNOTATION_VERSION from $ANNOTATION_URL"
+  download_ok=""
+  if command -v curl >/dev/null 2>&1; then
+    echo "==> Trying curl"
+    if curl -fL --retry 3 -o "$ANNOTATION_JAR" "$ANNOTATION_URL"; then
+      download_ok=1
+    else
+      echo "WARNING: curl download of annotation jar failed" >&2
+    fi
+  fi
+  if [ -z "$download_ok" ] && command -v wget >/dev/null 2>&1; then
+    echo "==> Trying wget"
+    if wget -O "$ANNOTATION_JAR" "$ANNOTATION_URL"; then
+      download_ok=1
+    else
+      echo "WARNING: wget download of annotation jar failed" >&2
+    fi
+  fi
+  if [ -z "$download_ok" ] || [ ! -s "$ANNOTATION_JAR" ]; then
+    echo "ERROR: could not download annotation-$ANNOTATION_VERSION.jar from $ANNOTATION_URL (tried curl and wget). javac cannot compile TdApi.java without it." >&2
+    rm -f "$ANNOTATION_JAR"
+    exit 1
+  fi
+  echo "==> Downloaded annotation jar: $ANNOTATION_JAR ($(stat -c%s "$ANNOTATION_JAR" 2>/dev/null || wc -c < "$ANNOTATION_JAR") bytes)"
+fi
+
+echo "==> Compiling TdApi.java + Client.java with javac (classpath: $ANNOTATION_JAR)"
+javac -cp "$ANNOTATION_JAR" -d "$OUT/classes" \
   "$OUT/java/org/drinkless/tdlib/TdApi.java" \
   "$OUT/java/org/drinkless/tdlib/Client.java"
+echo "==> javac done; packaging tdlib.jar"
 jar cf "$OUT/tdlib.jar" -C "$OUT/classes" .
 rm -rf "$OUT/classes"
+# The downloaded jar was only a compile-time dependency; do not ship it.
+[ -n "$DOWNLOADED_ANNOTATION_JAR" ] && rm -f "$DOWNLOADED_ANNOTATION_JAR"
+echo "==> tdlib.jar packaged"
 
+echo "==> Writing PROVENANCE.txt with checksums"
 {
   echo "tdlib_commit=$TDLIB_PINNED_COMMIT"
   echo "built_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)"

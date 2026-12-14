@@ -87,6 +87,44 @@ object MediaScanner {
             },
         )
 
+    /**
+     * Finds the phone original of an already-uploaded file by exact
+     * name + size, so its thumbnail/duration can be generated locally
+     * without downloading (older uploads have no server thumbnail).
+     * Returns the content Uri, or null when the original is gone.
+     */
+    fun findOriginal(
+        context: Context,
+        name: String,
+        sizeBytes: Long,
+        kind: MediaKind,
+    ): Uri? {
+        if (name.isBlank() || sizeBytes <= 0) return null
+        val collection = collectionUri(kind)
+        val projection = arrayOf(MediaStore.MediaColumns._ID)
+        val selection =
+            "${MediaStore.MediaColumns.DISPLAY_NAME} = ? AND " +
+                "${MediaStore.MediaColumns.SIZE} = ?"
+        return try {
+            context.contentResolver.query(
+                collection,
+                projection,
+                selection,
+                arrayOf(name, sizeBytes.toString()),
+                null,
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    ContentUris.withAppendedId(collection, cursor.getLong(0))
+                } else {
+                    null
+                }
+            }
+        } catch (e: Exception) {
+            Diagnostics.log("thumb", "original lookup failed for '$name': ${e.message}")
+            null
+        }
+    }
+
     private fun collectionUri(kind: MediaKind): Uri = when {
         Build.VERSION.SDK_INT >= 29 -> when (kind) {
             MediaKind.Video ->

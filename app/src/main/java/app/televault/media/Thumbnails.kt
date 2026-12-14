@@ -7,6 +7,7 @@ import android.graphics.Matrix
 import android.media.ExifInterface
 import android.media.MediaMetadataRetriever
 import android.net.Uri
+import android.os.Build
 import app.televault.core.Diagnostics
 import app.televault.core.MediaKind
 import app.televault.core.mediaKindOf
@@ -118,19 +119,13 @@ object Thumbnails {
                             durationMs < 2_000 -> durationMs / 2
                             else -> minOf(1_000L, durationMs / 10).coerceAtLeast(500L)
                         }
-                        retriever.getFrameAtTime(
-                            atMs * 1000,
-                            MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
-                        ) ?: retriever.getFrameAtTime(
-                            0,
-                            MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
-                        )
+                        scaledFrame(retriever, atMs * 1000)
+                            ?: scaledFrame(retriever, 0)
                     } finally {
                         runCatching { retriever.release() }
                     }
                 }
-                MediaKind.Photo -> context.contentResolver.openInputStream(uri)
-                    ?.use { BitmapFactory.decodeStream(it) }
+                MediaKind.Photo -> photoBitmapFromUri(context, uri)
                 MediaKind.File -> null
             }
         } catch (e: Exception) {
@@ -196,18 +191,55 @@ object Thumbnails {
                 durationMs < 2_000 -> durationMs / 2
                 else -> minOf(1_000L, durationMs / 10).coerceAtLeast(500L)
             }
-            var frame = retriever.getFrameAtTime(
-                atMs * 1000,
-                MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
-            )
+            var frame = scaledFrame(retriever, atMs * 1000)
             if (frame == null && atMs != 0L) {
-                frame = retriever.getFrameAtTime(0, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                frame = scaledFrame(retriever, 0)
             }
             // getFrameAtTime already applies rotation metadata on most
             // devices; nothing more to do here.
             return frame
         } finally {
             runCatching { retriever.release() }
+        }
+    }
+
+    /**
+     * Frame already scaled to thumbnail size. Decoding a full 4K frame
+     * just to shrink it wastes memory and can stall/OOM on the phone.
+     */
+    private fun scaledFrame(retriever: MediaMetadataRetriever, timeUs: Long): Bitmap? {
+        if (Build.VERSION.SDK_INT >= 27) {
+            runCatching {
+                retriever.getScaledFrameAtTime(
+                    timeUs,
+                    MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                    MAX_DIMENSION,
+                    MAX_DIMENSION,
+                )
+            }.getOrNull()?.let { return it }
+        }
+        return retriever.getFrameAtTime(
+            timeUs,
+            MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+        )
+    }
+
+    /** Sampled decode from a Uri; never loads a full-size photo. */
+    private fun photoBitmapFromUri(context: Context, uri: Uri): Bitmap? {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        context.contentResolver.openInputStream(uri)?.use {
+            BitmapFactory.decodeStream(it, null, bounds)
+        }
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+        var sample = 1
+        while (bounds.outWidth / (sample * 2) >= MAX_DIMENSION &&
+            bounds.outHeight / (sample * 2) >= MAX_DIMENSION
+        ) {
+            sample *= 2
+        }
+        val options = BitmapFactory.Options().apply { inSampleSize = sample }
+        return context.contentResolver.openInputStream(uri)?.use {
+            BitmapFactory.decodeStream(it, null, options)
         }
     }
 

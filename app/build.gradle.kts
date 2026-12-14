@@ -13,8 +13,8 @@ android {
         applicationId = "app.televault"
         minSdk = 26
         targetSdk = 36
-        versionCode = 4
-        versionName = "0.2.1-phase2"
+        versionCode = 5
+        versionName = "0.2.2-phase2"
 
         // Public builds embed NO Telegram API credentials: every user
         // enters their own api_id/api_hash in the setup wizard. The env
@@ -114,6 +114,9 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     implementation("androidx.room:room-runtime:2.8.5")
     implementation("androidx.work:work-runtime-ktx:2.12.0")
+    // Streaming video playback over TDLib partial download.
+    implementation("androidx.media3:media3-exoplayer:1.11.1")
+    implementation("androidx.media3:media3-ui:1.11.1")
     ksp("androidx.room:room-compiler:2.8.5")
 
     testImplementation("junit:junit:4.13.2")

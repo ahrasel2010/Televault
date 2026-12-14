@@ -128,13 +128,18 @@ object Registry {
 enum class MediaKind { Photo, Video, File }
 
 fun mediaKindOf(mimeType: String, name: String): MediaKind {
-    val mime = mimeType.lowercase()
+    val mime = mimeType.trim().lowercase()
     if (mime.startsWith("image/")) return MediaKind.Photo
     if (mime.startsWith("video/")) return MediaKind.Video
-    val ext = name.substringAfterLast('.', "").lowercase()
+    // Mime is often missing/generic (application/octet-stream) for
+    // documents, so the extension decides. A video must never fall
+    // into Files just because its mime was generic.
+    val ext = name.trim().substringAfterLast('.', "").trim().lowercase()
     return when (ext) {
-        "jpg", "jpeg", "png", "gif", "webp", "heic", "heif", "bmp" -> MediaKind.Photo
-        "mp4", "mkv", "mov", "webm", "3gp", "avi" -> MediaKind.Video
+        "jpg", "jpeg", "png", "gif", "webp", "heic", "heif", "bmp",
+        "avif", "tif", "tiff" -> MediaKind.Photo
+        "mp4", "m4v", "mkv", "mov", "webm", "3gp", "3gpp", "avi",
+        "mpg", "mpeg", "ts", "wmv", "flv" -> MediaKind.Video
         else -> MediaKind.File
     }
 }

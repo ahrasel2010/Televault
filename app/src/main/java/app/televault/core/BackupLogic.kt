@@ -196,20 +196,41 @@ object BackupLogic {
             .map { it.trim().lowercase() }
             .filter { it.isNotEmpty() && it != "." }
 
+    private val ANDROID_QUALIFIERS = setOf(
+        "land", "port", "night", "notnight", "ldpi", "mdpi", "hdpi",
+        "xhdpi", "xxhdpi", "xxxhdpi", "nodpi", "anydpi", "tvdpi",
+        "small", "normal", "large", "xlarge", "long", "notlong",
+        "round", "notround", "car", "desk", "television", "appliance",
+        "watch", "vrheadset", "ldltr", "ldrtl",
+    )
+
+    private fun isAndroidQualifier(chunk: String): Boolean =
+        chunk in ANDROID_QUALIFIERS ||
+            chunk.matches(Regex("v\\d+")) ||
+            chunk.matches(Regex("(sw|w|h)\\d+dp")) ||
+            chunk.matches(Regex("\\d+dpi")) ||
+            chunk.matches(Regex("mcc\\d+")) ||
+            chunk.matches(Regex("mnc\\d+")) ||
+            // Language/region qualifiers: en, bn, en-rUS handled by
+            // first chunk being a 2-3 letter language code ONLY for
+            // values/menu style dirs is ambiguous; require the full
+            // segment to have a second chunk for those (checked by
+            // caller via segment shape) — plain "values-en" is junk,
+            // "raw-photos" is not because "photos" is not a code.
+            chunk.matches(Regex("[a-z]{2,3}"))
+
     private fun isJunkSegment(segment: String): Boolean {
         // Hidden folders (.thumbnails, .cache, .trashed, …) are app-private.
         if (segment.startsWith(".")) return true
         if (segment in JUNK_DIR_NAMES) return true
         if (segment.endsWith("_cache") || segment.endsWith("-cache")) return true
         // Resource dirs: "drawable" or qualified "drawable-hdpi-v4".
-        // The qualifier must look like an Android qualifier (starts with a
-        // letter/digit chunk), so a user folder literally named e.g.
-        // "raw-photos-2024" still counts as junk by this rule — accepted:
-        // such names are vanishingly rare next to leaked resource dirs,
-        // and the folder picker shows what is included either way.
+        // The qualifier must be a real Android qualifier, so a user
+        // folder like "raw-photos-2024" or "layout-ideas" still backs
+        // up; only leaked resource dirs are excluded.
         val base = segment.substringBefore('-')
-        val qualified = segment != base &&
-            segment.removePrefix("$base-").firstOrNull()?.isLetterOrDigit() == true
+        val firstQualifier = segment.removePrefix("$base-").substringBefore('-')
+        val qualified = segment != base && isAndroidQualifier(firstQualifier)
         if (base in RESOURCE_DIR_NAMES && (segment == base || qualified)) return true
         if (base in QUALIFIED_ONLY_RESOURCE_DIRS && qualified) return true
         return false
@@ -267,8 +288,22 @@ object BackupLogic {
         "$volume|$bucketId|${kind.name}"
 
     /** Default is selected; only folders the user unticked are excluded. */
-    fun isSourceFolderSelected(folderKey: String, excludedKeys: Set<String>): Boolean =
-        folderKey !in excludedKeys
+    /**
+     * A source folder backs up when the user has not unticked it AND,
+     * once the known-folder list exists, it is a folder the user has
+     * seen before. Brand-new folders (a new app creating a media
+     * folder after "Select none") stay OFF until ticked in Settings:
+     * nothing new uploads without the user's say-so.
+     * [knownKeys] null = list not initialised yet (first run: every
+     * current folder counts as known).
+     */
+    fun isSourceFolderSelected(
+        folderKey: String,
+        excludedKeys: Set<String>,
+        knownKeys: Set<String>? = null,
+    ): Boolean =
+        folderKey !in excludedKeys &&
+            (knownKeys == null || folderKey in knownKeys)
 
     /** One scanned item, reduced to what folder grouping needs. */
     data class SourceFolderItem(

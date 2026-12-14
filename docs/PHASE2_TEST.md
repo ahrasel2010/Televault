@@ -1,7 +1,7 @@
 # Phase 2 — Auto Backup + বড় ফাইল (split) ফোনে টেস্ট checklist
 
 APK: GitHub Actions artifact থেকে নামিয়ে install করো।
-**0.2.1-phase2 update:** আগেরটার ওপরেই update install হবে (stable
+**0.2.2-phase2 update:** আগেরটার ওপরেই update install হবে (stable
 signing), uninstall লাগবে না, ডাটা/লগইন থাকবে। (Phase 2-র প্রথম build-এর
 সময় একবার uninstall লেগেছিল; সেটা হয়ে গেছে।)
 
@@ -135,6 +135,43 @@ signing), uninstall লাগবে না, ডাটা/লগইন থাক�
   দিলে subfolderসহ সব ফাইল একই নামের TeleVault ফোল্ডারে ওঠে,
   Details-এ subfolder path দেখায়; duplicate আবার ওঠে না
 - [ ] Folders ট্যাবে প্রতিটি ফোল্ডারে Rename/Delete বোতাম স্পষ্ট আছে
+
+## ১২. 0.2.2 fix: ভিডিও হারানো, ANR, streaming, picker
+- [ ] Videos ট্যাবে আগের 68.4MB ভিডিও আর নতুন upload করা ভিডিও
+  দুটোই দেখায় (All folders-এ); app বন্ধ করে আবার খুললেও থাকে,
+  "No videos yet" ভুল করে আসে না (loading-এ "Loading your files…")
+- [ ] নতুন ছোট ভিডিও Upload করলে "Uploaded and sent"-এর পরপরই
+  Videos তালিকায় thumbnailসহ আসে; Refresh/rescan-এর পরও থাকে
+- [ ] Upload চাপলে gallery-র মতো picker আসে: Photos/Videos আলাদা
+  tab, thumbnail grid, tap করে select, সংখ্যা+আকার দেখায়,
+  "Upload selected" কাজ করে; "Choose files / documents instead"
+  দিয়ে আগের system picker-ও খোলে
+- [ ] Upload folder: hidden (dot) ফোল্ডার দেখায় না; DCIM/Pictures/
+  Movies/Download আগে আসে; phone storage root-এ "Upload this
+  folder" বন্ধ থাকে (সতর্কবার্তা দেখায়); 200-র বেশি ফাইলের
+  ফোল্ডারে সংখ্যাসহ confirmation চায়; কোনো "isn't responding" আসে না
+- [ ] Upload শেষে উপরের কার্ড কয়েক সেকেন্ডে নিজে সরে যায়;
+  "✕ Close" চাপলেও সরে; queue-তে আরও ফাইল থাকলে কার্ড থাকে
+- [ ] Download না করা ভিডিওতে tap করলেই streaming play শুরু হয়
+  (buffering ঘূর্ণি দেখাতে পারে), seek করা যায়, পেছনে download
+  হয়; পুরো download হয়ে গেলে পরের বার সরাসরি local থেকে চলে
+- [ ] Split (বড়) ভিডিওতে streaming নেই বলে স্পষ্ট লেখা থাকে,
+  Download দিলে join হয়ে play হয়
+- [ ] পুরোনো ভিডিওর thumbnail: ফোনে original থাকলে download
+  ছাড়াই Gallery-তে thumbnail+duration এসে যায়
+
+## ১৩. 0.2.2 full review + offline
+- [ ] Offline (airplane mode) app খুললে Gallery/Folders তালিকা,
+  thumbnail দেখায়; download করা ছবি/ভিডিও খোলে; offline banner আসে
+- [ ] Auto Backup Pause করে app বন্ধ/খুললেও paused থাকে; Resume-এ চলে
+- [ ] Backup চলার সময় manual upload cancel হয় না (আর উল্টোটাও না)
+- [ ] নতুন app-এর তৈরি নতুন media folder নিজে থেকে backup হয় না;
+  Settings-এ "new folder, tick to back up" দেখায়, tick করলে হয়
+- [ ] ফোন থেকে মুছে ফেলা ফাইল backup queue-তে আটকে থাকে না
+- [ ] বারবার fail হওয়া ফাইল থাকলে "Everything is backed up" মিথ্যা
+  দেখায় না; Back up now দিলে আবার চেষ্টা করে
+- [ ] Download মাঝপথে network গেলে অনন্ত spinner নয়, error আসে;
+  download শেষে hash যাচাই হয়
 
 ## ফল জানানো
 কোন ধাপে আটকালে Settings-এর Diagnostics screenshot পাঠাও

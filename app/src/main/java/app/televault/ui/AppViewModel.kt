@@ -68,10 +68,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private val _preparing = MutableStateFlow(false)
     val preparing: StateFlow<Boolean> = _preparing.asStateFlow()
 
-    val folders: StateFlow<List<FolderEntity>> = db.dao().foldersFlow()
-        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
-    val files: StateFlow<List<FileEntity>> = db.dao().filesFlow()
-        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+    // Null until Room first emits: the UI must say "Loading…", never
+    // "No videos yet", while the index is still being read after a
+    // process restart (that flash looked like lost files).
+    val folders: StateFlow<List<FolderEntity>?> = db.dao().foldersFlow()
+        .stateIn(viewModelScope, SharingStarted.Eagerly, null)
+    val files: StateFlow<List<FileEntity>?> = db.dao().filesFlow()
+        .stateIn(viewModelScope, SharingStarted.Eagerly, null)
 
     init {
         Diagnostics.log("app", "TeleVault Phase 2 started (api source=${_apiSource.value})")
@@ -177,22 +180,27 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 // Dedup by SHA-256 against everything already on Telegram
                 // (manual uploads and Auto Backup share the index), and
                 // within the picked batch itself.
-                val seenHashes = HashSet<String>()
-                val fresh = ArrayList<Pair<File, FileMeta>>()
-                var duplicates = 0
-                for ((file, meta) in prepared) {
-                    Diagnostics.log(
-                        "upload",
-                        "picked '${meta.name}' size=${meta.sizeBytes} sha256=${meta.sha256.take(16)}…",
-                    )
-                    if (!seenHashes.add(meta.sha256) ||
-                        db.dao().countByHash(meta.sha256) > 0
-                    ) {
-                        duplicates++
-                        file.delete()
-                    } else {
-                        fresh += file to meta
+                // Dedup + temp-file deletes are disk work: keep them
+                // off the main thread (viewModelScope is Main).
+                val (fresh, duplicates) = withContext(Dispatchers.IO) {
+                    val seenHashes = HashSet<String>()
+                    val freshList = ArrayList<Pair<File, FileMeta>>()
+                    var duplicateCount = 0
+                    for ((file, meta) in prepared) {
+                        Diagnostics.log(
+                            "upload",
+                            "picked '${meta.name}' size=${meta.sizeBytes} sha256=${meta.sha256.take(16)}…",
+                        )
+                        if (!seenHashes.add(meta.sha256) ||
+                            db.dao().countByHash(meta.sha256) > 0
+                        ) {
+                            duplicateCount++
+                            file.delete()
+                        } else {
+                            freshList += file to meta
+                        }
                     }
+                    freshList to duplicateCount
                 }
                 if (duplicates > 0) {
                     _notice.value =
@@ -298,11 +306,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         }
                         .toList()
                 }
+                val totalBytes = withContext(Dispatchers.IO) {
+                    files.sumOf { it.first.length() }
+                }
                 if (files.isEmpty()) {
                     _notice.value = "That folder has no files to upload."
                     return@launch
                 }
-                val totalBytes = files.sumOf { it.first.length() }
                 if (totalBytes > context.cacheDir.usableSpace - 100_000_000L) {
                     _notice.value =
                         "Folder is too large to prepare on this phone " +
@@ -336,7 +346,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         db.dao().countByHash(meta.sha256) > 0
                     ) {
                         duplicates++
-                        file.delete()
+                        withContext(Dispatchers.IO) { file.delete() }
                     } else {
                         fresh += file to meta
                     }
@@ -430,7 +440,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         db.dao().countByHash(meta.sha256) > 0
                     ) {
                         duplicates++
-                        file.delete()
+                        withContext(Dispatchers.IO) { file.delete() }
                     } else {
                         fresh += file to meta
                     }
@@ -517,7 +527,24 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         return path
     }
 
-    suspend fun ensureThumbnail(entity: FileEntity): String? {
+    // Files whose phone-original lookup already failed this process:
+    // grid cells recompose often and must not rescan MediaStore each time.
+    private val thumbnailLookupMissed =
+        java.util.Collections.synchronizedSet(HashSet<String>())
+
+    /**
+     * Thumbnail for a gallery cell, cheapest source first:
+     * local cache -> Telegram server thumbnail -> phone original
+     * (matched by name+size, generated locally, backfilled to
+     * Telegram) -> downloaded copy. Older uploads have no server
+     * thumbnail; when the original is still on the phone this fills
+     * it in with no download at all. All disk work runs on IO —
+     * gallery cells call this from composition.
+     */
+    suspend fun ensureThumbnail(entity: FileEntity): String? =
+        withContext(Dispatchers.IO) { ensureThumbnailOnIo(entity) }
+
+    private suspend fun ensureThumbnailOnIo(entity: FileEntity): String? {
         entity.thumbPath?.let { if (File(it).exists()) return it }
         val context = getApplication<Application>()
         // Local hash-named cache: survives rescan/index loss, no download.
@@ -529,37 +556,107 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         if (entity.thumbTdFileId != 0) {
             repository.downloadToLocal(entity, thumbnail = true)?.let { return it }
         }
-        // Original already on this phone: generate without downloading.
+        // Original already downloaded to this phone.
         entity.localPath?.takeIf { File(it).exists() }?.let { local ->
-            val generated = withContext(Dispatchers.IO) {
-                Thumbnails.generate(
-                    context, File(local), entity.sha256, entity.mimeType, entity.name,
-                )
-            }
+            val generated = Thumbnails.generate(
+                context, File(local), entity.sha256, entity.mimeType, entity.name,
+            )
             if (generated != null) {
                 db.dao().setThumbPath(
                     entity.chatId, entity.messageId, generated.file.absolutePath,
                 )
-                if (entity.durationSeconds == 0 &&
-                    entity.mimeType.startsWith("video/")
-                ) {
-                    val seconds = withContext(Dispatchers.IO) {
-                        Thumbnails.durationSeconds(File(local))
-                    }
-                    if (seconds > 0) {
-                        db.dao().setDuration(entity.chatId, entity.messageId, seconds)
-                    }
-                }
+                fillDuration(entity, Thumbnails.durationSeconds(File(local)))
                 return generated.file.absolutePath
             }
             // Photos can use the downloaded original as their own thumbnail.
             if (entity.mimeType.startsWith("image/")) return local
         }
-        // Older upload, nothing local: thumbnail appears after the first
-        // download (ensureDownloaded generates + backfills it). Downloading
-        // whole videos just for grid thumbnails would burn data/storage.
+        // Phone original still in the gallery (older upload, never
+        // downloaded): match by name+size, generate + backfill.
+        val kind = app.televault.core.mediaKindOf(entity.mimeType, entity.name)
+        val lookupKey = entity.sha256.ifBlank { "${entity.chatId}:${entity.messageId}" }
+        if (kind != app.televault.core.MediaKind.File &&
+            lookupKey !in thumbnailLookupMissed
+        ) {
+            val originalUri = MediaScanner.findOriginal(
+                context, entity.name, entity.sizeBytes, kind,
+            )
+            if (originalUri == null) {
+                thumbnailLookupMissed += lookupKey
+            } else {
+                val generated = Thumbnails.generateFromUri(
+                    context, originalUri, entity.sha256, entity.mimeType, entity.name,
+                )
+                if (generated != null) {
+                    db.dao().setThumbPath(
+                        entity.chatId, entity.messageId, generated.file.absolutePath,
+                    )
+                    if (kind == app.televault.core.MediaKind.Video) {
+                        fillDuration(
+                            entity,
+                            Thumbnails.durationSeconds(context, originalUri),
+                        )
+                    }
+                    if (entity.thumbTdFileId == 0) {
+                        // Best-effort: future rescans/new phones get it
+                        // from Telegram. Never blocks the grid.
+                        viewModelScope.launch {
+                            runCatching {
+                                repository.backfillThumbnail(entity, generated.file)
+                            }
+                        }
+                    }
+                    return generated.file.absolutePath
+                }
+                thumbnailLookupMissed += lookupKey
+            }
+        }
+        // Nothing local: thumbnail appears after the first download
+        // (ensureDownloaded generates + backfills it). Downloading
+        // whole videos just for grid thumbnails would burn data.
         return null
     }
+
+    private suspend fun fillDuration(entity: FileEntity, seconds: Int) {
+        if (entity.durationSeconds == 0 &&
+            entity.mimeType.startsWith("video/") && seconds > 0
+        ) {
+            db.dao().setDuration(entity.chatId, entity.messageId, seconds)
+        }
+    }
+
+    // ---- Gallery-style media picker (Upload) ----
+
+    /** Phone photos/videos for the picker; null while loading. */
+    private val _phoneMedia =
+        MutableStateFlow<List<app.televault.backup.ScannedMedia>?>(null)
+    val phoneMedia: StateFlow<List<app.televault.backup.ScannedMedia>?> =
+        _phoneMedia.asStateFlow()
+
+    fun loadPhoneMedia() {
+        val context = getApplication<Application>()
+        if (BackupPermissions.mediaAccess(context) == MediaAccess.None) {
+            _phoneMedia.value = emptyList()
+            return
+        }
+        _phoneMedia.value = null
+        viewModelScope.launch {
+            _phoneMedia.value = withContext(Dispatchers.IO) {
+                runCatching {
+                    MediaScanner.scan(context, includeSmallPhotos = true)
+                        .sortedByDescending {
+                            maxOf(it.dateTakenMs, it.dateModifiedSeconds * 1000)
+                        }
+                }.getOrElse {
+                    Diagnostics.log("picker", "phone media scan failed: ${it.message}")
+                    emptyList()
+                }
+            }
+        }
+    }
+
+    /** Hides a finished transfer card (auto-dismiss / close button). */
+    fun dismissTransfer() = repository.dismissTransfer()
 
     // ---- Auto Backup (Phase 2) ----
 
@@ -595,6 +692,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 _sourceFolders.value = withContext(Dispatchers.IO) {
                     MediaScanner.scanSourceFolders(context, includeSmall)
                 }
+                if (backupSettingsStore.refresh().knownSourceFolders == null) {
+                    val listed = _sourceFolders.value.map { it.folderKey }.toSet()
+                    backupSettingsStore.update {
+                        it.copy(knownSourceFolders = listed)
+                    }
+                }
             } catch (e: Exception) {
                 Diagnostics.log("backup", "source folder scan failed: ${e.message}")
             } finally {
@@ -611,18 +714,25 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 } else {
                     settings.excludedSourceFolders + folderKey
                 },
+                // Ticking a folder also marks it known, so new
+                // folders can be opted in from Settings.
+                knownSourceFolders =
+                    (settings.knownSourceFolders ?: emptySet()) + folderKey,
             )
         }
     }
 
     fun setAllSourceFoldersEnabled(enabled: Boolean) {
+        val listed = _sourceFolders.value.map { it.folderKey }.toSet()
         backupSettingsStore.update { settings ->
             settings.copy(
                 excludedSourceFolders = if (enabled) {
                     emptySet()
                 } else {
-                    _sourceFolders.value.map { it.folderKey }.toSet()
+                    listed
                 },
+                knownSourceFolders =
+                    (settings.knownSourceFolders ?: emptySet()) + listed,
             )
         }
     }
@@ -638,7 +748,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             BackupScheduler.apply(getApplication(), settings, resetTimer = true)
         } else {
             BackupScheduler.cancelAll(getApplication())
-            if (BackupProgress.state.value.running) repository.cancelUpload()
+            if (repository.isBackupTransferActive()) repository.cancelUpload()
         }
     }
 
@@ -682,21 +792,36 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun pauseBackup() {
+        backupSettingsStore.update { it.copy(paused = true) }
         BackupProgress.pauseRequested.set(true)
         BackupProgress.update { it.copy(paused = true) }
-        repository.pauseUpload()
+        // Only the backup's own transfer pauses; a manual upload
+        // running at the same time is never touched.
+        if (repository.isBackupTransferActive()) repository.pauseUpload()
     }
 
     fun resumeBackup() {
+        backupSettingsStore.update { it.copy(paused = false) }
         BackupProgress.pauseRequested.set(false)
         BackupProgress.update { it.copy(paused = false) }
-        repository.resumeUpload()
+        if (repository.isBackupTransferActive() ||
+            repository.transfer.value.phase == TransferPhase.Paused
+        ) {
+            repository.resumeUpload()
+        }
+        // If no run is active (paused across a restart), kick one.
+        if (!BackupProgress.state.value.running &&
+            backupSettingsStore.refresh().enabled
+        ) {
+            BackupScheduler.backUpNow(getApplication(), manual = true)
+        }
     }
 
     fun cancelBackup() {
+        backupSettingsStore.update { it.copy(paused = false) }
         BackupProgress.cancelRequested.set(true)
         BackupProgress.pauseRequested.set(false)
-        repository.cancelUpload()
+        if (repository.isBackupTransferActive()) repository.cancelUpload()
     }
 
     val transfer: StateFlow<TransferState> get() = repository.transfer

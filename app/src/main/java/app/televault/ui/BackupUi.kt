@@ -92,9 +92,24 @@ fun AutoBackupCard(viewModel: AppViewModel) {
         onDispose { activity?.lifecycle?.removeObserver(observer) }
     }
 
+    var enableAfterPermission by remember { mutableStateOf(false) }
     val mediaLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions(),
-    ) { refreshPermissions() }
+    ) {
+        refreshPermissions()
+        if (enableAfterPermission) {
+            enableAfterPermission = false
+            // Only turn backup ON once permission actually exists;
+            // denied must not leave an ON switch that does nothing.
+            if (BackupPermissions.mediaAccess(context) != MediaAccess.None) {
+                viewModel.setBackupEnabled(true)
+            } else {
+                viewModel.showNotice(
+                    "Auto Backup stays off: photo/video permission was not granted.",
+                )
+            }
+        }
+    }
     val notificationLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission(),
     ) { refreshPermissions() }
@@ -111,11 +126,13 @@ fun AutoBackupCard(viewModel: AppViewModel) {
                     checked = settings.enabled,
                     onCheckedChange = { enabled ->
                         if (enabled && mediaAccess == MediaAccess.None) {
+                            enableAfterPermission = true
                             mediaLauncher.launch(
                                 BackupPermissions.mediaPermissionsToRequest(),
                             )
+                        } else {
+                            viewModel.setBackupEnabled(enabled)
                         }
-                        viewModel.setBackupEnabled(enabled)
                     },
                 )
             }
@@ -254,7 +271,9 @@ fun AutoBackupCard(viewModel: AppViewModel) {
                 else -> {
                     val selectedCount = sourceFolders.count {
                         BackupLogic.isSourceFolderSelected(
-                            it.folderKey, settings.excludedSourceFolders,
+                            it.folderKey,
+                            settings.excludedSourceFolders,
+                            settings.knownSourceFolders,
                         )
                     }
                     Text(
@@ -277,8 +296,12 @@ fun AutoBackupCard(viewModel: AppViewModel) {
                     }
                     sourceFolders.forEach { folder ->
                         val selected = BackupLogic.isSourceFolderSelected(
-                            folder.folderKey, settings.excludedSourceFolders,
+                            folder.folderKey,
+                            settings.excludedSourceFolders,
+                            settings.knownSourceFolders,
                         )
+                        val isNewFolder = settings.knownSourceFolders != null &&
+                            folder.folderKey !in settings.knownSourceFolders!!
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically,
@@ -299,7 +322,12 @@ fun AutoBackupCard(viewModel: AppViewModel) {
                                 )
                                 Text(
                                     "${folder.itemCount} item(s) • " +
-                                        formatBytes(folder.totalBytes),
+                                        formatBytes(folder.totalBytes) +
+                                        if (isNewFolder) {
+                                            " • new folder, tick to back up"
+                                        } else {
+                                            ""
+                                        },
                                     style = MaterialTheme.typography.bodySmall,
                                 )
                             }

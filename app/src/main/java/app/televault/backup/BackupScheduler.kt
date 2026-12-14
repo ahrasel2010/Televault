@@ -116,7 +116,12 @@ object BackupScheduler {
         apply(context, settings, resetTimer = false)
     }
 
-    /** "Back up now" / observer-triggered run. KEEP: never two runs at once. */
+    /**
+     * "Back up now" / observer-triggered run. Observer runs KEEP
+     * (never two at once); a manual tap REPLACEs queued work, so it
+     * is never silently dropped behind a run waiting for charging —
+     * the replaced run's state is safe in Room and resumes.
+     */
     fun backUpNow(context: Context, manual: Boolean = true) {
         val settings = BackupSettingsStore.get(context).refresh()
         if (!manual && !settings.enabled) return
@@ -134,7 +139,11 @@ object BackupScheduler {
             .addTag(NOW_WORK_NAME)
             .build()
         WorkManager.getInstance(context.applicationContext)
-            .enqueueUniqueWork(NOW_WORK_NAME, ExistingWorkPolicy.KEEP, request)
+            .enqueueUniqueWork(
+                NOW_WORK_NAME,
+                if (manual) ExistingWorkPolicy.REPLACE else ExistingWorkPolicy.KEEP,
+                request,
+            )
         Diagnostics.log("backup", "one-time backup enqueued (manual=$manual)")
     }
 

@@ -130,3 +130,48 @@ TeleVault ফোনের file manager হিসেবেও কাজ করব
   (বন্ধুর কাছে শুধু blob যেত, খুলতে পারত না; আর key share করা নিরাপদ
   নয়)। Share করতে হলে আগে decrypt করে export করতে হবে — এই
   সতর্কতা Vault UI-তে স্পষ্ট লেখা থাকবে, share বোতাম Vault-এ থাকবে না।
+
+### 0.2.2 — ভিডিও index বাগ, ANR, streaming, picker (২০২৬-১২-১৫)
+- **Root cause (ভিডিও হারানো):** index/scan শুধু `MessageDocument`
+  চিনত। Thumbnail/durationসহ ওঠা ভিডিও Telegram `MessageVideo`
+  হিসেবে ফেরত দিলে handleSent-ও index করত না, rescan-ও বাদ দিত —
+  তাই "Uploaded and sent" দেখালেও Videos তালিকায় আসত না। এখন
+  `mediaOf()` document/video/animation/audio/photo সব চেনে।
+  সঙ্গে: scan replace এক transaction-এ (মাঝখানে খালি gallery নয়),
+  খালি scan পুরোনো index মোছে না (`GalleryLogic.shouldReplaceIndex`),
+  index loading অবস্থায় "No videos yet" নয়, SendMessage ফেরার আগে
+  আসা `UpdateMessageSendSucceeded` stash করে মেলানো হয়, অজানা
+  chat-এ upload গেলে folder হিসেবে adopt হয়।
+- **ANR:** folder browser-এর listing/file-count main thread-এ ছিল
+  (root-এ 10,017 ফাইল) — এখন IO + loading; transfer progress
+  MainScreen recompose করত — এখন শুধু TransferCard collect করে;
+  gallery filter/group memoized; thumbnail/dedup/delete IO-তে;
+  video frame scaled decode।
+- **Streaming:** Media3 ExoPlayer + custom DataSource; TDLib
+  `DownloadFile(offset)` partial download, downloaded prefix-এর
+  বাইরে পড়তে গেলে wait (buffering), seek-এ নতুন offset থেকে
+  download। শেষ হলে localPath index-এ বসে। Split ভিডিও stream হয়
+  না — UI-তে স্পষ্ট, download+join আগে।
+- **পুরোনো thumbnail:** নাম+আকার মিলিয়ে MediaStore original থেকে
+  thumbnail+duration বানিয়ে cache + Telegram backfill, download
+  ছাড়া; না মিললে আগের মতো download-এর সময়।
+- **Picker:** Upload = gallery-ধাঁচের media picker (Photos/Videos
+  আলাদা thumbnail grid, multi-select); documents-এর জন্য system
+  picker পাশাপাশি। Folder picker-এ hidden লুকানো, পরিচিত ফোল্ডার
+  আগে, storage root upload বন্ধ, >200 ফাইলে confirmation।
+
+### Offline ব্যবহার + Phase 3 "Make available offline" (নকশা, ২০২৬-১২-১৫)
+- **এখনই যা হয় (0.2.2):** Gallery/Folders তালিকা Room index থেকে,
+  thumbnail hash-cache থেকে, download করা ফাইল local copy থেকে —
+  সব offline চলে। App খোলার সময় connection না থাকলেও saved index
+  থাকলে Gallery দেখায় ("Connecting… showing your saved files"
+  bannerসহ); Ready অবস্থায় connection গেলে offline banner আসে।
+  Offline-এ server thumbnail download চেষ্টা হয় না (cell আটকে থাকে
+  না); ফোনের original থাকলে সেখান থেকে thumbnail বানায়। Upload/
+  download/streaming-এর জন্য connection লাগবেই — সেটা UI-তে স্পষ্ট।
+- **Phase 3 — Make available offline:** file/folder-এ "Make
+  available offline" toggle; চালু থাকলে Wi-Fi-তে আগেই download করে
+  local copy রাখে (split joinসহ), offline badge দেখায়, মোট offline
+  আকার Settings/Dashboard-এ দেখায়, toggle বন্ধ করলে local copy
+  মোছে (Telegram copy থাকে)। Folder-level toggle নতুন ফাইলেও
+  প্রযোজ্য হবে। Storage সীমা সতর্কতা থাকবে যাতে ফোন ভরে না যায়।

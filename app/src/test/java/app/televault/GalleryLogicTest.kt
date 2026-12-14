@@ -1,0 +1,228 @@
+package app.televault
+
+import app.televault.core.FileMeta
+import app.televault.core.GalleryLogic
+import app.televault.core.MediaKind
+import app.televault.core.mediaKindOf
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.File
+
+/**
+ * 0.2.1 phone test: a new video showed "Uploaded and sent" but never
+ * appeared in Videos, even after rescan, and the old video vanished
+ * until rescan. These tests pin the classification, caption
+ * round-trip, gallery filter and scan-replace rules behind the fix.
+ */
+class VideoClassificationTest {
+
+    @Test
+    fun mp4WithVideoMimeIsVideo() {
+        assertEquals(
+            MediaKind.Video,
+            mediaKindOf("video/mp4", "VID-20261215-WA0357.mp4"),
+        )
+    }
+
+    @Test
+    fun mp4WithGenericMimeIsStillVideo() {
+        assertEquals(
+            MediaKind.Video,
+            mediaKindOf("application/octet-stream", "VID-20261215-WA0357.mp4"),
+        )
+        assertEquals(MediaKind.Video, mediaKindOf("", "movie.MKV"))
+        assertEquals(MediaKind.Video, mediaKindOf("", "clip.m4v"))
+    }
+
+    @Test
+    fun photosAndFilesStaySeparate() {
+        assertEquals(MediaKind.Photo, mediaKindOf("image/jpeg", "a.bin"))
+        assertEquals(MediaKind.Photo, mediaKindOf("", "IMG_0001.JPG"))
+        assertEquals(MediaKind.File, mediaKindOf("application/pdf", "doc.pdf"))
+        assertEquals(MediaKind.File, mediaKindOf("", "archive.zip"))
+    }
+}
+
+class VideoCaptionRoundTripTest {
+
+    @Test
+    fun videoCaptionWithDurationRoundTrips() {
+        val meta = FileMeta(
+            name = "VID-20261215-WA0357.mp4",
+            sizeBytes = 1_258_291L,
+            sha256 = "c".repeat(64),
+            epochSeconds = 1_767_000_000L,
+            mimeType = "video/mp4",
+            durationSeconds = 37,
+        )
+        val decoded = FileMeta.decodeCaption(meta.encodeCaption())
+        assertEquals(meta, decoded)
+        assertEquals(
+            MediaKind.Video,
+            mediaKindOf(decoded!!.mimeType, decoded.name),
+        )
+    }
+
+    @Test
+    fun videoCaptionWithRelativePathRoundTrips() {
+        val meta = FileMeta(
+            name = "VID-20261215-WA0357.mp4",
+            sizeBytes = 68_400_000L,
+            sha256 = "d".repeat(64),
+            epochSeconds = 1_767_000_000L,
+            mimeType = "video/mp4",
+            durationSeconds = 125,
+            relativePath = "WhatsApp Business/Video",
+        )
+        assertEquals(meta, FileMeta.decodeCaption(meta.encodeCaption()))
+    }
+}
+
+class GalleryFilterTest {
+
+    private data class Item(val chatId: Long, val name: String, val mime: String)
+
+    private val items = listOf(
+        Item(1, "VID-20261215-WA0357.mp4", "video/mp4"),
+        Item(2, "20240622_164234.mp4", "application/octet-stream"),
+        Item(1, "photo.jpg", "image/jpeg"),
+        Item(2, "doc.pdf", "application/pdf"),
+    )
+
+    private fun visible(folder: Long?, kind: MediaKind) = GalleryLogic.visible(
+        items, folder, kind,
+        chatIdOf = { it.chatId },
+        nameOf = { it.name },
+        mimeOf = { it.mime },
+    )
+
+    @Test
+    fun allFoldersVideosShowsEveryVideo() {
+        val videos = visible(null, MediaKind.Video)
+        assertEquals(2, videos.size)
+        assertTrue(videos.any { it.name == "VID-20261215-WA0357.mp4" })
+        assertTrue(videos.any { it.name == "20240622_164234.mp4" })
+    }
+
+    @Test
+    fun folderFilterNarrowsToThatFolder() {
+        val videos = visible(1, MediaKind.Video)
+        assertEquals(listOf("VID-20261215-WA0357.mp4"), videos.map { it.name })
+    }
+
+    @Test
+    fun kindsNeverMix() {
+        assertEquals(1, visible(null, MediaKind.Photo).size)
+        assertEquals(1, visible(null, MediaKind.File).size)
+    }
+}
+
+class ScanReplaceGuardTest {
+
+    @Test
+    fun emptyScanNeverWipesExistingIndex() {
+        assertFalse(GalleryLogic.shouldReplaceIndex(existingCount = 5, foundCount = 0))
+        assertFalse(GalleryLogic.shouldReplaceIndex(existingCount = 1, foundCount = 0))
+    }
+
+    @Test
+    fun normalScansReplace() {
+        assertTrue(GalleryLogic.shouldReplaceIndex(existingCount = 5, foundCount = 5))
+        assertTrue(GalleryLogic.shouldReplaceIndex(existingCount = 5, foundCount = 3))
+        assertTrue(GalleryLogic.shouldReplaceIndex(existingCount = 0, foundCount = 0))
+        assertTrue(GalleryLogic.shouldReplaceIndex(existingCount = 0, foundCount = 2))
+    }
+}
+
+class FolderPickerLogicTest {
+
+    @Test
+    fun hiddenFoldersAreHidden() {
+        assertTrue(GalleryLogic.isHiddenFolder(".thumbnails"))
+        assertTrue(GalleryLogic.isHiddenFolder(".android_secure"))
+        assertFalse(GalleryLogic.isHiddenFolder("DCIM"))
+    }
+
+    @Test
+    fun knownFoldersComeFirstHiddenExcluded() {
+        val root = File("/storage/emulated/0")
+        val dirs = listOf(
+            File(root, "Zeta"),
+            File(root, ".hidden"),
+            File(root, "Download"),
+            File(root, "Android"),
+            File(root, "DCIM"),
+            File(root, "Pictures"),
+            File(root, "Movies"),
+        )
+        val sorted = GalleryLogic.sortPickerFolders(dirs).map { it.name }
+        assertEquals(
+            listOf("DCIM", "Pictures", "Movies", "Download", "Android", "Zeta"),
+            sorted,
+        )
+    }
+
+    @Test
+    fun storageRootIsDetected() {
+        val root = File("/storage/emulated/0")
+        assertTrue(GalleryLogic.isStorageRoot(File("/storage/emulated/0"), root))
+        assertFalse(GalleryLogic.isStorageRoot(File(root, "DCIM"), root))
+    }
+
+    @Test
+    fun largeFolderNeedsConfirmation() {
+        assertFalse(GalleryLogic.needsLargeFolderConfirmation(200))
+        assertTrue(GalleryLogic.needsLargeFolderConfirmation(201))
+        assertTrue(GalleryLogic.needsLargeFolderConfirmation(10_017))
+    }
+}
+
+class KnownFolderOptInTest {
+
+    @Test
+    fun newFolderStaysOffUntilTicked() {
+        val known = setOf("ext|1|Photo")
+        // Brand-new folder not in known list: not selected.
+        assertFalse(
+            app.televault.core.BackupLogic.isSourceFolderSelected(
+                "ext|2|Photo", emptySet(), known,
+            ),
+        )
+        // Known and not excluded: selected.
+        assertTrue(
+            app.televault.core.BackupLogic.isSourceFolderSelected(
+                "ext|1|Photo", emptySet(), known,
+            ),
+        )
+        // Known but unticked: not selected.
+        assertFalse(
+            app.televault.core.BackupLogic.isSourceFolderSelected(
+                "ext|1|Photo", setOf("ext|1|Photo"), known,
+            ),
+        )
+        // Before initialisation (null): everything selected.
+        assertTrue(
+            app.televault.core.BackupLogic.isSourceFolderSelected(
+                "ext|9|Video", emptySet(), null,
+            ),
+        )
+    }
+
+    @Test
+    fun userFoldersWithResourceLikeNamesStillBackUp() {
+        fun photo(path: String, bucket: String) =
+            app.televault.core.BackupLogic.shouldBackUp(
+                path, bucket, MediaKind.Photo, 50_000,
+            )
+        // Real user folders that merely start with a resource name.
+        assertTrue(photo("Pictures/raw-photos-2024/", "raw-photos-2024"))
+        assertTrue(photo("Pictures/layout-ideas/", "layout-ideas"))
+        // Leaked Android resource dirs stay excluded.
+        assertFalse(photo("Pictures/drawable-hdpi-v4/", "drawable-hdpi-v4"))
+        assertFalse(photo("res/values-v21/", "values-v21"))
+        assertFalse(photo("res/layout-land/", "layout-land"))
+        assertFalse(photo("res/raw/", "raw"))
+    }
+}

@@ -33,6 +33,14 @@ data class BackupSettings(
     val excludedSourceFolders: Set<String> = emptySet(),
     /** Opt-in: also back up photos under 10 KB (icons/thumbnails). */
     val includeSmallPhotos: Boolean = false,
+    /** User paused Auto Backup; survives app kill/restart. */
+    val paused: Boolean = false,
+    /**
+     * Source folders the user has seen in Settings. Null until first
+     * scan initialises it; afterwards a brand-new folder is NOT
+     * backed up until ticked (see BackupLogic.isSourceFolderSelected).
+     */
+    val knownSourceFolders: Set<String>? = null,
 )
 
 class BackupSettingsStore(context: Context) {
@@ -57,11 +65,23 @@ class BackupSettingsStore(context: Context) {
         excludedSourceFolders =
             prefs.getStringSet(KEY_EXCLUDED_FOLDERS, emptySet())?.toSet() ?: emptySet(),
         includeSmallPhotos = prefs.getBoolean(KEY_INCLUDE_SMALL, false),
+        paused = prefs.getBoolean(KEY_PAUSED, false),
+        knownSourceFolders = if (prefs.getBoolean(KEY_KNOWN_INIT, false)) {
+            prefs.getStringSet(KEY_KNOWN_FOLDERS, emptySet())?.toSet() ?: emptySet()
+        } else {
+            null
+        },
     )
 
     /** Re-read from disk (the worker may have updated the last-run fields). */
     fun refresh(): BackupSettings = load().also { _settings.value = it }
 
+    /**
+     * Serialized load-transform-write with commit(): the worker writes
+     * run summaries while the user toggles settings, and neither side
+     * may overwrite the other's change or lose it to an app kill.
+     */
+    @Synchronized
     fun update(transform: (BackupSettings) -> BackupSettings): BackupSettings {
         val next = transform(load())
         prefs.edit()
@@ -73,7 +93,10 @@ class BackupSettingsStore(context: Context) {
             .putString(KEY_LAST_SUMMARY, next.lastRunSummary)
             .putStringSet(KEY_EXCLUDED_FOLDERS, next.excludedSourceFolders)
             .putBoolean(KEY_INCLUDE_SMALL, next.includeSmallPhotos)
-            .apply()
+            .putBoolean(KEY_PAUSED, next.paused)
+            .putBoolean(KEY_KNOWN_INIT, next.knownSourceFolders != null)
+            .putStringSet(KEY_KNOWN_FOLDERS, next.knownSourceFolders ?: emptySet())
+            .commit()
         _settings.value = next
         return next
     }
@@ -97,6 +120,9 @@ class BackupSettingsStore(context: Context) {
         private const val KEY_LAST_SUMMARY = "last_run_summary"
         private const val KEY_EXCLUDED_FOLDERS = "excluded_source_folders"
         private const val KEY_INCLUDE_SMALL = "include_small_photos"
+        private const val KEY_PAUSED = "paused"
+        private const val KEY_KNOWN_INIT = "known_folders_init"
+        private const val KEY_KNOWN_FOLDERS = "known_source_folders"
 
         @Volatile
         private var instance: BackupSettingsStore? = null

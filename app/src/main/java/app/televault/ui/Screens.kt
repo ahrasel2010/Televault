@@ -7,8 +7,6 @@ import android.os.Environment
 import android.provider.Settings
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
-import android.widget.MediaController
-import android.widget.VideoView
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
@@ -77,9 +75,11 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.FileProvider
+import app.televault.backup.BackupPermissions
+import app.televault.backup.MediaAccess
 import app.televault.core.Diagnostics
+import app.televault.core.GalleryLogic
 import app.televault.core.MediaKind
 import app.televault.core.formatBytes
 import app.televault.core.formatSpeed
@@ -90,6 +90,7 @@ import app.televault.data.FolderEntity
 import app.televault.td.AuthState
 import app.televault.td.TransferPhase
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -103,6 +104,10 @@ fun TeleVaultApp(viewModel: AppViewModel) {
         val hasCredentials by viewModel.hasCredentials.collectAsState()
         val authState by viewModel.repository.authState.collectAsState()
         val fatalError by viewModel.repository.fatalError.collectAsState()
+        val localFiles by viewModel.files.collectAsState()
+        val localFolders by viewModel.folders.collectAsState()
+        val hasLocalIndex = !localFiles.isNullOrEmpty() ||
+            !localFolders.isNullOrEmpty()
 
         Column(
             modifier = Modifier
@@ -131,7 +136,21 @@ fun TeleVaultApp(viewModel: AppViewModel) {
                 }
                 else -> when (val state = authState) {
                     AuthState.Starting, AuthState.WaitTdlibParameters ->
-                        StatusCard("Starting Telegram engine…")
+                        if (hasLocalIndex) {
+                            // Offline / still connecting: the saved
+                            // index, thumbnails and downloaded files
+                            // work without any network.
+                            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                StatusCard(
+                                    "Connecting… showing your saved files. " +
+                                        "Downloaded files open offline; " +
+                                        "uploads and downloads wait for connection.",
+                                )
+                                MainScreen(viewModel)
+                            }
+                        } else {
+                            StatusCard("Starting Telegram engine…")
+                        }
                     AuthState.WaitPhoneNumber -> PhoneScreen(viewModel)
                     is AuthState.WaitCode -> CodeScreen(viewModel, state)
                     is AuthState.WaitPassword -> PasswordScreen(viewModel, state)
@@ -500,11 +519,26 @@ private fun ResetButton(viewModel: AppViewModel) {
 @Composable
 private fun MainScreen(viewModel: AppViewModel) {
     var tab by remember { mutableStateOf(0) }
-    val transfer by viewModel.repository.transfer.collectAsState()
+    val connection by viewModel.repository.connection.collectAsState()
+    val authState by viewModel.repository.authState.collectAsState()
+    // Transfer state is collected inside TransferCard only: collecting
+    // it here recomposed the whole screen (gallery included) on every
+    // upload progress tick.
 
     val notice by viewModel.notice.collectAsState()
     val channelOpStatus by viewModel.repository.channelOpStatus.collectAsState()
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        if (authState == AuthState.Ready && connection != "Connected") {
+            Card(modifier = Modifier.fillMaxWidth()) {
+                Text(
+                    "Offline ($connection). Saved files, thumbnails and " +
+                        "downloaded files work; uploads/downloads resume " +
+                        "when connection returns.",
+                    modifier = Modifier.padding(12.dp),
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
+        }
         if (channelOpStatus != null) {
             Card(modifier = Modifier.fillMaxWidth()) {
                 Text(
@@ -526,9 +560,7 @@ private fun MainScreen(viewModel: AppViewModel) {
                 }
             }
         }
-        if (transfer.phase != TransferPhase.Idle) {
-            TransferCard(viewModel)
-        }
+        TransferCard(viewModel)
         TabRow(selectedTabIndex = tab) {
             listOf("Gallery", "Folders", "Settings").forEachIndexed { index, title ->
                 Tab(selected = tab == index, onClick = { tab = index }, text = { Text(title) })
@@ -547,13 +579,39 @@ private fun TransferCard(viewModel: AppViewModel) {
     val transfer by viewModel.repository.transfer.collectAsState()
     val backupProgress by viewModel.backupProgress.collectAsState()
     val backupRunning = backupProgress.running
+    if (transfer.phase == TransferPhase.Idle) return
+    // Finished cards dismiss themselves after a few seconds (unless
+    // more files are queued behind them). Failed keeps its Retry
+    // button until the user closes it.
+    LaunchedEffect(transfer.phase, transfer.fileName, transfer.queueRemaining) {
+        if ((transfer.phase == TransferPhase.Sent ||
+                transfer.phase == TransferPhase.Done ||
+                transfer.phase == TransferPhase.Cancelled) &&
+            transfer.queueRemaining == 0 && !backupRunning
+        ) {
+            delay(4_000)
+            viewModel.dismissTransfer()
+        }
+    }
     Card(modifier = Modifier.fillMaxWidth()) {
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            Text(
-                "${transfer.fileName} — ${transfer.phase}",
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    "${transfer.fileName} — ${transfer.phase}",
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                if (transfer.isTerminal) {
+                    TextButton(onClick = { viewModel.dismissTransfer() }) {
+                        Text("✕ Close")
+                    }
+                }
+            }
             LinearProgressIndicator(
                 progress = { transfer.fraction },
                 modifier = Modifier.fillMaxWidth(),
@@ -638,8 +696,13 @@ private fun TransferCard(viewModel: AppViewModel) {
 private fun GalleryScreen(viewModel: AppViewModel) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val folders by viewModel.folders.collectAsState()
-    val files by viewModel.files.collectAsState()
+    val foldersState by viewModel.folders.collectAsState()
+    val filesState by viewModel.files.collectAsState()
+    // Null = index still loading after process start. Never show
+    // "No videos yet" for that; it looks like lost files.
+    val indexLoading = foldersState == null || filesState == null
+    val folders = foldersState ?: emptyList()
+    val files = filesState ?: emptyList()
     val preparing by viewModel.preparing.collectAsState()
     var kind by remember { mutableStateOf(MediaKind.Photo) }
     var folderFilter by remember { mutableStateOf<Long?>(null) }
@@ -652,6 +715,7 @@ private fun GalleryScreen(viewModel: AppViewModel) {
     var renameTarget by remember { mutableStateOf<FileEntity?>(null) }
     var detailsTarget by remember { mutableStateOf<FileEntity?>(null) }
     var showFolderBrowser by remember { mutableStateOf(false) }
+    var showMediaPicker by remember { mutableStateOf(false) }
     var downloadingSelection by remember { mutableStateOf(false) }
 
     fun fileKey(file: FileEntity) = "${file.chatId}:${file.messageId}"
@@ -673,12 +737,42 @@ private fun GalleryScreen(viewModel: AppViewModel) {
     ) { uri ->
         if (uri != null) viewModel.onFolderPicked(uri)
     }
-
-    val visible = files.filter {
-        (folderFilter == null || it.chatId == folderFilter) &&
-            mediaKindOf(it.mimeType, it.name) == kind
+    val mediaPermission = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions(),
+    ) {
+        // Granted or not, open the picker: it explains empty results
+        // and still offers the system file picker for documents.
+        showMediaPicker = true
     }
-    val markedFiles = files.filter { fileKey(it) in marked }
+
+    fun openUploadPicker(folder: FolderEntity) {
+        uploadFolder = folder
+        if (BackupPermissions.mediaAccess(context) == MediaAccess.None) {
+            mediaPermission.launch(BackupPermissions.mediaPermissionsToRequest())
+        } else {
+            showMediaPicker = true
+        }
+    }
+
+    // Memoized: filtering/grouping thousands of rows on every
+    // recomposition (e.g. each upload progress tick) janks/ANRs.
+    val visible = remember(files, folderFilter, kind) {
+        GalleryLogic.visible(
+            files, folderFilter, kind,
+            chatIdOf = { it.chatId },
+            nameOf = { it.name },
+            mimeOf = { it.mimeType },
+        )
+    }
+    val markedFiles = remember(files, marked) {
+        files.filter { fileKey(it) in marked }
+    }
+    val grouped = remember(visible) {
+        visible.groupBy {
+            java.time.Instant.ofEpochSecond(it.epochSeconds.coerceAtLeast(0))
+                .atZone(java.time.ZoneId.systemDefault()).toLocalDate()
+        }
+    }
 
     fun downloadThen(targets: List<FileEntity>, action: String) {
         if (downloadingSelection || targets.isEmpty()) return
@@ -742,11 +836,9 @@ private fun GalleryScreen(viewModel: AppViewModel) {
                 onClick = {
                     val target = folders.firstOrNull { it.chatId == folderFilter }
                     if (target != null) {
-                        uploadFolder = target
-                        picker.launch(arrayOf("*/*"))
+                        openUploadPicker(target)
                     } else if (folders.size == 1) {
-                        uploadFolder = folders.first()
-                        picker.launch(arrayOf("*/*"))
+                        openUploadPicker(folders.first())
                     } else {
                         chooseFolderForUpload = true
                     }
@@ -817,6 +909,7 @@ private fun GalleryScreen(viewModel: AppViewModel) {
         if (visible.isEmpty()) {
             Text(
                 when {
+                    indexLoading -> "Loading your files…"
                     folders.isEmpty() -> "Setting up your folders…"
                     kind == MediaKind.Photo -> "No photos yet. Tap Upload to add some."
                     kind == MediaKind.Video -> "No videos yet. Tap Upload to add some."
@@ -824,17 +917,16 @@ private fun GalleryScreen(viewModel: AppViewModel) {
                 },
             )
         } else {
-            val grouped = visible.groupBy { dayLabel(it.epochSeconds) }
             LazyVerticalGrid(
                 columns = GridCells.Fixed(3),
                 horizontalArrangement = Arrangement.spacedBy(4.dp),
                 verticalArrangement = Arrangement.spacedBy(4.dp),
                 modifier = Modifier.fillMaxSize(),
             ) {
-                grouped.forEach { (day, dayFiles) ->
+                grouped.forEach { (_, dayFiles) ->
                     item(span = { GridItemSpan(maxLineSpan) }) {
                         Text(
-                            day,
+                            dayLabel(dayFiles.first().epochSeconds),
                             style = MaterialTheme.typography.titleSmall,
                             modifier = Modifier.padding(vertical = 4.dp),
                         )
@@ -868,8 +960,7 @@ private fun GalleryScreen(viewModel: AppViewModel) {
                     folders.forEach { folder ->
                         TextButton(onClick = {
                             chooseFolderForUpload = false
-                            uploadFolder = folder
-                            picker.launch(arrayOf("*/*"))
+                            openUploadPicker(folder)
                         }) { Text(folder.name) }
                     }
                 }
@@ -879,6 +970,27 @@ private fun GalleryScreen(viewModel: AppViewModel) {
                 TextButton(onClick = { chooseFolderForUpload = false }) { Text("Cancel") }
             },
         )
+    }
+
+    if (showMediaPicker) {
+        val destination = uploadFolder
+        if (destination != null) {
+            MediaPickerDialog(
+                viewModel = viewModel,
+                destinationFolderName = destination.name,
+                onDismiss = { showMediaPicker = false },
+                onUpload = { uris ->
+                    showMediaPicker = false
+                    if (uris.isNotEmpty()) {
+                        viewModel.onFilesPicked(uris, destination.chatId)
+                    }
+                },
+                onChooseFiles = {
+                    showMediaPicker = false
+                    picker.launch(arrayOf("*/*"))
+                },
+            )
+        }
     }
 
     if (showFolderBrowser) {
@@ -1038,27 +1150,34 @@ private fun FolderBrowserDialog(
     }
     val storageRoot = remember { Environment.getExternalStorageDirectory() }
     var currentDir by remember { mutableStateOf(storageRoot) }
-    val subDirs = remember(currentDir, hasAllFilesAccess, refreshTick) {
-        if (!hasAllFilesAccess) {
-            emptyList()
-        } else {
-            currentDir.listFiles()
+    var showLargeConfirm by remember { mutableStateOf(false) }
+
+    // Listing + counting walk the filesystem: IO only. Doing this in
+    // composition (main thread) at the storage root — 10,017 files on
+    // the test phone — is an ANR. Hidden folders never show; known
+    // media folders (DCIM, Pictures, Movies, Download…) come first.
+    data class Listing(val subDirs: List<File>, val fileCount: Int)
+    val listing by produceState<Listing?>(
+        null, currentDir, hasAllFilesAccess, refreshTick,
+    ) {
+        value = null
+        if (!hasAllFilesAccess) return@produceState
+        value = withContext(Dispatchers.IO) {
+            val dirs = currentDir.listFiles()
                 ?.filter { it.isDirectory }
-                ?.sortedBy { it.name.lowercase() }
                 ?: emptyList()
-        }
-    }
-    val fileCountHere = remember(currentDir, hasAllFilesAccess, refreshTick) {
-        if (!hasAllFilesAccess) {
-            0
-        } else {
-            runCatching {
+            val count = runCatching {
                 currentDir.walkTopDown()
-                    .onEnter { dir -> dir == currentDir || !dir.name.startsWith(".") }
+                    .onEnter { dir ->
+                        dir == currentDir || !GalleryLogic.isHiddenFolder(dir.name)
+                    }
                     .count { it.isFile }
             }.getOrDefault(0)
+            Listing(GalleryLogic.sortPickerFolders(dirs), count)
         }
     }
+    val isRoot = GalleryLogic.isStorageRoot(currentDir, storageRoot)
+    val fileCountHere = listing?.fileCount ?: 0
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -1100,21 +1219,35 @@ private fun FolderBrowserDialog(
                         currentDir.absolutePath,
                         style = MaterialTheme.typography.bodySmall,
                     )
-                    Text(
-                        "$fileCountHere file(s) in this folder including " +
-                            "subfolders (hidden folders are skipped). They " +
-                            "upload into a TeleVault folder named " +
-                            "\"${currentDir.name}\".",
-                        style = MaterialTheme.typography.bodySmall,
-                    )
-                    if (currentDir.absolutePath != storageRoot.absolutePath) {
+                    when {
+                        listing == null -> Text(
+                            "Loading folders…",
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                        isRoot -> Text(
+                            "This is the phone's main storage. Uploading " +
+                                "the whole storage is blocked — open a " +
+                                "specific folder below (for example DCIM " +
+                                "or Download) and upload that instead. " +
+                                "($fileCountHere files live here in total.)",
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                        else -> Text(
+                            "$fileCountHere file(s) in this folder including " +
+                                "subfolders (hidden folders are skipped). They " +
+                                "upload into a TeleVault folder named " +
+                                "\"${currentDir.name}\".",
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
+                    if (!isRoot) {
                         OutlinedButton(
                             onClick = {
                                 currentDir.parentFile?.let { currentDir = it }
                             },
                         ) { Text("Up one folder") }
                     }
-                    subDirs.forEach { dir ->
+                    listing?.subDirs?.forEach { dir ->
                         TextButton(
                             onClick = { currentDir = dir },
                             modifier = Modifier.fillMaxWidth(),
@@ -1127,7 +1260,7 @@ private fun FolderBrowserDialog(
                             )
                         }
                     }
-                    if (subDirs.isEmpty()) {
+                    if (listing != null && listing!!.subDirs.isEmpty()) {
                         Text(
                             "No subfolders here.",
                             style = MaterialTheme.typography.bodySmall,
@@ -1139,8 +1272,15 @@ private fun FolderBrowserDialog(
         confirmButton = {
             if (hasAllFilesAccess) {
                 Button(
-                    onClick = { onUploadFolder(currentDir) },
-                    enabled = fileCountHere > 0,
+                    onClick = {
+                        if (GalleryLogic.needsLargeFolderConfirmation(fileCountHere)) {
+                            showLargeConfirm = true
+                        } else {
+                            onUploadFolder(currentDir)
+                        }
+                    },
+                    // Never the storage root, never while counting.
+                    enabled = !isRoot && listing != null && fileCountHere > 0,
                 ) { Text("Upload this folder") }
             }
         },
@@ -1148,6 +1288,33 @@ private fun FolderBrowserDialog(
             TextButton(onClick = onDismiss) { Text("Cancel") }
         },
     )
+
+    if (showLargeConfirm) {
+        AlertDialog(
+            onDismissRequest = { showLargeConfirm = false },
+            title = { Text("Upload $fileCountHere files?") },
+            text = {
+                Text(
+                    "\"${currentDir.name}\" contains $fileCountHere files " +
+                        "including subfolders. They will all upload into " +
+                        "a TeleVault folder named \"${currentDir.name}\". " +
+                        "Files already on Telegram are skipped " +
+                        "automatically. Continue?",
+                )
+            },
+            confirmButton = {
+                Button(onClick = {
+                    showLargeConfirm = false
+                    onUploadFolder(currentDir)
+                }) { Text("Yes, upload all") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showLargeConfirm = false }) {
+                    Text("Cancel")
+                }
+            },
+        )
+    }
 }
 
 private fun openAllFilesAccessSettings(context: android.content.Context) {
@@ -1322,7 +1489,23 @@ private fun FileDetailDialog(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var localPath by remember(file.chatId, file.messageId) {
-        mutableStateOf(file.localPath?.takeIf { File(it).exists() })
+        mutableStateOf<String?>(null)
+    }
+    var localChecked by remember(file.chatId, file.messageId) {
+        mutableStateOf(false)
+    }
+    // Set when streaming finished the download: recorded for the
+    // Open button, but the player keeps its stream source so
+    // playback does not restart from the beginning mid-video.
+    var streamDownloadedPath by remember(file.chatId, file.messageId) {
+        mutableStateOf<String?>(null)
+    }
+    // Existence check is disk IO: not on the main thread.
+    LaunchedEffect(file.chatId, file.messageId, file.localPath) {
+        localPath = withContext(Dispatchers.IO) {
+            file.localPath?.takeIf { File(it).exists() }
+        }
+        localChecked = true
     }
     var downloading by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
@@ -1390,20 +1573,19 @@ private fun FileDetailDialog(
                             )
                         }
                     }
-                    path != null && kind == MediaKind.Video -> {
-                        AndroidView(
-                            factory = { ctx ->
-                                VideoView(ctx).apply {
-                                    setVideoPath(path)
-                                    val controller = MediaController(ctx)
-                                    controller.setAnchorView(this)
-                                    setMediaController(controller)
-                                    setOnPreparedListener { it.start() }
-                                }
+                    kind == MediaKind.Video && file.partCount <= 1 && !localChecked -> {
+                        Text("Loading…")
+                    }
+                    kind == MediaKind.Video && file.partCount <= 1 -> {
+                        // Plays immediately: local copy if present,
+                        // otherwise streams while downloading.
+                        StreamingVideoPlayer(
+                            viewModel = viewModel,
+                            file = file,
+                            localPath = path,
+                            onDownloaded = { downloadedPath ->
+                                streamDownloadedPath = downloadedPath
                             },
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(240.dp),
                         )
                     }
                     downloading -> {
@@ -1423,6 +1605,11 @@ private fun FileDetailDialog(
                                 "Large file stored in parts: ${file.partsPresent} of " +
                                     "${file.partCount} parts uploaded so far. Backup " +
                                     "will finish the rest; download is possible after that."
+                            file.partCount > 1 && kind == MediaKind.Video ->
+                                "Large video stored in ${file.partCount} parts. " +
+                                    "Streaming is not available for split " +
+                                    "videos: Download joins the parts into " +
+                                    "the exact original file first, then it plays."
                             file.partCount > 1 ->
                                 "Large file stored in ${file.partCount} parts. " +
                                     "Download joins them into the exact original " +
@@ -1463,6 +1650,11 @@ private fun FileDetailDialog(
         },
         confirmButton = {
             when {
+                localPath == null && streamDownloadedPath != null -> Button(
+                    onClick = {
+                        openExternally(context, streamDownloadedPath!!, file.mimeType)
+                    },
+                ) { Text("Open externally") }
                 localPath == null -> Button(
                     onClick = { download(then = "none") },
                     enabled = !downloading,
@@ -1530,8 +1722,10 @@ private fun openExternally(context: android.content.Context, path: String, mimeT
 
 @Composable
 private fun FoldersScreen(viewModel: AppViewModel) {
-    val folders by viewModel.folders.collectAsState()
-    val files by viewModel.files.collectAsState()
+    val foldersState by viewModel.folders.collectAsState()
+    val filesState by viewModel.files.collectAsState()
+    val folders = foldersState ?: emptyList()
+    val files = filesState ?: emptyList()
     var showCreate by remember { mutableStateOf(false) }
     var renameTarget by remember { mutableStateOf<FolderEntity?>(null) }
     var deleteTarget by remember { mutableStateOf<FolderEntity?>(null) }
@@ -1546,7 +1740,9 @@ private fun FoldersScreen(viewModel: AppViewModel) {
                 Text("Refresh / rescan")
             }
         }
-        if (folders.isEmpty()) {
+        if (foldersState == null) {
+            Text("Loading your folders…")
+        } else if (folders.isEmpty()) {
             Text("No folders yet — they are being set up, or tap New folder.")
         }
         folders.forEach { folder ->

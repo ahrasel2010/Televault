@@ -54,6 +54,20 @@ access) ব্যবহার করা হয়। তবে repo public, ত�
   access দিয়ে যেকোনো ফোল্ডার বেছে পুরোটা (subfolderসহ) একই নামের
   TeleVault ফোল্ডারে ওঠে; system picker (SAF) fallback হিসেবেও আছে।
 
+- **0.2.2 fix:** আপলোড করা ভিডিও Gallery/rescan-এ না দেখানোর বাগ
+  fix (Telegram ভিডিওকে MessageVideo হিসেবে রাখলেও এখন index হয়;
+  scan atomic + খালি scan পুরোনো index মোছে না; loading অবস্থায়
+  "No videos yet" আসে না)। Main thread থেকে ভারী কাজ সরানো
+  (folder listing/counting, gallery filter/group, thumbnail) —
+  ANR fix। Transfer কার্ড auto-dismiss + Close বোতাম। **Video
+  streaming:** download শেষের অপেক্ষা না করে ExoPlayer দিয়ে
+  TDLib partial download থেকে সরাসরি play + seek (split ভিডিওতে
+  download+join আগে)। পুরোনো ভিডিওর thumbnail ফোনের original
+  থেকে (নাম+আকার মিলিয়ে) download ছাড়া বানিয়ে backfill হয়।
+  **Upload picker** এখন gallery-ধাঁচের (Photos/Videos আলাদা
+  thumbnail grid); folder picker-এ hidden ফোল্ডার লুকানো, পরিচিত
+  ফোল্ডার আগে, storage root upload বন্ধ, বড় ফোল্ডারে confirmation।
+
 Vault, Trash, Face Recognition ও পূর্ণ local file manager পরের
 phase-গুলোতে আসবে (Phase 3: file manager + multi-account + Trash)।
 

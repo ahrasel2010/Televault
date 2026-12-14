@@ -8,35 +8,135 @@
 #     cd tdlib-src/example/android
 #     ./build-openssl.sh "$ANDROID_SDK_ROOT" 23.2.8568313
 #     ./build-tdlib.sh "$ANDROID_SDK_ROOT" 23.2.8568313 '' '' Java 26 arm64-v8a
+#
+# The exact output layout of build-tdlib.sh has changed between TDLib
+# versions, so instead of trusting one hard-coded path this script first
+# tries the known locations and then searches the whole checkout (and the
+# tdlib.zip archive, if that is all the build left behind). If nothing is
+# found it prints a directory listing before failing, so the CI log alone
+# shows where the build actually put its output.
 set -euo pipefail
 
 TDLIB_PINNED_COMMIT="ba53e6aefe05047ca11c476bfad519c5d580e7d5" # tdlib/td master, 2026-12-10, TDLib 1.8.72
 SRC="${1:-tdlib-src}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 OUT="$ROOT/tdlib-out"
-BUILT="$SRC/example/android/tdlib"
 
-if [ ! -f "$BUILT/java/org/drinkless/tdlib/TdApi.java" ]; then
-  echo "ERROR: $BUILT/java/.../TdApi.java not found. Build TDLib first (see header)." >&2
+if [ ! -d "$SRC" ]; then
+  echo "ERROR: TDLib checkout '$SRC' not found." >&2
   exit 1
 fi
-if [ ! -f "$BUILT/libs/arm64-v8a/libtdjni.so" ]; then
-  echo "ERROR: $BUILT/libs/arm64-v8a/libtdjni.so not found. Build TDLib first (see header)." >&2
+SRC="$(cd "$SRC" && pwd)"
+
+# First existing file among the arguments, or empty.
+first_existing() {
+  local f
+  for f in "$@"; do
+    if [ -f "$f" ]; then echo "$f"; return 0; fi
+  done
+  return 1
+}
+
+# Search the checkout for a file by name. Prints the best match:
+# prefer paths under example/android/tdlib (the build output dir),
+# then the shortest path. Debug/stripped duplicates lose to release ones.
+find_in_tree() {
+  local name="$1" extra_grep="${2:-}"
+  local matches
+  matches="$(find "$SRC" -type f -name "$name" 2>/dev/null || true)"
+  [ -n "$matches" ] || return 1
+  if [ -n "$extra_grep" ]; then
+    local filtered
+    filtered="$(printf '%s\n' "$matches" | grep -F "$extra_grep" || true)"
+    [ -n "$filtered" ] && matches="$filtered"
+  fi
+  local release_matches
+  release_matches="$(printf '%s\n' "$matches" | grep -v -i -e '/debug/' -e 'tdlib-debug' || true)"
+  [ -n "$release_matches" ] && matches="$release_matches"
+  printf '%s\n' "$matches" \
+    | awk '{ print (index($0, "/example/android/tdlib/") ? 0 : 1), length($0), $0 }' \
+    | sort -n -k1,1 -k2,2 \
+    | head -n 1 \
+    | cut -d' ' -f3-
+}
+
+dump_tree() {
+  echo "---- TDLib checkout layout (for diagnosis) ----" >&2
+  find "$SRC/example/android" -maxdepth 4 2>/dev/null | sort | head -n 200 >&2 || true
+  echo "---- files named TdApi.java / Client.java / libtdjni.so / *.zip ----" >&2
+  find "$SRC" \( -name 'TdApi.java' -o -name 'Client.java' \
+      -o -name 'libtdjni.so' -o -name 'tdlib*.zip' \) 2>/dev/null | sort >&2 || true
+  echo "----------------------------------------------" >&2
+}
+
+# --- Locate TdApi.java -------------------------------------------------------
+TDAPI_JAVA="$(first_existing \
+  "$SRC/example/android/tdlib/java/org/drinkless/tdlib/TdApi.java" \
+  "$SRC/example/android/tdlib/java/TdApi.java" \
+  || find_in_tree TdApi.java || true)"
+
+# --- Locate libtdjni.so (arm64-v8a) ------------------------------------------
+LIBTDJNI="$(first_existing \
+  "$SRC/example/android/tdlib/libs/arm64-v8a/libtdjni.so" \
+  "$SRC/example/android/tdlib/lib/arm64-v8a/libtdjni.so" \
+  || find_in_tree libtdjni.so 'arm64-v8a' || true)"
+
+# --- Fallback: unpack tdlib.zip if the build only left the archive ----------
+if [ -z "$TDAPI_JAVA" ] || [ -z "$LIBTDJNI" ]; then
+  ZIP="$(first_existing \
+    "$SRC/example/android/tdlib/tdlib.zip" \
+    "$SRC/example/android/tdlib.zip" \
+    || find_in_tree tdlib.zip || true)"
+  if [ -n "$ZIP" ] && command -v unzip >/dev/null 2>&1; then
+    echo "Falling back to archive: $ZIP"
+    UNZIP_DIR="$(mktemp -d)"
+    unzip -q -o "$ZIP" -d "$UNZIP_DIR"
+    [ -z "$TDAPI_JAVA" ] && TDAPI_JAVA="$(find "$UNZIP_DIR" -name TdApi.java | head -n 1 || true)"
+    [ -z "$LIBTDJNI" ] && LIBTDJNI="$(find "$UNZIP_DIR" -path '*arm64-v8a*' -name libtdjni.so | head -n 1 || true)"
+  fi
+fi
+
+if [ -z "$TDAPI_JAVA" ] || [ ! -f "$TDAPI_JAVA" ]; then
+  echo "ERROR: TdApi.java not found anywhere under $SRC. Build TDLib first (see header)." >&2
+  dump_tree
   exit 1
 fi
+if [ -z "$LIBTDJNI" ] || [ ! -f "$LIBTDJNI" ]; then
+  echo "ERROR: arm64-v8a libtdjni.so not found anywhere under $SRC. Build TDLib first (see header)." >&2
+  dump_tree
+  exit 1
+fi
+
+# --- Locate Client.java: same dir as TdApi.java wins, then known spots -------
+CLIENT_JAVA="$(first_existing \
+  "$(dirname "$TDAPI_JAVA")/Client.java" \
+  "$SRC/example/android/tdlib/java/org/drinkless/tdlib/Client.java" \
+  "$SRC/example/java/org/drinkless/tdlib/Client.java" \
+  || find_in_tree Client.java 'drinkless' || true)"
+if [ -z "$CLIENT_JAVA" ] || [ ! -f "$CLIENT_JAVA" ]; then
+  echo "ERROR: Client.java not found anywhere under $SRC." >&2
+  dump_tree
+  exit 1
+fi
+
+echo "TdApi.java : $TDAPI_JAVA"
+echo "Client.java: $CLIENT_JAVA"
+echo "libtdjni.so: $LIBTDJNI"
 
 # Record provenance + checksums of exactly what goes into the APK.
 mkdir -p "$OUT/java/org/drinkless/tdlib" "$OUT/libs/arm64-v8a" "$OUT/classes"
-cp "$BUILT/java/org/drinkless/tdlib/TdApi.java" "$OUT/java/org/drinkless/tdlib/"
-cp "$BUILT/java/org/drinkless/tdlib/Client.java" "$OUT/java/org/drinkless/tdlib/"
-cp "$BUILT/libs/arm64-v8a/libtdjni.so" "$OUT/libs/arm64-v8a/"
+cp "$TDAPI_JAVA" "$OUT/java/org/drinkless/tdlib/"
+cp "$CLIENT_JAVA" "$OUT/java/org/drinkless/tdlib/"
+cp "$LIBTDJNI" "$OUT/libs/arm64-v8a/"
 
 # Compile the Java API into a jar so Gradle never has to compile the huge
 # generated TdApi.java itself. AddIntDef annotations need androidx.annotation,
 # which build-tdlib.sh downloads next to the sources.
-ANNOTATION_JAR="$SRC/example/android/annotation-1.4.0.jar"
+ANNOTATION_JAR="$(first_existing \
+  "$SRC/example/android/annotation-1.4.0.jar" \
+  || find_in_tree 'annotation-*.jar' || true)"
 JAVAC_CP=""
-[ -f "$ANNOTATION_JAR" ] && JAVAC_CP="-cp $ANNOTATION_JAR"
+[ -n "$ANNOTATION_JAR" ] && JAVAC_CP="-cp $ANNOTATION_JAR"
 # shellcheck disable=SC2086
 javac $JAVAC_CP -d "$OUT/classes" \
   "$OUT/java/org/drinkless/tdlib/TdApi.java" \
@@ -47,6 +147,9 @@ rm -rf "$OUT/classes"
 {
   echo "tdlib_commit=$TDLIB_PINNED_COMMIT"
   echo "built_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  echo "tdapi_java_source=${TDAPI_JAVA#"$SRC"/}"
+  echo "client_java_source=${CLIENT_JAVA#"$SRC"/}"
+  echo "libtdjni_source=${LIBTDJNI#"$SRC"/}"
   (cd "$OUT" && sha256sum java/org/drinkless/tdlib/TdApi.java \
       java/org/drinkless/tdlib/Client.java tdlib.jar libs/arm64-v8a/libtdjni.so)
 } > "$OUT/PROVENANCE.txt"

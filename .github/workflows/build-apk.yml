@@ -10,6 +10,9 @@ on:
 # enters their own api_id/api_hash in the in-app setup wizard. (A private
 # friends-only build could embed credentials via repo Secrets, but that
 # must never be the public build: the hash can be extracted from the APK.)
+# Debug signing uses a stable keystore from Secrets
+# (TELEVAULT_DEBUG_KEYSTORE_BASE64 / _PASSWORD) when present, so updates
+# install over previous builds; otherwise the default debug key is used.
 
 env:
   TDLIB_COMMIT: ba53e6aefe05047ca11c476bfad519c5d580e7d5 # tdlib/td master 2026-12-10, TDLib 1.8.72
@@ -79,6 +82,28 @@ jobs:
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: "9.5.0"
+
+      # Stable debug signing: if the keystore secrets exist, decode the
+      # keystore and point Gradle at it so every build has the same
+      # signature and updates install over the previous version.
+      # If the secrets are not set yet, this step does nothing and the
+      # build falls back to Gradle's default debug key.
+      - name: Set up stable debug signing (if secrets exist)
+        env:
+          TELEVAULT_DEBUG_KEYSTORE_BASE64: ${{ secrets.TELEVAULT_DEBUG_KEYSTORE_BASE64 }}
+          TELEVAULT_DEBUG_KEYSTORE_PASSWORD: ${{ secrets.TELEVAULT_DEBUG_KEYSTORE_PASSWORD }}
+        run: |
+          if [ -n "$TELEVAULT_DEBUG_KEYSTORE_BASE64" ] && [ -n "$TELEVAULT_DEBUG_KEYSTORE_PASSWORD" ]; then
+            echo "$TELEVAULT_DEBUG_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/televault-debug.keystore"
+            {
+              echo "TELEVAULT_KEYSTORE_PATH=$RUNNER_TEMP/televault-debug.keystore"
+              echo "TELEVAULT_KEYSTORE_PASSWORD=$TELEVAULT_DEBUG_KEYSTORE_PASSWORD"
+              echo "TELEVAULT_KEYSTORE_ALIAS=televault-debug"
+            } >> "$GITHUB_ENV"
+            echo "Stable debug signing enabled."
+          else
+            echo "Signing secrets not set; using default debug key."
+          fi
 
       - name: Unit tests
         run: gradle :app:testDebugUnitTest --stacktrace

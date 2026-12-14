@@ -56,3 +56,22 @@ Recovery Key, Photos/Videos/Documents আলাদা। ফাইল Telegram-�
 Aaral-এ প্রমাণিত পথ); Telegram-এ শুধু এনক্রিপ্ট করা blob, আসল নামও
 লুকানো। Vault-এর channel আলাদা, registry-তে চিহ্নিত থাকবে যাতে
 সাধারণ gallery/search-এ vault ফাইল কখনো না মেশে।
+
+### Phase 3 — একাধিক Telegram account (Phase 2-তে ভিত্তি তৈরি)
+Phase 2 single-account, কিন্তু data model account-scoped হওয়ার জন্য তৈরি:
+- সব Room entity-তে `accountId` কলাম (folders/files/file_parts/
+  backup_items/backup_folders/backup_parts); নতুন row-তে বর্তমান
+  account-এর Telegram user id, জানা না থাকলে `"default"` placeholder
+  (Phase 3 migration placeholder row-গুলো stored current account দিয়ে
+  ভরবে)।
+- নিরাপত্তা: অন্য account লগইন করলে আগের account-এর local index/
+  backup state ও registry/test channel id মুছে যায়, যাতে এক account-এর
+  dedup অন্য account-এ ব্যবহৃত না হয়। Telegram-এর ফাইল মোছে না;
+  নতুন account নিজের Registry থেকে restore করে।
+- Phase 3-তে যা লাগবে: (১) TDLib database directory account অনুযায়ী
+  (`tdlib/<accountId>`; বর্তমান `tdlib/` rename করে session রাখা),
+  (২) credentials/registry id/settings/backup schedule per-account
+  সংরক্ষণ, (৩) DAO query-তে `accountId` filter ও primary key-তে
+  accountId যোগ (chatId/mediaKey accountভেদে মিলে যেতে পারে),
+  (৪) account switch UI + কোন account-এ backup চলবে তার নিয়ম,
+  (৫) placeholder row migration।

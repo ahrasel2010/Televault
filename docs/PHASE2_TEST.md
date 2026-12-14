@@ -87,6 +87,13 @@ Telegram-এ থাকা ফোল্ডার/ফাইল Registry থেক�
 - [ ] Log out করে "Back up now" দিলে crash না করে "log in" বার্তা আসে;
   আবার লগইন করলে ব্যাকআপ আবার চলে
 
+## ৯. Account বদল (এখনো multi-account নয়)
+- [ ] Log out করে অন্য Telegram account-এ লগইন করলে আগের account-এর
+  ফোল্ডার/backup state দেখা যায় না; নতুন account-এর নিজের ফোল্ডার
+  আসে। আগের account-এ ফিরলে তার ফোল্ডার আবার restore হয়, তবে
+  backup আবার যাচাই হয়ে (dedup hash দিয়ে) চলবে — ফাইল দ্বিতীয়বার
+  উঠবে না। একসঙ্গে অনেক account switch Phase 3-তে আসবে।
+
 ## ফল জানানো
 কোন ধাপে আটকালে Settings-এর Diagnostics screenshot পাঠাও
 (গোপন তথ্য auto-hide করা থাকে)।

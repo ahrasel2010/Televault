@@ -11,6 +11,7 @@ import app.televault.core.BackupLogic
 import app.televault.core.Diagnostics
 import app.televault.core.FileMeta
 import app.televault.core.SplitLogic
+import app.televault.data.AccountScope
 import app.televault.data.BackupFolderEntity
 import app.televault.data.BackupItemEntity
 import app.televault.data.BackupItemState
@@ -346,6 +347,7 @@ class BackupWorker(
                     bucketName = media.bucketName,
                     kind = media.kind.name,
                     folderName = name,
+                    accountId = AccountScope.currentStamp(applicationContext),
                 ).also {
                     mappings[media.folderKey] = it
                     dao.upsertBackupFolder(it)
@@ -404,6 +406,7 @@ class BackupWorker(
                     kind = media.kind.name,
                     folderName = mapping.folderName,
                     updatedAtMs = now,
+                    accountId = AccountScope.currentStamp(applicationContext),
                 )
             }
         }
@@ -487,6 +490,7 @@ class BackupWorker(
                         kind = item.kind,
                         folderName = item.folderName,
                         chatId = folder.chatId,
+                        accountId = AccountScope.currentStamp(context),
                     ),
                 )
             }
@@ -714,6 +718,7 @@ class BackupWorker(
                     messageId = part.messageId,
                     partSha256 = part.partSha256,
                     updatedAtMs = System.currentTimeMillis(),
+                    accountId = AccountScope.currentStamp(context),
                 ),
             )
         }
@@ -761,6 +766,7 @@ class BackupWorker(
                         messageId = messageId,
                         partSha256 = partSha,
                         updatedAtMs = System.currentTimeMillis(),
+                        accountId = AccountScope.currentStamp(context),
                     ),
                 )
                 currentBaseBytes += part.length

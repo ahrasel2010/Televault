@@ -143,6 +143,19 @@ class SecretStore(context: Context) {
         get() = prefs.getLong(KEY_REGISTRY_MESSAGE, 0L)
         set(value) = prefs.edit().putLong(KEY_REGISTRY_MESSAGE, value).apply()
 
+    /**
+     * Clears ids that belong to one Telegram account (registry/test
+     * channel) when a different account logs in. Credentials and the
+     * database key stay: Phase 3 will store these per account instead.
+     */
+    fun clearAccountScopedIds() {
+        prefs.edit()
+            .remove(KEY_TEST_CHAT)
+            .remove(KEY_REGISTRY_CHAT)
+            .remove(KEY_REGISTRY_MESSAGE)
+            .apply()
+    }
+
     /** Wipes credentials and keys. Caller must also delete the TDLib database directory. */
     fun clearAll() {
         prefs.edit().clear().apply()

@@ -20,6 +20,8 @@ data class FolderEntity(
     @PrimaryKey val chatId: Long,
     val name: String,
     val createdAtEpochSeconds: Long = 0,
+    /** Owning Telegram account (user id), or "default" placeholder. */
+    @ColumnInfo(defaultValue = "'default'") val accountId: String = "default",
 )
 
 @Entity(tableName = "files", primaryKeys = ["chatId", "messageId"])
@@ -45,6 +47,7 @@ data class FileEntity(
      */
     @ColumnInfo(defaultValue = "1") val partCount: Int = 1,
     @ColumnInfo(defaultValue = "1") val partsPresent: Int = 1,
+    @ColumnInfo(defaultValue = "'default'") val accountId: String = "default",
 )
 
 /** One uploaded part of a split file, as found in a folder channel. */
@@ -58,6 +61,7 @@ data class FilePartEntity(
     val tdFileId: Int,
     val partSizeBytes: Long,
     val partSha256: String,
+    @ColumnInfo(defaultValue = "'default'") val accountId: String = "default",
 )
 
 /**
@@ -72,6 +76,7 @@ data class BackupPartEntity(
     val messageId: Long,
     val partSha256: String,
     val updatedAtMs: Long = 0,
+    @ColumnInfo(defaultValue = "'default'") val accountId: String = "default",
 )
 
 /** Lifecycle of one MediaStore photo/video in Auto Backup. */
@@ -113,6 +118,7 @@ data class BackupItemEntity(
     val lastError: String? = null,
     val messageId: Long = 0,
     val updatedAtMs: Long = 0,
+    @ColumnInfo(defaultValue = "'default'") val accountId: String = "default",
 )
 
 /**
@@ -128,6 +134,7 @@ data class BackupFolderEntity(
     val kind: String,
     val folderName: String,
     val chatId: Long = 0,
+    @ColumnInfo(defaultValue = "'default'") val accountId: String = "default",
 )
 
 data class BackupCounts(
@@ -305,7 +312,15 @@ abstract class IndexDb : RoomDatabase() {
                         "`sha256` TEXT, `state` TEXT NOT NULL, " +
                         "`attempts` INTEGER NOT NULL, `lastError` TEXT, " +
                         "`messageId` INTEGER NOT NULL, `updatedAtMs` INTEGER NOT NULL, " +
+                        "`accountId` TEXT NOT NULL DEFAULT 'default', " +
                         "PRIMARY KEY(`mediaKey`))",
+                )
+                // Multi-account groundwork: every row knows its account.
+                db.execSQL(
+                    "ALTER TABLE `folders` ADD COLUMN `accountId` TEXT NOT NULL DEFAULT 'default'",
+                )
+                db.execSQL(
+                    "ALTER TABLE `files` ADD COLUMN `accountId` TEXT NOT NULL DEFAULT 'default'",
                 )
                 db.execSQL(
                     "ALTER TABLE `files` ADD COLUMN `partCount` INTEGER NOT NULL DEFAULT 1",
@@ -319,6 +334,7 @@ abstract class IndexDb : RoomDatabase() {
                         "`partIndex` INTEGER NOT NULL, `totalParts` INTEGER NOT NULL, " +
                         "`messageId` INTEGER NOT NULL, `tdFileId` INTEGER NOT NULL, " +
                         "`partSizeBytes` INTEGER NOT NULL, `partSha256` TEXT NOT NULL, " +
+                        "`accountId` TEXT NOT NULL DEFAULT 'default', " +
                         "PRIMARY KEY(`chatId`, `groupSha256`, `partIndex`))",
                 )
                 db.execSQL(
@@ -326,6 +342,7 @@ abstract class IndexDb : RoomDatabase() {
                         "`mediaKey` TEXT NOT NULL, `partIndex` INTEGER NOT NULL, " +
                         "`totalParts` INTEGER NOT NULL, `messageId` INTEGER NOT NULL, " +
                         "`partSha256` TEXT NOT NULL, `updatedAtMs` INTEGER NOT NULL, " +
+                        "`accountId` TEXT NOT NULL DEFAULT 'default', " +
                         "PRIMARY KEY(`mediaKey`, `partIndex`))",
                 )
                 db.execSQL(
@@ -333,6 +350,7 @@ abstract class IndexDb : RoomDatabase() {
                         "`folderKey` TEXT NOT NULL, `bucketId` INTEGER NOT NULL, " +
                         "`bucketName` TEXT NOT NULL, `kind` TEXT NOT NULL, " +
                         "`folderName` TEXT NOT NULL, `chatId` INTEGER NOT NULL, " +
+                        "`accountId` TEXT NOT NULL DEFAULT 'default', " +
                         "PRIMARY KEY(`folderKey`))",
                 )
             }

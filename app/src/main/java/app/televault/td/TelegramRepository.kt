@@ -2,6 +2,7 @@ package app.televault.td
 
 import android.content.Context
 import android.os.Build
+import app.televault.core.AccountLogic
 import app.televault.core.Diagnostics
 import app.televault.core.FileMeta
 import app.televault.core.Hashing
@@ -13,6 +14,7 @@ import app.televault.core.PartMeta
 import app.televault.core.Registry
 import app.televault.core.SplitLogic
 import app.televault.core.TransferLogic
+import app.televault.data.AccountScope
 import app.televault.data.ApiCredentials
 import app.televault.data.FileEntity
 import app.televault.data.FilePartEntity
@@ -39,7 +41,7 @@ import org.drinkless.tdlib.Client
 import org.drinkless.tdlib.TdApi
 import java.io.File
 
-data class MeInfo(val displayName: String, val isPremium: Boolean)
+data class MeInfo(val displayName: String, val isPremium: Boolean, val userId: Long = 0)
 
 data class TestChat(val chatId: Long, val title: String)
 
@@ -241,6 +243,9 @@ class TelegramRepository(
 
     private suspend fun sendParameters() {
         val creds = credentials ?: return
+        // Phase 3 multi-account: this becomes tdlib/<accountId> per
+        // account (existing dir renamed on first multi-account launch,
+        // so the current session survives). Phase 2 keeps one directory.
         val dbDir = File(context.filesDir, "tdlib").apply { mkdirs() }
         val filesDir = File(context.filesDir, "tdlib-files").apply { mkdirs() }
         try {
@@ -281,7 +286,9 @@ class TelegramRepository(
                 displayName = listOfNotNull(me.firstName, me.lastName)
                     .filter { it.isNotBlank() }.joinToString(" "),
                 isPremium = me.isPremium,
+                userId = me.id,
             )
+            handleAccountScope(me.id)
             Diagnostics.log(
                 "auth",
                 "logged in as ${_me.value?.displayName}, premium=${me.isPremium}",
@@ -419,6 +426,7 @@ class TelegramRepository(
             foldersLoaded = false
             foldersScanned = false
             secretStore.clearAll()
+            AccountScope.clear(context)
             credentials = null
             _authState.value = AuthState.Starting
             _lastUpload.value = null
@@ -442,6 +450,41 @@ class TelegramRepository(
         e.message?.contains("API_ID_INVALID") == true ->
             "api_id/api_hash rejected by Telegram. Reset setup and re-check them at my.telegram.org."
         else -> "Telegram error: ${e.message}"
+    }
+
+    /** Stamp for new Room rows: current account id or placeholder. */
+    fun accountStamp(): String = AccountLogic.stamp(_me.value?.userId ?: 0)
+
+    /**
+     * Single-account safety until Phase 3 multi-account: if a different
+     * Telegram account logs in, clear the previous account's local
+     * index/backup state first, so its dedup/folder state can never be
+     * used for the new account. Telegram-side files are untouched; the
+     * new account restores from its own Registry.
+     */
+    private suspend fun handleAccountScope(userId: Long) {
+        val current = userId.toString()
+        when (AccountLogic.decide(AccountScope.storedAccountId(context), current)) {
+            AccountLogic.SwitchDecision.FirstRun ->
+                AccountScope.setCurrentAccountId(context, current)
+            AccountLogic.SwitchDecision.SameAccount -> Unit
+            AccountLogic.SwitchDecision.DifferentAccount -> {
+                Diagnostics.log(
+                    "auth",
+                    "different account logged in; clearing previous local " +
+                        "index/backup state (Telegram files untouched)",
+                )
+                runCatching {
+                    dao.clearFiles(); dao.clearFolders()
+                    dao.clearBackupItems(); dao.clearBackupFolders()
+                    dao.clearBackupParts()
+                }
+                secretStore.clearAccountScopedIds()
+                foldersLoaded = false
+                foldersScanned = false
+                AccountScope.setCurrentAccountId(context, current)
+            }
+        }
     }
 
     // ---- Test channel ----
@@ -1250,6 +1293,7 @@ class TelegramRepository(
                             tdFileId = doc.document.id,
                             thumbTdFileId = doc.thumbnail?.file?.id ?: 0,
                             localPath = uploadLocalFile?.absolutePath,
+                            accountId = accountStamp(),
                         ),
                     )
                 }
@@ -1396,14 +1440,14 @@ class TelegramRepository(
         val fromRegistry = loadRegistryFolders(registryChatId)
         if (fromRegistry != null) {
             fromRegistry.forEach { f ->
-                dao.upsertFolder(FolderEntity(f.chatId, f.name, f.createdAtEpochSeconds))
+                dao.upsertFolder(FolderEntity(f.chatId, f.name, f.createdAtEpochSeconds, accountStamp()))
             }
             Diagnostics.log("folders", "registry loaded: ${fromRegistry.size} folder(s)")
         }
         // Adopt the Phase 0 test channel as a folder so its files show up.
         val testChatId = secretStore.testChatId
         if (testChatId != 0L && dao.folders().none { it.chatId == testChatId }) {
-            dao.upsertFolder(FolderEntity(testChatId, "Phase0 Test", 0))
+            dao.upsertFolder(FolderEntity(testChatId, "Phase0 Test", 0, accountStamp()))
             persistRegistryFromDb()
         }
         var folders = dao.folders()
@@ -1514,6 +1558,7 @@ class TelegramRepository(
             chatId = chat.id,
             name = name,
             createdAtEpochSeconds = System.currentTimeMillis() / 1000,
+            accountId = accountStamp(),
         )
         dao.upsertFolder(entity)
         persistRegistryFromDb()
@@ -1541,7 +1586,7 @@ class TelegramRepository(
                 requireClient().send(TdApi.SetChatTitle(chatId, clean))
                 val existing = dao.folders().firstOrNull { it.chatId == chatId }
                 dao.upsertFolder(
-                    FolderEntity(chatId, clean, existing?.createdAtEpochSeconds ?: 0),
+                    FolderEntity(chatId, clean, existing?.createdAtEpochSeconds ?: 0, accountStamp()),
                 )
                 persistRegistryFromDb()
             }.onFailure {
@@ -1604,6 +1649,7 @@ class TelegramRepository(
                         localPath = prev?.localPath,
                         thumbPath = prev?.thumbPath,
                         durationSeconds = prev?.durationSeconds ?: 0,
+                        accountId = accountStamp(),
                     ),
                 )
             }
@@ -1640,6 +1686,7 @@ class TelegramRepository(
                     durationSeconds = prev?.durationSeconds ?: 0,
                     partCount = totalParts,
                     partsPresent = byIndex.size,
+                    accountId = accountStamp(),
                 ),
             )
             byIndex.values.forEach { (partMeta, message, document) ->

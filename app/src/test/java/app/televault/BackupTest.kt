@@ -376,3 +376,40 @@ class BackupBehaviorTest {
         )
     }
 }
+
+class AccountLogicTest {
+    @Test
+    fun firstRunAdoptsAccount() {
+        assertEquals(
+            app.televault.core.AccountLogic.SwitchDecision.FirstRun,
+            app.televault.core.AccountLogic.decide(null, "12345"),
+        )
+        assertEquals(
+            app.televault.core.AccountLogic.SwitchDecision.FirstRun,
+            app.televault.core.AccountLogic.decide("", "12345"),
+        )
+    }
+
+    @Test
+    fun sameAccountKeepsState() {
+        assertEquals(
+            app.televault.core.AccountLogic.SwitchDecision.SameAccount,
+            app.televault.core.AccountLogic.decide("12345", "12345"),
+        )
+    }
+
+    @Test
+    fun differentAccountClearsLocalState() {
+        // One account's backup/dedup state must never serve another.
+        assertEquals(
+            app.televault.core.AccountLogic.SwitchDecision.DifferentAccount,
+            app.televault.core.AccountLogic.decide("12345", "67890"),
+        )
+    }
+
+    @Test
+    fun stampUsesPlaceholderUntilKnown() {
+        assertEquals("default", app.televault.core.AccountLogic.stamp(0))
+        assertEquals("12345", app.televault.core.AccountLogic.stamp(12345))
+    }
+}

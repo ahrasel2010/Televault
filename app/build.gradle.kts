@@ -37,9 +37,29 @@ android {
         }
     }
 
+    // Stable debug signing: CI provides a fixed keystore via env vars
+    // (from GitHub Secrets) so every build has the SAME signature and
+    // updates install over the previous version. Without the env vars
+    // (local builds, forks, secret not set yet) Gradle's default debug
+    // key is used, so the build never breaks. The keystore/password
+    // must never be committed to this public repo.
+    signingConfigs {
+        val ksPath = System.getenv("TELEVAULT_KEYSTORE_PATH")
+        val ksPassword = System.getenv("TELEVAULT_KEYSTORE_PASSWORD")
+        if (!ksPath.isNullOrBlank() && !ksPassword.isNullOrBlank() && file(ksPath).exists()) {
+            create("stableDebug") {
+                storeFile = file(ksPath)
+                storePassword = ksPassword
+                keyAlias = System.getenv("TELEVAULT_KEYSTORE_ALIAS") ?: "televault-debug"
+                keyPassword = ksPassword
+            }
+        }
+    }
+
     buildTypes {
         debug {
             isMinifyEnabled = false
+            signingConfigs.findByName("stableDebug")?.let { signingConfig = it }
         }
         release {
             // Release signing/minify is a Phase 6 decision; keep the build working meanwhile.

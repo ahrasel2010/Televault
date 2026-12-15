@@ -137,7 +137,7 @@ object VaultRecordCodec {
             val indices = parts.map { it.partIndex }
             if (total <= 0 || parts.any { it.totalParts != total } ||
                 indices.distinct().size != indices.size ||
-                indices.any { it < 0 || it >= total } ||
+                indices.any { it < 1 || it > total } ||
                 parts.any { it.sizeBytes < 0 || it.messageId < 0 }
             ) {
                 return null

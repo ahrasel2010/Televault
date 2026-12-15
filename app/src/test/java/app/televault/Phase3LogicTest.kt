@@ -95,7 +95,7 @@ class Phase3LogicTest {
 
     @Test
     fun localEntriesFoldersFirst() {
-        val dir = createTempDir()
+        val dir = java.nio.file.Files.createTempDirectory("phase3-test").toFile()
         try {
             val fileB = File(dir, "b.txt").apply { writeText("x") }
             val folderA = File(dir, "aFolder").apply { mkdirs() }

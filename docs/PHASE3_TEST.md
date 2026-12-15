@@ -1,4 +1,4 @@
-# TeleVault Phase 3 — ফোন টেস্ট checklist (0.3.0-phase3)
+# TeleVault Phase 3 — ফোন টেস্ট checklist (0.3.1-phase3)
 
 Update install (uninstall/login লাগবে না)। প্রথম খোলায় পুরোনো login
 থাকার কথা — TDLib directory rename হয়ে session বেঁচে থাকে। Login

@@ -175,3 +175,42 @@ TeleVault ফোনের file manager হিসেবেও কাজ করব
   আকার Settings/Dashboard-এ দেখায়, toggle বন্ধ করলে local copy
   মোছে (Telegram copy থাকে)। Folder-level toggle নতুন ফাইলেও
   প্রযোজ্য হবে। Storage সীমা সতর্কতা থাকবে যাতে ফোন ভরে না যায়।
+
+### Phase 3 — Search/Dashboard/Trash/multi-account/share/offline (বাস্তবায়িত 0.3.0)
+- **Search:** Room index থেকে offline; নাম/folder-এর সব শব্দ মিলতে হবে,
+  folder/kind/তারিখ/size filter (`Phase3Logic.matchesSearch`)।
+- **Dashboard:** মোট GB (`formatGb`), Photos/Videos/Files ও folder
+  অনুযায়ী, Trash/offline size, বড় ফাইল, এই মাসের upload, free space।
+- **Trash:** delete এখন `files.trashedAtMs` বসায়; Telegram message
+  ৩০ দিন থাকে, Restore-এ ফিরে আসে, মেয়াদ পার হলে অ্যাপ খোলার সময়
+  permanent delete (split সব part + duplicate messageসহ)। Rescan
+  trashed অবস্থা ধরে রাখে (hash মিললেও), Auto Backup tombstone
+  Trash-এ পাঠানোর সময়ই বসে। Folder delete Trash-এ যায় না —
+  confirmation-এ স্পষ্ট লেখা।
+- **Album cover:** `folders.coverMessageId/coverThumbPath`; না বাছলে
+  প্রথম ছবি। Registry sync/rename-এ cover/offline/shared টিকে থাকে।
+- **Restore All:** Registry থেকে folder + সব folder rescan, progress
+  UI-তে; চাইলে সব ফাইল download-ও।
+- **Multi-account:** slot-ভিত্তিক (`slot1` মূল, তারপর `slot2`…)।
+  প্রতি slot-এর আলাদা TDLib directory (`tdlib-<slot>`; মূল account-এর
+  পুরোনো `tdlib/` প্রথম Phase 3 launch-এ rename হয়ে session বাঁচে),
+  আলাদা credentials/registry id (SecretStore per slot, slot1-এর
+  preference নাম আগেরটাই), আলাদা backup settings। Room v4 migration-এ
+  সব primary key-তে `accountId` যোগ হয়েছে (table recreate + row copy,
+  ডাটা হারায় না), placeholder row login-এর পর আসল user id পায়।
+  Switch = client close (logout নয়) + slot-এর client start; transfer/
+  backup চললে switch হয় না। Auto Backup target account বেছে দেওয়া
+  যায়: অ্যাপ বন্ধ থাকলে worker target slot-এর client-ই চালু করে;
+  UI অন্য account-এ থাকলে backup অপেক্ষা করে (client বদলে দেওয়া হয়
+  না)। Account remove শুধু local session/credentials/row মোছে,
+  Telegram ফাইল অটুট; main account remove করা যায় না।
+- **Share:** ফাইল mark করে contact খুঁজে সরাসরি Telegram chat-এ copy
+  forward (caption metadata থাকে, split সব part পরপর)। Folder share:
+  invite link তৈরি/revoke, member যোগ (view-only subscriber বনাম
+  শুধু post অধিকারসহ admin), member remove (ban+unban)। Shared
+  folder চিহ্নিত (`folders.shared`)।
+- **Make available offline:** ফাইল/folder toggle; download করে local
+  copy, বন্ধ করলে copy মোছে (Telegram copy থাকে)। Login-এর পর
+  offline-marked অনুপস্থিত ফাইল নিজে থেকে নামে।
+- **Local file manager:** এই build-এ আসেনি; folder upload (All files
+  access) আগের মতোই আছে। সিদ্ধান্ত বাকি।

@@ -73,9 +73,15 @@ object SecretCrypto {
  * Android Keystore key (hardware-backed where available). Values never touch logs,
  * and the app sets allowBackup=false so they are not extracted via backup.
  */
-class SecretStore(context: Context) {
+class SecretStore(context: Context, val slotId: String = AccountStore.MAIN_SLOT) {
+    // Slot 1 keeps the original preference file (Phase 0-2 data);
+    // every added account gets its own, so credentials, registry ids
+    // and the TDLib database key never mix between accounts.
     private val prefs: SharedPreferences =
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        context.getSharedPreferences(
+            if (slotId == AccountStore.MAIN_SLOT) PREFS else PREFS + "_" + slotId,
+            Context.MODE_PRIVATE,
+        )
 
     private fun keystoreKey(): SecretKey {
         val keyStore = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }

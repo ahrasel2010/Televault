@@ -20,6 +20,7 @@ import app.televault.data.BackupPartEntity
 import app.televault.data.BackupSettingsStore
 import app.televault.data.CredentialResolver
 import app.televault.data.IndexDb
+import app.televault.data.AccountStore
 import app.televault.data.SecretStore
 import app.televault.media.Thumbnails
 import app.televault.td.AuthState
@@ -51,6 +52,9 @@ class BackupWorker(
 
     @Volatile private var currentPartName: String = ""
     @Volatile private var currentBaseBytes: Long = 0
+
+    /** Telegram user id Auto Backup uploads into (the backup-target account). */
+    @Volatile private var accountId: String = "default"
 
     private val manual: Boolean
         get() = inputData.getBoolean(BackupScheduler.INPUT_MANUAL, false)
@@ -158,15 +162,27 @@ class BackupWorker(
             return Result.retry()
         }
 
-        val secretStore = SecretStore(context)
+        // Auto Backup uploads into the chosen target account. If the
+        // app UI is currently using a different account, wait instead
+        // of switching the client under the user.
+        val targetSlot = AccountStore.backupTargetSlot(context)
+        val repository0 = RepositoryProvider.get(context)
+        if (repository0.isStarted && repository0.activeSlot.value != targetSlot) {
+            val summary = "Backup waiting: switch to the backup account in " +
+                "Settings, or it will run when the app is closed."
+            Diagnostics.log("backup", summary)
+            settingsStore.update { it.copy(lastRunSummary = summary) }
+            return Result.retry()
+        }
+        val secretStore = SecretStore(context, targetSlot)
         val (credentials, _) = CredentialResolver.resolve(secretStore)
         if (credentials == null) {
             val summary = "Backup waiting: finish TeleVault setup first."
             settingsStore.update { it.copy(lastRunSummary = summary) }
             return Result.success()
         }
-        val repository = RepositoryProvider.get(context)
-        repository.start(credentials)
+        val repository = repository0
+        repository.start(credentials, targetSlot)
         when (val auth = repository.awaitAuthReady(AUTH_WAIT_MS)) {
             AuthState.Ready -> Unit
             AuthState.Starting, AuthState.WaitTdlibParameters -> {
@@ -183,6 +199,7 @@ class BackupWorker(
             }
         }
 
+        accountId = repository.accountStamp()
         val db = IndexDb.get(context)
         val dao = db.dao()
         repository.ensureFoldersLoaded()
@@ -199,10 +216,10 @@ class BackupWorker(
             return Result.retry()
         }
         // A previous run may have been killed mid-file.
-        dao.resetUploadingBackupItems()
+        dao.resetUploadingBackupItemsForAccount(accountId)
         if (manual) {
             // Manual run retries even items that exhausted auto-retries.
-            val exhausted = dao.backupQueue().filter { it.attempts >= MAX_AUTO_ATTEMPTS }
+            val exhausted = dao.backupQueueForAccount(accountId).filter { it.attempts >= MAX_AUTO_ATTEMPTS }
             if (exhausted.isNotEmpty()) {
                 dao.upsertBackupItems(
                     exhausted.map { it.copy(attempts = 0, updatedAtMs = System.currentTimeMillis()) },
@@ -244,8 +261,8 @@ class BackupWorker(
         // (a partial scan legitimately misses unselected items).
         if (BackupPermissions.mediaAccess(context) == MediaAccess.Full) {
             val scannedKeys = scannedAll.map { it.mediaKey }.toSet()
-            val ghosts = dao.backupQueue().filter { it.mediaKey !in scannedKeys }
-            ghosts.forEach { dao.deleteBackupItem(it.mediaKey) }
+            val ghosts = dao.backupQueueForAccount(accountId).filter { it.mediaKey !in scannedKeys }
+            ghosts.forEach { dao.deleteBackupItemForAccount(accountId, it.mediaKey) }
             if (ghosts.isNotEmpty()) {
                 Diagnostics.log(
                     "backup",
@@ -261,7 +278,7 @@ class BackupWorker(
         }
         mergeScan(dao, scanned)
 
-        val queue = dao.backupQueue().filter { item ->
+        val queue = dao.backupQueueForAccount(accountId).filter { item ->
             item.attempts < MAX_AUTO_ATTEMPTS &&
                 BackupLogic.isSourceFolderSelected(
                     BackupLogic.sourceFolderKey(
@@ -282,7 +299,7 @@ class BackupWorker(
                     includeSmallPhotos = runSettings.includeSmallPhotos,
                 )
         }
-        val exhaustedCount = dao.backupQueue().count { item ->
+        val exhaustedCount = dao.backupQueueForAccount(accountId).count { item ->
             item.attempts >= MAX_AUTO_ATTEMPTS &&
                 BackupLogic.isSourceFolderSelected(
                     BackupLogic.sourceFolderKey(
@@ -472,7 +489,7 @@ class BackupWorker(
         includeSmallPhotos: Boolean,
     ) {
         var purged = 0
-        for (item in dao.backupItems()) {
+        for (item in dao.backupItemsForAccount(accountId)) {
             val kind = runCatching { MediaKind.valueOf(item.kind) }
                 .getOrDefault(MediaKind.File)
             val keep = BackupLogic.shouldBackUp(
@@ -483,14 +500,14 @@ class BackupWorker(
                 includeSmallPhotos = includeSmallPhotos,
             )
             if (!keep && item.state != BackupItemState.DELETED) {
-                dao.deleteBackupParts(item.mediaKey)
-                dao.deleteBackupItem(item.mediaKey)
+                dao.deleteBackupPartsForAccountItem(accountId, item.mediaKey)
+                dao.deleteBackupItemForAccount(accountId, item.mediaKey)
                 purged++
             }
         }
-        for (mapping in dao.backupFolders()) {
+        for (mapping in dao.backupFoldersForAccount(accountId)) {
             if (BackupLogic.isJunkSourcePath(null, mapping.bucketName)) {
-                dao.deleteBackupFolderByKey(mapping.folderKey)
+                dao.deleteBackupFolderByKeyForAccount(accountId, mapping.folderKey)
                 purged++
             }
         }
@@ -503,8 +520,8 @@ class BackupWorker(
         dao: app.televault.data.IndexDao,
         scanned: List<ScannedMedia>,
     ) {
-        val existing = dao.backupItems().associateBy { it.mediaKey }
-        val mappings = dao.backupFolders().associateBy { it.folderKey }.toMutableMap()
+        val existing = dao.backupItemsForAccount(accountId).associateBy { it.mediaKey }
+        val mappings = dao.backupFoldersForAccount(accountId).associateBy { it.folderKey }.toMutableMap()
         val now = System.currentTimeMillis()
         val upserts = ArrayList<BackupItemEntity>(scanned.size)
         for (media in scanned) {
@@ -519,7 +536,7 @@ class BackupWorker(
                     bucketName = media.bucketName,
                     kind = media.kind.name,
                     folderName = name,
-                    accountId = AccountScope.currentStamp(applicationContext),
+                    accountId = accountId,
                 ).also {
                     mappings[media.folderKey] = it
                     dao.upsertBackupFolder(it)
@@ -578,7 +595,7 @@ class BackupWorker(
                     kind = media.kind.name,
                     folderName = mapping.folderName,
                     updatedAtMs = now,
-                    accountId = AccountScope.currentStamp(applicationContext),
+                    accountId = accountId,
                 )
             }
         }
@@ -590,7 +607,7 @@ class BackupWorker(
                 (prev.sizeBytes != media.sizeBytes ||
                     prev.dateModifiedSeconds != media.dateModifiedSeconds)
             ) {
-                dao.deleteBackupParts(media.mediaKey)
+                dao.deleteBackupPartsForAccountItem(accountId, media.mediaKey)
             }
         }
         upserts.chunked(500).forEach { dao.upsertBackupItems(it) }
@@ -676,7 +693,7 @@ class BackupWorker(
                         kind = item.kind,
                         folderName = item.folderName,
                         chatId = folder.chatId,
-                        accountId = AccountScope.currentStamp(context),
+                        accountId = accountId,
                     ),
                 )
             }
@@ -721,7 +738,7 @@ class BackupWorker(
             // DONE only when a complete indexed Telegram file exists.
             // A DONE backup row alone proves nothing: the Telegram
             // message may have been deleted since.
-            val alreadyKnown = dao.countByHash(hash) > 0
+            val alreadyKnown = dao.countByHashForAccount(accountId, hash) > 0
             if (BackupLogic.decideAfterHash(alreadyKnown) ==
                 BackupLogic.DedupDecision.SkipDuplicateHash
             ) {
@@ -730,7 +747,7 @@ class BackupWorker(
                 // bytes again. If it lives in a different folder, re-send
                 // the existing Telegram file into this source folder so
                 // it shows there too.
-                val existing = dao.fileByHash(hash)
+                val existing = dao.fileByHashForAccount(accountId, hash)
                 if (existing != null &&
                     BackupLogic.copyToFolderNeeded(existing.chatId, folder.chatId)
                 ) {
@@ -943,7 +960,7 @@ class BackupWorker(
                     messageId = part.messageId,
                     partSha256 = part.partSha256,
                     updatedAtMs = System.currentTimeMillis(),
-                    accountId = AccountScope.currentStamp(context),
+                    accountId = accountId,
                 ),
             )
         }
@@ -1016,7 +1033,7 @@ class BackupWorker(
                         messageId = messageId,
                         partSha256 = partSha,
                         updatedAtMs = System.currentTimeMillis(),
-                        accountId = AccountScope.currentStamp(context),
+                        accountId = accountId,
                     ),
                 )
                 currentBaseBytes += part.length

@@ -603,13 +603,14 @@ private fun MainScreen(viewModel: AppViewModel) {
         }
         TransferCard(viewModel)
         TabRow(selectedTabIndex = tab) {
-            listOf("Gallery", "Folders", "Settings").forEachIndexed { index, title ->
+            listOf("Gallery", "Search", "Folders", "Settings").forEachIndexed { index, title ->
                 Tab(selected = tab == index, onClick = { tab = index }, text = { Text(title) })
             }
         }
         when (tab) {
             0 -> GalleryScreen(viewModel)
-            1 -> FoldersScreen(viewModel)
+            1 -> SearchScreen(viewModel)
+            2 -> FoldersScreen(viewModel)
             else -> SettingsScreen(viewModel)
         }
     }
@@ -756,6 +757,7 @@ private fun GalleryScreen(viewModel: AppViewModel) {
     var renameTarget by remember { mutableStateOf<FileEntity?>(null) }
     var detailsTarget by remember { mutableStateOf<FileEntity?>(null) }
     var showFolderBrowser by remember { mutableStateOf(false) }
+    var showShareToTelegram by remember { mutableStateOf(false) }
     var showMediaPicker by remember { mutableStateOf(false) }
     var downloadingSelection by remember { mutableStateOf(false) }
 
@@ -933,6 +935,17 @@ private fun GalleryScreen(viewModel: AppViewModel) {
                             onClick = { detailsTarget = markedFiles.firstOrNull() },
                             enabled = markedFiles.size == 1,
                         ) { Text("Details") }
+                        OutlinedButton(onClick = { showShareToTelegram = true }) {
+                            Text("Share to Telegram")
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                markedFiles.forEach {
+                                    viewModel.setFileOffline(it, !it.offline)
+                                }
+                                marked = emptySet()
+                            },
+                        ) { Text("Offline on/off") }
                         Button(onClick = { showDeleteConfirm = true }) {
                             Text("Delete")
                         }
@@ -1060,6 +1073,14 @@ private fun GalleryScreen(viewModel: AppViewModel) {
         )
     }
 
+    if (showShareToTelegram && markedFiles.isNotEmpty()) {
+        ShareToTelegramDialog(
+            viewModel = viewModel,
+            files = markedFiles,
+            onDismiss = { showShareToTelegram = false },
+        )
+    }
+
     renameTarget?.let { file ->
         NameDialog(
             title = "Rename file",
@@ -1113,16 +1134,17 @@ private fun DeleteFilesDialog(
         },
         text = {
             Text(
-                "This permanently deletes " +
-                    if (files.size == 1) "the file" else "these files" +
-                    " from Telegram (split files lose every part). " +
-                    "There is no Trash yet, so this cannot be undone. " +
-                    "Auto Backup will not re-upload a deleted file. " +
+                "Move " +
+                    if (files.size == 1) "this file" else "these files" +
+                    " to Trash? Trash keeps files for 30 days, then deletes " +
+                    "them permanently from Telegram (split files lose every " +
+                    "part). You can restore from Settings > Trash. " +
+                    "Auto Backup will not re-upload a trashed file. " +
                     "The original on your phone, if it still exists, is not touched.",
             )
         },
         confirmButton = {
-            Button(onClick = onConfirm) { Text("Delete permanently") }
+            Button(onClick = onConfirm) { Text("Move to Trash") }
         },
         dismissButton = {
             TextButton(onClick = onDismiss) { Text("Cancel") }
@@ -1358,7 +1380,7 @@ private fun FolderBrowserDialog(
     }
 }
 
-private fun openAllFilesAccessSettings(context: android.content.Context) {
+internal fun openAllFilesAccessSettings(context: android.content.Context) {
     val opened = runCatching {
         context.startActivity(
             Intent(
@@ -1374,7 +1396,7 @@ private fun openAllFilesAccessSettings(context: android.content.Context) {
     }
 }
 
-private fun shareFiles(
+internal fun shareFiles(
     context: android.content.Context,
     files: List<Pair<String, String>>,
 ) {
@@ -1405,7 +1427,7 @@ private fun shareFiles(
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun GalleryCell(
+internal fun GalleryCell(
     viewModel: AppViewModel,
     file: FileEntity,
     marked: Boolean,
@@ -1521,7 +1543,7 @@ private fun GalleryCell(
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun FileDetailDialog(
+internal fun FileDetailDialog(
     viewModel: AppViewModel,
     file: FileEntity,
     folderName: String?,
@@ -1746,7 +1768,7 @@ private fun FileDetailDialog(
     }
 }
 
-private fun openExternally(context: android.content.Context, path: String, mimeType: String) {
+internal fun openExternally(context: android.content.Context, path: String, mimeType: String) {
     runCatching {
         val uri = FileProvider.getUriForFile(
             context, context.packageName + ".fileprovider", File(path),
@@ -1770,6 +1792,8 @@ private fun FoldersScreen(viewModel: AppViewModel) {
     var showCreate by remember { mutableStateOf(false) }
     var renameTarget by remember { mutableStateOf<FolderEntity?>(null) }
     var deleteTarget by remember { mutableStateOf<FolderEntity?>(null) }
+    var shareTarget by remember { mutableStateOf<FolderEntity?>(null) }
+    var coverTarget by remember { mutableStateOf<FolderEntity?>(null) }
 
     Column(
         modifier = Modifier.verticalScroll(rememberScrollState()),
@@ -1790,13 +1814,50 @@ private fun FoldersScreen(viewModel: AppViewModel) {
             val folderFiles = files.filter { it.chatId == folder.chatId }
             Card(modifier = Modifier.fillMaxWidth()) {
                 Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    val coverBitmap = rememberBitmap(
+                        folder.coverThumbPath
+                            ?: folderFiles.firstOrNull {
+                                mediaKindOf(it.mimeType, it.name) == MediaKind.Photo
+                            }?.thumbPath,
+                    )
+                    if (coverBitmap != null) {
+                        Image(
+                            bitmap = coverBitmap.asImageBitmap(),
+                            contentDescription = folder.name,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(120.dp)
+                                .clip(RoundedCornerShape(8.dp)),
+                        )
+                    }
                     Text(folder.name, style = MaterialTheme.typography.titleMedium)
                     Text(
                         "${folderFiles.size} file(s) • " +
-                            formatBytes(folderFiles.sumOf { it.sizeBytes }),
+                            formatBytes(folderFiles.sumOf { it.sizeBytes }) +
+                            (if (folder.offline) " • Offline" else "") +
+                            (if (folder.shared) " • Shared" else ""),
                     )
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    ) {
                         OutlinedButton(onClick = { renameTarget = folder }) { Text("Rename") }
+                        OutlinedButton(onClick = { coverTarget = folder }) { Text("Cover") }
+                        OutlinedButton(onClick = { shareTarget = folder }) { Text("Share") }
+                        OutlinedButton(
+                            onClick = {
+                                viewModel.setFolderOffline(folder, !folder.offline)
+                            },
+                        ) {
+                            Text(
+                                if (folder.offline) {
+                                    "Remove offline"
+                                } else {
+                                    "Make available offline"
+                                },
+                            )
+                        }
                         OutlinedButton(onClick = { deleteTarget = folder }) { Text("Delete") }
                     }
                 }
@@ -1840,8 +1901,8 @@ private fun FoldersScreen(viewModel: AppViewModel) {
             text = {
                 Text(
                     "\"${folder.name}\" and all files in it will be permanently " +
-                        "deleted from Telegram. There is no Trash yet, so this " +
-                        "cannot be undone. If this is an Auto Backup folder and " +
+                        "deleted from Telegram. Folder delete does not go to " +
+                        "Trash, so this cannot be undone. If this is an Auto Backup folder and " +
                         "its source folder is still ticked in Settings, the next " +
                         "backup will recreate it and re-upload — untick the " +
                         "source folder first to remove it for good.",
@@ -1858,10 +1919,24 @@ private fun FoldersScreen(viewModel: AppViewModel) {
             },
         )
     }
+    shareTarget?.let { folder ->
+        FolderShareDialog(
+            viewModel = viewModel,
+            folder = folder,
+            onDismiss = { shareTarget = null },
+        )
+    }
+    coverTarget?.let { folder ->
+        FolderCoverDialog(
+            viewModel = viewModel,
+            folder = folder,
+            onDismiss = { coverTarget = null },
+        )
+    }
 }
 
 @Composable
-private fun NameDialog(
+internal fun NameDialog(
     title: String,
     initial: String,
     confirmLabel: String,
@@ -1921,6 +1996,12 @@ private fun SettingsScreen(viewModel: AppViewModel) {
                 )
             }
         }
+
+        DashboardCard(viewModel)
+
+        TrashCard(viewModel)
+
+        AccountsCard(viewModel)
 
         AutoBackupCard(viewModel)
 
@@ -2012,7 +2093,7 @@ private fun DiagnosticsCard() {
 }
 
 @Composable
-private fun rememberBitmap(path: String?, maxSize: Int = 384): Bitmap? {
+internal fun rememberBitmap(path: String?, maxSize: Int = 384): Bitmap? {
     val bitmap by produceState<Bitmap?>(null, path, maxSize) {
         value = if (path.isNullOrEmpty()) {
             null
@@ -2036,12 +2117,12 @@ private fun rememberBitmap(path: String?, maxSize: Int = 384): Bitmap? {
     return bitmap
 }
 
-private fun dayLabel(epochSeconds: Long): String {
+internal fun dayLabel(epochSeconds: Long): String {
     if (epochSeconds <= 0) return "Unknown date"
     return SimpleDateFormat("d MMM yyyy", Locale.US).format(Date(epochSeconds * 1000))
 }
 
-private fun formatDuration(totalSeconds: Int): String {
+internal fun formatDuration(totalSeconds: Int): String {
     val h = totalSeconds / 3600
     val m = (totalSeconds % 3600) / 60
     val s = totalSeconds % 60

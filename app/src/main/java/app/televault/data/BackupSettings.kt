@@ -43,9 +43,18 @@ data class BackupSettings(
     val knownSourceFolders: Set<String>? = null,
 )
 
-class BackupSettingsStore(context: Context) {
+class BackupSettingsStore(
+    context: Context,
+    val slotId: String = AccountStore.MAIN_SLOT,
+) {
+    // Per-account settings: schedule/network/folder choices belong to
+    // the account Auto Backup uploads into. Slot 1 keeps the original
+    // preference file so Phase 2 settings survive.
     private val prefs: SharedPreferences =
-        context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        context.applicationContext.getSharedPreferences(
+            if (slotId == AccountStore.MAIN_SLOT) PREFS else PREFS + "_" + slotId,
+            Context.MODE_PRIVATE,
+        )
 
     private val _settings = MutableStateFlow(load())
     val settings: StateFlow<BackupSettings> = _settings.asStateFlow()
@@ -124,12 +133,15 @@ class BackupSettingsStore(context: Context) {
         private const val KEY_KNOWN_INIT = "known_folders_init"
         private const val KEY_KNOWN_FOLDERS = "known_source_folders"
 
-        @Volatile
-        private var instance: BackupSettingsStore? = null
+        private val instances = mutableMapOf<String, BackupSettingsStore>()
 
+        /** Settings for the account Auto Backup targets (default: main). */
         fun get(context: Context): BackupSettingsStore =
-            instance ?: synchronized(this) {
-                instance ?: BackupSettingsStore(context).also { instance = it }
+            get(context, AccountStore.backupTargetSlot(context))
+
+        fun get(context: Context, slotId: String): BackupSettingsStore =
+            synchronized(this) {
+                instances.getOrPut(slotId) { BackupSettingsStore(context, slotId) }
             }
     }
 }

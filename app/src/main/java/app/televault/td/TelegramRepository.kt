@@ -12,10 +12,13 @@ import app.televault.core.SpeedMeter
 import app.televault.core.FolderInfo
 import app.televault.BuildConfig
 import app.televault.core.PartMeta
+import app.televault.core.Phase3Logic
 import app.televault.core.Registry
 import app.televault.core.SplitLogic
 import app.televault.core.TransferLogic
+import app.televault.data.AccountEntity
 import app.televault.data.AccountScope
+import app.televault.data.AccountStore
 import app.televault.data.ApiCredentials
 import app.televault.data.FileEntity
 import app.televault.data.FilePartEntity
@@ -46,6 +49,12 @@ import java.io.File
 data class MeInfo(val displayName: String, val isPremium: Boolean, val userId: Long = 0)
 
 data class TestChat(val chatId: Long, val title: String)
+
+/** A Telegram contact the user can share a file with. */
+data class ShareTarget(val userId: Long, val displayName: String, val username: String)
+
+/** One member of a shared folder channel. */
+data class FolderMember(val userId: Long, val displayName: String, val role: String)
 
 enum class TransferPhase {
     Idle, Preparing, Uploading, Paused, RateLimited, Sending, Sent, Downloading, Verifying, Done, Failed, Cancelled,
@@ -84,12 +93,21 @@ data class UploadedFile(
  */
 class TelegramRepository(
     private val context: Context,
-    private val secretStore: SecretStore,
+    // Per-account: swapped when the active account slot changes.
+    private var secretStore: SecretStore,
     private val scope: CoroutineScope,
     private val db: IndexDb = IndexDb.get(context),
 ) {
     private var client: TdClient? = null
     private var credentials: ApiCredentials? = null
+
+    /** Account slot the running TDLib client belongs to. */
+    private val _activeSlot = MutableStateFlow(AccountStore.activeSlot(context))
+    val activeSlot: StateFlow<String> = _activeSlot.asStateFlow()
+
+    /** Restore All progress text for the UI, null when idle. */
+    private val _restoreProgress = MutableStateFlow<String?>(null)
+    val restoreProgress: StateFlow<String?> = _restoreProgress.asStateFlow()
     private var updatesJob: Job? = null
 
     private val _authState = MutableStateFlow<AuthState>(AuthState.Starting)
@@ -187,8 +205,10 @@ class TelegramRepository(
 
     val isStarted: Boolean get() = client != null
 
-    fun start(creds: ApiCredentials) {
+    fun start(creds: ApiCredentials, slotId: String = _activeSlot.value) {
         if (client != null) return
+        _activeSlot.value = slotId
+        if (secretStore.slotId != slotId) secretStore = SecretStore(context, slotId)
         credentials = creds
         _fatalError.value = null
         _authState.value = AuthState.Starting
@@ -294,11 +314,27 @@ class TelegramRepository(
 
     private suspend fun sendParameters() {
         val creds = credentials ?: return
-        // Phase 3 multi-account: this becomes tdlib/<accountId> per
-        // account (existing dir renamed on first multi-account launch,
-        // so the current session survives). Phase 2 keeps one directory.
-        val dbDir = File(context.filesDir, "tdlib").apply { mkdirs() }
-        val filesDir = File(context.filesDir, "tdlib-files").apply { mkdirs() }
+        // Per-account TDLib directory. The original account's Phase 0-2
+        // directory ("tdlib") is renamed on first Phase 3 launch so the
+        // existing session survives the update — no re-login.
+        val slotId = _activeSlot.value
+        val dbDir = File(context.filesDir, Phase3Logic.accountDirName(slotId))
+        val filesDir = File(context.filesDir, Phase3Logic.accountFilesDirName(slotId))
+        if (slotId == AccountStore.MAIN_SLOT) {
+            val legacyDb = File(context.filesDir, "tdlib")
+            if (legacyDb.exists() && !dbDir.exists()) {
+                runCatching { legacyDb.renameTo(dbDir) }
+                    .onFailure {
+                        Diagnostics.log("auth", "tdlib dir migration failed: ${it.message}")
+                    }
+            }
+            val legacyFiles = File(context.filesDir, "tdlib-files")
+            if (legacyFiles.exists() && !filesDir.exists()) {
+                runCatching { legacyFiles.renameTo(filesDir) }
+            }
+        }
+        dbDir.mkdirs()
+        filesDir.mkdirs()
         try {
             requireClient().send(
                 TdApi.SetTdlibParameters(
@@ -351,6 +387,9 @@ class TelegramRepository(
             scope.launch {
                 runCatching { ensureFoldersScanned() }
                     .onFailure { Diagnostics.log("folders", "scan failed: ${it.message}") }
+                // Trash retention + offline copies, once the index is fresh.
+                runCatching { purgeExpiredTrash() }
+                runCatching { syncOfflineFiles() }
             }
         } catch (e: Exception) {
             Diagnostics.log("auth", "post-login setup failed: ${e.message}")
@@ -511,23 +550,37 @@ class TelegramRepository(
                 updatesJob = null
                 client = null
             }
+            // Only the active slot is wiped; other accounts keep their
+            // sessions, credentials and local rows.
+            val slotId = _activeSlot.value
+            val accountId = accountStamp()
             withContext(Dispatchers.IO) {
-                File(context.filesDir, "tdlib").deleteRecursively()
-                File(context.filesDir, "tdlib-files").deleteRecursively()
-                File(context.filesDir, "downloads").deleteRecursively()
-                File(context.filesDir, "thumbnails").deleteRecursively()
+                File(context.filesDir, Phase3Logic.accountDirName(slotId))
+                    .deleteRecursively()
+                File(context.filesDir, Phase3Logic.accountFilesDirName(slotId))
+                    .deleteRecursively()
+                if (slotId == AccountStore.MAIN_SLOT) {
+                    File(context.filesDir, "tdlib").deleteRecursively()
+                    File(context.filesDir, "tdlib-files").deleteRecursively()
+                }
                 File(context.cacheDir, "uploads").deleteRecursively()
                 File(context.cacheDir, "backup").deleteRecursively()
             }
             runCatching {
-                dao.clearFiles(); dao.clearFolders()
-                // Backup state belongs to the old account/session.
-                dao.clearBackupItems(); dao.clearBackupFolders(); dao.clearBackupParts()
+                if (accountId != AccountLogic.PLACEHOLDER) {
+                    dao.deleteFilesForAccount(accountId)
+                    dao.deleteFoldersForAccount(accountId)
+                    dao.deleteFilePartsForAccount(accountId)
+                    dao.deleteBackupItemsForAccount(accountId)
+                    dao.deleteBackupFoldersForAccount(accountId)
+                    dao.deleteBackupPartsForAccount(accountId)
+                }
+                dao.deleteAccount(slotId)
             }
             foldersLoaded = false
             foldersScanned = false
             secretStore.clearAll()
-            AccountScope.clear(context)
+            _me.value = null
             credentials = null
             _authState.value = AuthState.Starting
             _lastUpload.value = null
@@ -557,35 +610,95 @@ class TelegramRepository(
     fun accountStamp(): String = AccountLogic.stamp(_me.value?.userId ?: 0)
 
     /**
-     * Single-account safety until Phase 3 multi-account: if a different
-     * Telegram account logs in, clear the previous account's local
-     * index/backup state first, so its dedup/folder state can never be
-     * used for the new account. Telegram-side files are untouched; the
-     * new account restores from its own Registry.
+     * Phase 3 multi-account: rows are separated by accountId, so a
+     * different account logging in no longer clears anything. We adopt
+     * placeholder rows (stamped before the user id was known), record
+     * the account in the accounts table, and — if this slot previously
+     * held a *different* user (logout + login as someone else in the
+     * same slot) — drop the slot's stored registry/test ids, which
+     * belong to the old user. Telegram files are never touched.
      */
     private suspend fun handleAccountScope(userId: Long) {
         val current = userId.toString()
-        when (AccountLogic.decide(AccountScope.storedAccountId(context), current)) {
-            AccountLogic.SwitchDecision.FirstRun ->
-                AccountScope.setCurrentAccountId(context, current)
-            AccountLogic.SwitchDecision.SameAccount -> Unit
-            AccountLogic.SwitchDecision.DifferentAccount -> {
+        val slotId = _activeSlot.value
+        runCatching {
+            val known = dao.accounts().firstOrNull { it.slotId == slotId }
+            if (known != null && known.userId.isNotBlank() && known.userId != current) {
                 Diagnostics.log(
                     "auth",
-                    "different account logged in; clearing previous local " +
-                        "index/backup state (Telegram files untouched)",
+                    "slot $slotId changed user; clearing its registry/test ids",
                 )
-                runCatching {
-                    dao.clearFiles(); dao.clearFolders()
-                    dao.clearBackupItems(); dao.clearBackupFolders()
-                    dao.clearBackupParts()
-                }
                 secretStore.clearAccountScopedIds()
                 foldersLoaded = false
                 foldersScanned = false
-                AccountScope.setCurrentAccountId(context, current)
             }
+            dao.adoptPlaceholderFolders(current)
+            dao.adoptPlaceholderFiles(current)
+            dao.adoptPlaceholderFileParts(current)
+            dao.adoptPlaceholderBackupItems(current)
+            dao.adoptPlaceholderBackupFolders(current)
+            dao.adoptPlaceholderBackupParts(current)
+            dao.upsertAccount(
+                AccountEntity(
+                    slotId = slotId,
+                    userId = current,
+                    displayName = _me.value?.displayName ?: known?.displayName ?: "",
+                    addedAtMs = known?.addedAtMs?.takeIf { it > 0 }
+                        ?: System.currentTimeMillis(),
+                    backupTarget = AccountStore.backupTargetSlot(context) == slotId,
+                ),
+            )
+        }.onFailure {
+            Diagnostics.log("auth", "account scope setup failed: ${it.message}")
         }
+        AccountScope.setCurrentAccountId(context, current)
+        AccountStore.ensureSlotKnown(context, slotId)
+    }
+
+    /**
+     * Switches the running client to another account slot: closes the
+     * current TDLib client (session stays on disk in its own directory),
+     * then starts a fresh client with the slot's credentials/directory.
+     * Returns false when a transfer/backup owns the client right now.
+     */
+    suspend fun switchAccount(slotId: String, creds: ApiCredentials): Boolean {
+        if (slotId == _activeSlot.value && client != null) return true
+        if (isTransferBusy() || isBackupTransferActive()) {
+            _fatalError.value =
+                "Wait for the current upload/backup to finish, then switch account."
+            return false
+        }
+        closeClient()
+        AccountStore.setActiveSlot(context, slotId)
+        _activeSlot.value = slotId
+        secretStore = SecretStore(context, slotId)
+        _authState.value = AuthState.Starting
+        start(creds, slotId)
+        return true
+    }
+
+    /** Closes the TDLib client without logging out (session persists). */
+    suspend fun closeClient() {
+        watchdogJob?.cancel()
+        retryJob?.cancel()
+        uploadGeneration++
+        synchronized(uploadQueueLock) {
+            uploadQueue.clear()
+            queueProcessing = false
+        }
+        synchronized(channelOpQueue) { channelOpQueue.clear() }
+        val c = client ?: return
+        runCatching { c.send(TdApi.Close()) }
+        withTimeoutOrNull(5_000) { _authState.first { it == AuthState.Closed } }
+        updatesJob?.cancel()
+        updatesJob = null
+        client = null
+        _me.value = null
+        _testChat.value = null
+        foldersLoaded = false
+        foldersScanned = false
+        _connection.value = "Not connected"
+        readyHandled = false
     }
 
     // ---- Test channel ----
@@ -1680,7 +1793,7 @@ class TelegramRepository(
      */
     private suspend fun ensureFolderKnown(chatId: Long) {
         runCatching {
-            if (dao.folders().any { it.chatId == chatId }) return
+            if (dao.foldersForAccount(accountStamp()).any { it.chatId == chatId }) return
             val title = runCatching {
                 requireClient().send(TdApi.GetChat(chatId)).title
             }.getOrNull()?.takeIf { it.isNotBlank() } ?: "Recovered folder"
@@ -1848,7 +1961,7 @@ class TelegramRepository(
         foldersMutex.withLock {
             if (foldersScanned) return
             var allOk = true
-            dao.folders().forEach { folder ->
+            dao.foldersForAccount(accountStamp()).forEach { folder ->
                 runCatching { scanFolder(folder.chatId) }
                     .onFailure {
                         allOk = false
@@ -1876,7 +1989,7 @@ class TelegramRepository(
     suspend fun ensureFolder(name: String): FolderEntity {
         ensureFoldersLoaded()
         return folderCreateMutex.withLock {
-            val existing = dao.folders().firstOrNull { it.name.equals(name, ignoreCase = true) }
+            val existing = dao.foldersForAccount(accountStamp()).firstOrNull { it.name.equals(name, ignoreCase = true) }
             if (existing != null) {
                 val chat = runCatching { requireClient().send(TdApi.GetChat(existing.chatId)) }
                 val missing = chat.exceptionOrNull()?.message
@@ -1903,18 +2016,31 @@ class TelegramRepository(
         val registryChatId = ensureRegistryChat()
         val fromRegistry = loadRegistryFolders(registryChatId)
         if (fromRegistry != null) {
+            val existingByChat = dao.foldersForAccount(accountStamp())
+                .associateBy { it.chatId }
             fromRegistry.forEach { f ->
-                dao.upsertFolder(FolderEntity(f.chatId, f.name, f.createdAtEpochSeconds, accountStamp()))
+                // Preserve local-only folder state (cover/offline/shared)
+                // across registry syncs.
+                val prev = existingByChat[f.chatId]
+                dao.upsertFolder(
+                    FolderEntity(
+                        f.chatId, f.name, f.createdAtEpochSeconds, accountStamp(),
+                        coverMessageId = prev?.coverMessageId ?: 0,
+                        coverThumbPath = prev?.coverThumbPath,
+                        offline = prev?.offline ?: false,
+                        shared = prev?.shared ?: false,
+                    ),
+                )
             }
             Diagnostics.log("folders", "registry loaded: ${fromRegistry.size} folder(s)")
         }
         // Adopt the Phase 0 test channel as a folder so its files show up.
         val testChatId = secretStore.testChatId
-        if (testChatId != 0L && dao.folders().none { it.chatId == testChatId }) {
+        if (testChatId != 0L && dao.foldersForAccount(accountStamp()).none { it.chatId == testChatId }) {
             dao.upsertFolder(FolderEntity(testChatId, "Phase0 Test", 0, accountStamp()))
             persistRegistryFromDb()
         }
-        var folders = dao.folders()
+        var folders = dao.foldersForAccount(accountStamp())
         if (folders.isEmpty()) {
             val created = createFolderInternal("My Files")
             folders = listOf(created)
@@ -2049,7 +2175,7 @@ class TelegramRepository(
         // stale snapshots over each other.
         registryMutex.withLock {
             val registryChatId = ensureRegistryChat()
-            val folders = dao.folders().map {
+            val folders = dao.foldersForAccount(accountStamp()).map {
                 FolderInfo(it.chatId, it.name, it.createdAtEpochSeconds)
             }
             saveRegistry(folders, registryChatId)
@@ -2063,7 +2189,7 @@ class TelegramRepository(
         // Idempotent: a retry after a partial failure (channel made,
         // registry persist failed, app killed) must reuse the folder,
         // never create a second channel with the same name.
-        dao.folders().firstOrNull { it.name.equals(name, ignoreCase = true) }
+        dao.foldersForAccount(accountStamp()).firstOrNull { it.name.equals(name, ignoreCase = true) }
             ?.let { existing ->
                 runCatching { persistRegistryFromDb() }
                 return existing
@@ -2213,7 +2339,7 @@ class TelegramRepository(
                         channelOpQueue.firstOrNull()
                     } ?: break
                     val label = if (op.delete) {
-                        val name = dao.folders()
+                        val name = dao.foldersForAccount(accountStamp())
                             .firstOrNull { it.chatId == op.chatId }?.name
                         if (name != null) "Deleting folder '$name'" else "Deleting folder"
                     } else {
@@ -2294,9 +2420,16 @@ class TelegramRepository(
                         waitWithCountdown("Renaming folder to '$clean'", flood)
                     }
                 }
-                val existing = dao.folders().firstOrNull { it.chatId == chatId }
+                val existing = dao.foldersForAccount(accountStamp()).firstOrNull { it.chatId == chatId }
                 dao.upsertFolder(
-                    FolderEntity(chatId, clean, existing?.createdAtEpochSeconds ?: 0, accountStamp()),
+                    FolderEntity(
+                        chatId, clean, existing?.createdAtEpochSeconds ?: 0,
+                        accountStamp(),
+                        coverMessageId = existing?.coverMessageId ?: 0,
+                        coverThumbPath = existing?.coverThumbPath,
+                        offline = existing?.offline ?: false,
+                        shared = existing?.shared ?: false,
+                    ),
                 )
                 // Auto Backup mapping must follow, or the next run would
                 // recreate a folder under the old name.
@@ -2362,6 +2495,11 @@ class TelegramRepository(
         val existingByMessage = existing.associateBy { it.messageId }
         val existingByHash = existing.filter { it.sha256.isNotBlank() }
             .associateBy { it.sha256 }
+        // A trashed file must stay trashed across rescans — including a
+        // duplicate message with the same hash, which would otherwise
+        // resurrect it in the Gallery.
+        val trashedByHash = existing.filter { it.trashedAtMs > 0 && it.sha256.isNotBlank() }
+            .associate { it.sha256 to it.trashedAtMs }
         val found = mutableListOf<FileEntity>()
         // Part messages: caption metadata + message + its media file id
         // and thumbnail id (parts are documents, but stay type-agnostic).
@@ -2411,6 +2549,9 @@ class TelegramRepository(
                         relativePath = captionMeta?.relativePath
                             ?: prev?.relativePath ?: "",
                         accountId = accountStamp(),
+                        trashedAtMs = prev?.trashedAtMs?.takeIf { it > 0 }
+                            ?: trashedByHash[captionMeta?.sha256 ?: ""] ?: 0,
+                        offline = prev?.offline ?: false,
                     ),
                 )
             }
@@ -2454,6 +2595,9 @@ class TelegramRepository(
                     partCount = totalParts,
                     partsPresent = byIndex.size,
                     accountId = accountStamp(),
+                    trashedAtMs = prev?.trashedAtMs?.takeIf { it > 0 }
+                        ?: trashedByHash[groupSha] ?: 0,
+                    offline = prev?.offline ?: false,
                 ),
             )
             byIndex.values.forEach { part ->
@@ -2914,9 +3058,305 @@ class TelegramRepository(
         runCatching { dao.setLocalPath(entity.chatId, entity.messageId, path) }
     }
 
+
+    // ---- Phase 3: Trash, offline, covers, Restore All, share ----
+
+    /** Moves files to Trash (Telegram messages stay for 30 days). */
+    suspend fun trashFiles(entities: List<FileEntity>) {
+        val now = System.currentTimeMillis()
+        for (entity in entities) {
+            dao.setTrashedAt(entity.accountId, entity.chatId, entity.messageId, now)
+            // Tombstone now, so Auto Backup does not re-upload a file
+            // sitting in Trash; restoring does not clear the tombstone
+            // (the file is back in the index, dedup covers it).
+            if (entity.sha256.isNotBlank()) {
+                dao.markBackupDeletedByHash(entity.sha256, entity.chatId)
+            }
+        }
+        Diagnostics.log("trash", "moved ${entities.size} file(s) to Trash")
+    }
+
+    suspend fun restoreFromTrash(entities: List<FileEntity>) {
+        for (entity in entities) {
+            dao.setTrashedAt(entity.accountId, entity.chatId, entity.messageId, 0)
+        }
+        Diagnostics.log("trash", "restored ${entities.size} file(s) from Trash")
+    }
+
+    /** Permanently deletes Trash items past the 30-day retention. */
+    suspend fun purgeExpiredTrash(): Int {
+        val now = System.currentTimeMillis()
+        val expired = dao.trashFilesForAccount(accountStamp())
+            .filter { Phase3Logic.trashExpired(it.trashedAtMs, now) }
+        if (expired.isEmpty()) return 0
+        val deleted = runCatching { deleteFiles(expired) }.getOrDefault(0)
+        Diagnostics.log("trash", "purged $deleted expired Trash file(s)")
+        return deleted
+    }
+
+    suspend fun setFileOffline(entity: FileEntity, offline: Boolean) {
+        dao.setFileOffline(entity.accountId, entity.chatId, entity.messageId, offline)
+        if (offline) {
+            downloadToLocal(entity)
+        } else {
+            // Free the local copy; the Telegram copy stays.
+            entity.localPath?.let { path ->
+                withContext(Dispatchers.IO) { runCatching { File(path).delete() } }
+            }
+            dao.setLocalPath(entity.chatId, entity.messageId, "")
+        }
+    }
+
+    suspend fun setFolderOffline(folder: FolderEntity, offline: Boolean) {
+        dao.setFolderOffline(folder.accountId, folder.chatId, offline)
+        val files = dao.filesInFolder(folder.chatId).filter { it.trashedAtMs == 0L }
+        for (file in files) {
+            dao.setFileOffline(file.accountId, file.chatId, file.messageId, offline)
+            if (offline) {
+                _restoreProgress.value =
+                    "Making '${folder.name}' available offline: ${file.name}"
+                runCatching { downloadToLocal(file) }
+            }
+        }
+        _restoreProgress.value = null
+    }
+
+    /** Downloads every offline-marked file that has no local copy yet. */
+    suspend fun syncOfflineFiles() {
+        val folders = dao.foldersForAccount(accountStamp())
+        for (folder in folders) {
+            val files = dao.filesInFolder(folder.chatId)
+                .filter { it.trashedAtMs == 0L && (it.offline || folder.offline) }
+            for (file in files) {
+                val local = file.localPath?.let { File(it) }
+                if (local == null || !local.exists() || local.length() == 0L) {
+                    runCatching { downloadToLocal(file) }
+                }
+            }
+        }
+    }
+
+    /**
+     * Restore All: rebuild the folder list from the Registry and rescan
+     * every folder into the index, reporting progress. With
+     * [downloadAll], also download every file to this phone (caller
+     * warns about space first).
+     */
+    suspend fun restoreAll(downloadAll: Boolean) {
+        try {
+            _restoreProgress.value = "Reading your folder list from Telegram…"
+            foldersLoaded = false
+            foldersScanned = false
+            ensureFoldersLoaded()
+            val folders = dao.foldersForAccount(accountStamp())
+            folders.forEachIndexed { index, folder ->
+                _restoreProgress.value =
+                    "Restoring ${folder.name} (${index + 1}/${folders.size})…"
+                runCatching { scanFolder(folder.chatId) }
+                    .onFailure {
+                        Diagnostics.log(
+                            "restore", "scan ${folder.name} failed: ${it.message}",
+                        )
+                    }
+            }
+            foldersScanned = true
+            if (downloadAll) {
+                val all = folders.flatMap { dao.filesInFolder(it.chatId) }
+                    .filter { it.trashedAtMs == 0L }
+                all.forEachIndexed { index, file ->
+                    _restoreProgress.value =
+                        "Downloading ${file.name} (${index + 1}/${all.size})…"
+                    runCatching { downloadToLocal(file) }
+                }
+            }
+            _restoreProgress.value = "Restore complete."
+            delay(3_000)
+        } catch (e: Exception) {
+            _restoreProgress.value = "Restore failed: ${e.message}"
+            delay(5_000)
+        } finally {
+            _restoreProgress.value = null
+        }
+    }
+
+    /** Contacts matching [query] (empty query lists recent contacts). */
+    suspend fun searchContacts(query: String): List<ShareTarget> {
+        val client = requireClient()
+        val users = client.send(TdApi.SearchContacts(query.trim(), 50))
+        return users.userIds.toList().mapNotNull { userId ->
+            val user = runCatching { client.send(TdApi.GetUser(userId)) }.getOrNull()
+                ?: return@mapNotNull null
+            if (user.type !is TdApi.UserTypeRegular) return@mapNotNull null
+            ShareTarget(
+                userId = user.id,
+                displayName = listOf(user.firstName, user.lastName)
+                    .filter { it.isNotBlank() }.joinToString(" ")
+                    .ifBlank { "Telegram user" },
+                username = user.usernames?.activeUsernames?.firstOrNull() ?: "",
+            )
+        }
+    }
+
+    private suspend fun privateChatIdForUser(userId: Long): Long =
+        requireClient().send(TdApi.CreatePrivateChat(userId, false)).id
+
+    /**
+     * Shares files into a friend's Telegram chat as copies (caption
+     * metadata kept, so their TeleVault indexes them correctly).
+     * Split files send every part in order.
+     */
+    suspend fun shareFilesToUser(entities: List<FileEntity>, userId: Long): Int {
+        val client = requireClient()
+        val targetChatId = privateChatIdForUser(userId)
+        var sent = 0
+        for ((chatId, group) in entities.groupBy { it.chatId }) {
+            val messageIds = ArrayList<Long>()
+            for (entity in group) {
+                if (entity.partCount > 1) {
+                    val parts = dao.fileParts(chatId, entity.sha256)
+                        .sortedBy { it.partIndex }
+                    if (parts.isNotEmpty()) {
+                        messageIds += parts.map { it.messageId }
+                    } else {
+                        messageIds += entity.messageId
+                    }
+                } else {
+                    messageIds += entity.messageId
+                }
+            }
+            for (chunk in messageIds.distinct().chunked(100)) {
+                client.send(
+                    TdApi.ForwardMessages(
+                        targetChatId, null, chatId, chunk.toLongArray(),
+                        null, true, false,
+                    ),
+                )
+            }
+            sent += group.size
+        }
+        Diagnostics.log("share", "shared $sent file(s) to user $userId")
+        return sent
+    }
+
+    /** Creates (or returns) an invite link for a folder channel. */
+    suspend fun folderInviteLink(folder: FolderEntity): String {
+        val client = requireClient()
+        val existing = runCatching {
+            client.send(
+                TdApi.GetChatInviteLinks(
+                    folder.chatId, _me.value?.userId ?: 0, false, 0, "", 10,
+                ),
+            )
+        }.getOrNull()
+        existing?.inviteLinks?.firstOrNull { !it.isRevoked }?.let {
+            dao.setFolderShared(folder.accountId, folder.chatId, true)
+            return it.inviteLink
+        }
+        val created = client.send(
+            TdApi.CreateChatInviteLink(
+                folder.chatId, "TeleVault share", 0, 0, false,
+            ),
+        )
+        dao.setFolderShared(folder.accountId, folder.chatId, true)
+        return created.inviteLink
+    }
+
+    suspend fun revokeFolderInvite(folder: FolderEntity, link: String): Boolean {
+        val result = runCatching {
+            requireClient().send(TdApi.RevokeChatInviteLink(folder.chatId, link))
+        }
+        if (result.isSuccess) {
+            dao.setFolderShared(folder.accountId, folder.chatId, false)
+        }
+        return result.isSuccess
+    }
+
+    private suspend fun supergroupIdOf(chatId: Long): Long {
+        val chat = requireClient().send(TdApi.GetChat(chatId))
+        val type = chat.type as? TdApi.ChatTypeSupergroup
+            ?: throw IllegalStateException("Folder is not a channel")
+        return type.supergroupId
+    }
+
+    suspend fun listFolderMembers(folder: FolderEntity): List<FolderMember> {
+        val client = requireClient()
+        val members = client.send(
+            TdApi.GetSupergroupMembers(
+                supergroupIdOf(folder.chatId),
+                TdApi.SupergroupMembersFilterRecent(), 0, 100,
+            ),
+        )
+        return members.members.mapNotNull { member ->
+            val userId = (member.memberId as? TdApi.MessageSenderUser)?.userId
+                ?: return@mapNotNull null
+            val user = runCatching { client.send(TdApi.GetUser(userId)) }.getOrNull()
+            FolderMember(
+                userId = userId,
+                displayName = user?.let {
+                    listOf(it.firstName, it.lastName)
+                        .filter { part -> part.isNotBlank() }.joinToString(" ")
+                }?.ifBlank { "Telegram user" } ?: "Telegram user",
+                role = when (member.status) {
+                    is TdApi.ChatMemberStatusCreator -> "Owner"
+                    is TdApi.ChatMemberStatusAdministrator -> "Can upload"
+                    else -> "View only"
+                },
+            )
+        }
+    }
+
+    /**
+     * Adds a friend to a folder channel. View-only = plain subscriber;
+     * can-upload = administrator limited to posting (no delete/invite/
+     * manage rights).
+     */
+    suspend fun addFolderMember(folder: FolderEntity, userId: Long, canPost: Boolean) {
+        val client = requireClient()
+        client.send(TdApi.AddChatMember(folder.chatId, userId, 0))
+        if (canPost) {
+            val rights = TdApi.ChatAdministratorRights(
+                false, false, true, false, false, false, false, false,
+                false, false, false, false, false, false, false, false,
+                false, false,
+            )
+            client.send(
+                TdApi.SetChatMemberStatus(
+                    folder.chatId,
+                    TdApi.MessageSenderUser(userId),
+                    TdApi.ChatMemberStatusAdministrator(true, rights),
+                ),
+            )
+        }
+        dao.setFolderShared(folder.accountId, folder.chatId, true)
+        Diagnostics.log("share", "added member $userId to folder '${folder.name}'")
+    }
+
+    /** Removes a friend's access to a folder channel (ban + unban). */
+    suspend fun removeFolderMember(folder: FolderEntity, userId: Long) {
+        val client = requireClient()
+        client.send(
+            TdApi.SetChatMemberStatus(
+                folder.chatId,
+                TdApi.MessageSenderUser(userId),
+                TdApi.ChatMemberStatusBanned(0),
+            ),
+        )
+        // Unban so they could be re-added later; access is already cut.
+        runCatching {
+            client.send(
+                TdApi.SetChatMemberStatus(
+                    folder.chatId,
+                    TdApi.MessageSenderUser(userId),
+                    TdApi.ChatMemberStatusLeft(),
+                ),
+            )
+        }
+        Diagnostics.log("share", "removed member $userId from folder '${folder.name}'")
+    }
+
     companion object {
         const val TEST_CHANNEL_TITLE = "TeleVault: Phase0 Test"
-        const val APP_VERSION = "0.2.3-phase2"
+        const val APP_VERSION = "0.3.0-phase3"
         const val SEND_TIMEOUT_MS = 300_000L
         const val BUSY_WAIT_TIMEOUT_MS = 30 * 60_000L
         const val DOWNLOAD_STALL_MS = 90_000L

@@ -17,6 +17,9 @@ import app.televault.core.BackupSchedule
 import app.televault.core.Diagnostics
 import app.televault.core.FileMeta
 import app.televault.core.Hashing
+import app.televault.data.AccountInfo
+import app.televault.data.AccountScope
+import app.televault.data.AccountStore
 import app.televault.data.ApiCredentials
 import app.televault.data.BackupCounts
 import app.televault.data.BackupSettings
@@ -35,7 +38,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -45,7 +51,8 @@ import java.io.File
 typealias ApiSource = app.televault.data.ApiSource
 
 class AppViewModel(app: Application) : AndroidViewModel(app) {
-    private val secretStore = SecretStore(app)
+    // Credentials of the active account slot; swapped on account switch.
+    private var secretStore = SecretStore(app, AccountStore.activeSlot(app))
     private val db = IndexDb.get(app)
 
     // Shared with the Auto Backup worker: one TDLib client per process.
@@ -71,14 +78,42 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     // Null until Room first emits: the UI must say "Loading…", never
     // "No videos yet", while the index is still being read after a
     // process restart (that flash looked like lost files).
-    val folders: StateFlow<List<FolderEntity>?> = db.dao().foldersFlow()
-        .stateIn(viewModelScope, SharingStarted.Eagerly, null)
-    val files: StateFlow<List<FileEntity>?> = db.dao().filesFlow()
+    /**
+     * Telegram user id whose rows the UI shows. Starts from the stored
+     * account (offline index visible immediately), then follows login.
+     */
+    private val _accountStamp = MutableStateFlow(
+        AccountScope.storedAccountId(app) ?: "default",
+    )
+    val accountStamp: StateFlow<String> = _accountStamp.asStateFlow()
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    val folders: StateFlow<List<FolderEntity>?> = _accountStamp
+        .flatMapLatest { db.dao().foldersFlowForAccount(it) }
         .stateIn(viewModelScope, SharingStarted.Eagerly, null)
 
+    @OptIn(ExperimentalCoroutinesApi::class)
+    val files: StateFlow<List<FileEntity>?> = _accountStamp
+        .flatMapLatest { db.dao().filesFlowForAccount(it) }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, null)
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    val trashFiles: StateFlow<List<FileEntity>> = _accountStamp
+        .flatMapLatest { db.dao().trashFlowForAccount(it) }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
     init {
-        Diagnostics.log("app", "TeleVault Phase 2 started (api source=${_apiSource.value})")
-        resolveCredentials().first?.let { repository.start(it) }
+        Diagnostics.log("app", "TeleVault Phase 3 started (api source=${_apiSource.value})")
+        viewModelScope.launch {
+            repository.me.collect { me ->
+                if (me != null && me.userId > 0) {
+                    _accountStamp.value = me.userId.toString()
+                }
+            }
+        }
+        resolveCredentials().first?.let {
+            repository.start(it, AccountStore.activeSlot(app))
+        }
     }
 
     fun saveCredentials(apiIdText: String, apiHashText: String) {
@@ -192,7 +227,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                             "picked '${meta.name}' size=${meta.sizeBytes} sha256=${meta.sha256.take(16)}…",
                         )
                         if (!seenHashes.add(meta.sha256) ||
-                            db.dao().countByHash(meta.sha256) > 0
+                            db.dao().countByHashForAccount(repository.accountStamp(), meta.sha256) > 0
                         ) {
                             duplicateCount++
                             file.delete()
@@ -343,7 +378,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     }
                     val (file, meta) = prepared
                     if (!seenHashes.add(meta.sha256) ||
-                        db.dao().countByHash(meta.sha256) > 0
+                        db.dao().countByHashForAccount(repository.accountStamp(), meta.sha256) > 0
                     ) {
                         duplicates++
                         withContext(Dispatchers.IO) { file.delete() }
@@ -437,7 +472,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     }
                     val (file, meta) = prepared
                     if (!seenHashes.add(meta.sha256) ||
-                        db.dao().countByHash(meta.sha256) > 0
+                        db.dao().countByHashForAccount(repository.accountStamp(), meta.sha256) > 0
                     ) {
                         duplicates++
                         withContext(Dispatchers.IO) { file.delete() }
@@ -466,8 +501,34 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** Gallery delete (permanent; no Trash until Phase 3). */
-    fun deleteFiles(entities: List<FileEntity>) {
+    /** Gallery delete goes to Trash (30 days), not permanent. */
+    fun deleteFiles(entities: List<FileEntity>) = trashFiles(entities)
+
+    fun trashFiles(entities: List<FileEntity>) {
+        if (entities.isEmpty()) return
+        viewModelScope.launch {
+            runCatching { repository.trashFiles(entities) }
+                .onSuccess {
+                    _notice.value =
+                        "${entities.size} file(s) moved to Trash (kept 30 days)."
+                }
+                .onFailure {
+                    Diagnostics.log("trash", "trash failed: ${it.message}")
+                    _notice.value = "Could not move to Trash: ${it.message}"
+                }
+        }
+    }
+
+    fun restoreFromTrash(entities: List<FileEntity>) {
+        if (entities.isEmpty()) return
+        viewModelScope.launch {
+            runCatching { repository.restoreFromTrash(entities) }
+                .onSuccess { _notice.value = "${entities.size} file(s) restored." }
+                .onFailure { _notice.value = "Restore failed: ${it.message}" }
+        }
+    }
+
+    fun deletePermanently(entities: List<FileEntity>) {
         if (entities.isEmpty()) return
         viewModelScope.launch {
             runCatching { repository.deleteFiles(entities) }
@@ -475,10 +536,16 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     _notice.value = "$count file(s) deleted permanently."
                 }
                 .onFailure {
-                    Diagnostics.log("gallery", "delete failed: ${it.message}")
+                    Diagnostics.log("trash", "permanent delete failed: ${it.message}")
                     _notice.value = "Delete failed: ${it.message}"
                 }
         }
+    }
+
+    fun emptyTrash() {
+        val current = trashFiles.value
+        if (current.isEmpty()) return
+        deletePermanently(current)
     }
 
     fun renameFile(entity: FileEntity, newName: String) {
@@ -663,7 +730,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private val backupSettingsStore = BackupSettingsStore.get(app)
     val backupSettings: StateFlow<BackupSettings> = backupSettingsStore.settings
     val backupProgress: StateFlow<BackupProgressState> = BackupProgress.state
-    val backupCounts: StateFlow<BackupCounts> = db.dao().backupCountsFlow()
+    @OptIn(ExperimentalCoroutinesApi::class)
+    val backupCounts: StateFlow<BackupCounts> = combine(
+        db.dao().accountsFlow(), _accountStamp,
+    ) { accounts, stamp ->
+        val targetSlot = AccountStore.backupTargetSlot(getApplication())
+        accounts.firstOrNull { it.slotId == targetSlot }?.userId
+            ?.takeIf { it.isNotBlank() } ?: stamp
+    }.flatMapLatest { db.dao().backupCountsFlowForAccount(it) }
         .stateIn(viewModelScope, SharingStarted.Eagerly, BackupCounts())
 
     fun refreshBackupSettings() {
@@ -832,4 +906,322 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         TransferPhase.Verifying, TransferPhase.Preparing -> true
         else -> false
     }
+    // ---- Phase 3: accounts, share, offline, covers, Restore All ----
+
+    val accounts: StateFlow<List<AccountInfo>> = combine(
+        db.dao().accountsFlow(), repository.activeSlot, repository.me,
+    ) { rows, activeSlot, me ->
+        val context = getApplication<Application>()
+        val targetSlot = AccountStore.backupTargetSlot(context)
+        val slots = (AccountStore.knownSlots(context) + rows.map { it.slotId })
+            .distinct().sorted()
+        slots.map { slotId ->
+            val row = rows.firstOrNull { it.slotId == slotId }
+            AccountInfo(
+                slotId = slotId,
+                userId = row?.userId ?: "",
+                displayName = when {
+                    slotId == activeSlot && me != null -> me.displayName
+                    !row?.displayName.isNullOrBlank() -> row!!.displayName
+                    slotId == AccountStore.MAIN_SLOT -> "Main account"
+                    else -> "Account ${slotId.removePrefix("slot")}"
+                },
+                isActive = slotId == activeSlot,
+                isBackupTarget = slotId == targetSlot,
+                hasCredentials = CredentialResolver.resolve(
+                    SecretStore(context, slotId),
+                ).first != null,
+            )
+        }
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    val restoreProgress: StateFlow<String?> get() = repository.restoreProgress
+
+    private fun credentialsForSlot(slotId: String): ApiCredentials? =
+        CredentialResolver.resolve(SecretStore(getApplication(), slotId)).first
+
+    /** Adds an account with its own api_id/api_hash and switches to it for login. */
+    fun addAccount(apiId: String, apiHash: String) {
+        val error = ApiCredentials.validate(apiId, apiHash)
+        if (error != null) {
+            _notice.value = error
+            return
+        }
+        val context = getApplication<Application>()
+        val slotId = AccountStore.createSlot(context)
+        val credentials = ApiCredentials.parse(apiId, apiHash)
+        SecretStore(context, slotId).apply {
+            saveCredentials(credentials)
+            useOwnApi = true
+        }
+        viewModelScope.launch {
+            runCatching {
+                db.dao().upsertAccount(
+                    app.televault.data.AccountEntity(
+                        slotId = slotId,
+                        addedAtMs = System.currentTimeMillis(),
+                    ),
+                )
+            }
+            switchAccount(slotId)
+        }
+    }
+
+    fun switchAccount(slotId: String) {
+        val credentials = credentialsForSlot(slotId)
+        if (credentials == null) {
+            _notice.value = "That account has no API keys saved."
+            return
+        }
+        viewModelScope.launch {
+            val ok = runCatching { repository.switchAccount(slotId, credentials) }
+                .getOrDefault(false)
+            if (ok) {
+                secretStore = SecretStore(getApplication(), slotId)
+                _apiSource.value = ApiSource.Own
+                _hasCredentials.value = true
+                // Until login completes, show that account's saved index.
+                val row = runCatching {
+                    db.dao().accounts().firstOrNull { it.slotId == slotId }
+                }.getOrNull()
+                _accountStamp.value = row?.userId?.takeIf { it.isNotBlank() }
+                    ?: "default"
+                _notice.value = "Switched account."
+            } else {
+                _notice.value = "Could not switch account right now."
+            }
+        }
+    }
+
+    /**
+     * Removes an account from this phone: local session, credentials and
+     * index rows go; files on Telegram stay. The main account cannot be
+     * removed (use Reset setup for that).
+     */
+    fun removeAccount(slotId: String) {
+        val context = getApplication<Application>()
+        if (slotId == AccountStore.MAIN_SLOT) {
+            _notice.value = "The main account cannot be removed here."
+            return
+        }
+        viewModelScope.launch {
+            if (repository.activeSlot.value == slotId) {
+                val mainCreds = credentialsForSlot(AccountStore.MAIN_SLOT)
+                if (mainCreds != null) {
+                    repository.switchAccount(AccountStore.MAIN_SLOT, mainCreds)
+                    secretStore = SecretStore(context, AccountStore.MAIN_SLOT)
+                } else {
+                    repository.closeClient()
+                }
+            }
+            val row = runCatching {
+                db.dao().accounts().firstOrNull { it.slotId == slotId }
+            }.getOrNull()
+            withContext(Dispatchers.IO) {
+                File(
+                    context.filesDir,
+                    app.televault.core.Phase3Logic.accountDirName(slotId),
+                ).deleteRecursively()
+                File(
+                    context.filesDir,
+                    app.televault.core.Phase3Logic.accountFilesDirName(slotId),
+                ).deleteRecursively()
+            }
+            SecretStore(context, slotId).clearAll()
+            runCatching {
+                val userId = row?.userId ?: ""
+                if (userId.isNotBlank()) {
+                    db.dao().deleteFilesForAccount(userId)
+                    db.dao().deleteFoldersForAccount(userId)
+                    db.dao().deleteFilePartsForAccount(userId)
+                    db.dao().deleteBackupItemsForAccount(userId)
+                    db.dao().deleteBackupFoldersForAccount(userId)
+                    db.dao().deleteBackupPartsForAccount(userId)
+                }
+                db.dao().deleteAccount(slotId)
+            }
+            AccountStore.forgetSlot(context, slotId)
+            _notice.value =
+                "Account removed from this phone. Its Telegram files are untouched."
+        }
+    }
+
+    fun setBackupTarget(slotId: String) {
+        val context = getApplication<Application>()
+        AccountStore.setBackupTargetSlot(context, slotId)
+        viewModelScope.launch {
+            runCatching { db.dao().setBackupTarget(slotId) }
+            BackupScheduler.refresh(context)
+            _notice.value = "Auto Backup will upload into that account."
+        }
+    }
+
+    fun restoreAll(downloadAll: Boolean) {
+        viewModelScope.launch {
+            runCatching { repository.restoreAll(downloadAll) }
+                .onFailure { _notice.value = "Restore failed: ${it.message}" }
+        }
+    }
+
+    fun freeSpaceBytes(): Long = runCatching {
+        android.os.StatFs(
+            android.os.Environment.getExternalStorageDirectory().absolutePath,
+        ).availableBytes
+    }.getOrDefault(0L)
+
+    fun setFolderCover(folder: FolderEntity, file: FileEntity) {
+        viewModelScope.launch {
+            runCatching {
+                val thumb = ensureThumbnail(file)
+                db.dao().setFolderCover(
+                    folder.accountId, folder.chatId, file.messageId, thumb,
+                )
+            }.onSuccess { _notice.value = "Folder cover updated." }
+                .onFailure { _notice.value = "Cover failed: ${it.message}" }
+        }
+    }
+
+    fun clearFolderCover(folder: FolderEntity) {
+        viewModelScope.launch {
+            runCatching {
+                db.dao().setFolderCover(folder.accountId, folder.chatId, 0, null)
+            }
+        }
+    }
+
+    fun setFileOffline(file: FileEntity, offline: Boolean) {
+        viewModelScope.launch {
+            runCatching { repository.setFileOffline(file, offline) }
+                .onSuccess {
+                    _notice.value = if (offline) {
+                        "'${file.name}' is available offline."
+                    } else {
+                        "Offline copy of '${file.name}' removed."
+                    }
+                }
+                .onFailure { _notice.value = "Offline failed: ${it.message}" }
+        }
+    }
+
+    fun setFolderOffline(folder: FolderEntity, offline: Boolean) {
+        viewModelScope.launch {
+            runCatching { repository.setFolderOffline(folder, offline) }
+                .onSuccess {
+                    _notice.value = if (offline) {
+                        "'${folder.name}' is available offline."
+                    } else {
+                        "'${folder.name}' offline copy removed."
+                    }
+                }
+                .onFailure { _notice.value = "Offline failed: ${it.message}" }
+        }
+    }
+
+    suspend fun searchContacts(query: String): List<app.televault.td.ShareTarget> =
+        runCatching { repository.searchContacts(query) }.getOrDefault(emptyList())
+
+    fun shareFilesToUser(files: List<FileEntity>, userId: Long) {
+        if (files.isEmpty()) return
+        viewModelScope.launch {
+            runCatching { repository.shareFilesToUser(files, userId) }
+                .onSuccess { count -> _notice.value = "$count file(s) shared on Telegram." }
+                .onFailure { _notice.value = "Share failed: ${it.message}" }
+        }
+    }
+
+    suspend fun folderInviteLink(folder: FolderEntity): String? =
+        runCatching { repository.folderInviteLink(folder) }
+            .onFailure { _notice.value = "Invite link failed: ${it.message}" }
+            .getOrNull()
+
+    suspend fun revokeFolderInvite(folder: FolderEntity, link: String): Boolean =
+        repository.revokeFolderInvite(folder, link)
+
+    suspend fun listFolderMembers(
+        folder: FolderEntity,
+    ): List<app.televault.td.FolderMember> =
+        runCatching { repository.listFolderMembers(folder) }
+            .onFailure { _notice.value = "Members failed: ${it.message}" }
+            .getOrDefault(emptyList())
+
+    fun addFolderMember(folder: FolderEntity, userId: Long, canPost: Boolean) {
+        viewModelScope.launch {
+            runCatching { repository.addFolderMember(folder, userId, canPost) }
+                .onSuccess { _notice.value = "Member added to '${folder.name}'." }
+                .onFailure { _notice.value = "Add member failed: ${it.message}" }
+        }
+    }
+
+    fun removeFolderMember(folder: FolderEntity, userId: Long) {
+        viewModelScope.launch {
+            runCatching { repository.removeFolderMember(folder, userId) }
+                .onSuccess { _notice.value = "Access removed." }
+                .onFailure { _notice.value = "Remove failed: ${it.message}" }
+        }
+    }
+
+    /** Uploads local files chosen in the file manager into a folder. */
+    fun onLocalFilesPicked(files: List<File>, folderChatId: Long) {
+        if (files.isEmpty() || _preparing.value) return
+        if (BackupProgress.state.value.running || repository.isTransferBusy()) {
+            _notice.value = "Another upload is running. Wait for it to finish."
+            return
+        }
+        _preparing.value = true
+        viewModelScope.launch {
+            try {
+                val prepared = withContext(Dispatchers.IO) {
+                    files.mapNotNull { prepareLocalFile(it, "") }
+                }
+                if (prepared.isEmpty()) {
+                    _notice.value = "Those files could not be read."
+                    return@launch
+                }
+                val fresh = withContext(Dispatchers.IO) {
+                    prepared.filter { (_, meta) ->
+                        db.dao().countByHashForAccount(
+                            repository.accountStamp(), meta.sha256,
+                        ) == 0
+                    }
+                }
+                if (fresh.isEmpty()) {
+                    _notice.value = "Already in TeleVault — nothing to upload."
+                } else {
+                    repository.enqueueUploads(fresh, folderChatId)
+                    _notice.value = "Uploading ${fresh.size} file(s)…"
+                }
+            } finally {
+                _preparing.value = false
+            }
+        }
+    }
+
+    /** Downloads a TeleVault file into a local folder (file manager). */
+    fun downloadFileToFolder(file: FileEntity, dir: File) {
+        viewModelScope.launch {
+            val path = runCatching { ensureDownloaded(file) }.getOrNull()
+            if (path == null) {
+                _notice.value = "Download failed. Check connection and try again."
+                return@launch
+            }
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    dir.mkdirs()
+                    val existing = dir.list()?.toSet() ?: emptySet()
+                    val name = app.televault.core.Phase3Logic
+                        .uniqueName(existing, file.name)
+                    val dest = File(dir, name)
+                    File(path).inputStream().use { input ->
+                        dest.outputStream().use { output -> input.copyTo(output) }
+                    }
+                    dest
+                }
+            }
+            _notice.value = result.fold(
+                onSuccess = { "Saved to ${it.absolutePath}" },
+                onFailure = { "Save failed: ${it.message}" },
+            )
+        }
+    }
+
 }

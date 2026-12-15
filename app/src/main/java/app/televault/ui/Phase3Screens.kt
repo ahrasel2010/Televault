@@ -1,0 +1,1288 @@
+package app.televault.ui
+
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import app.televault.core.MediaKind
+import app.televault.core.Phase3Logic
+import app.televault.core.formatBytes
+import app.televault.core.mediaKindOf
+import app.televault.data.FileEntity
+import app.televault.data.FolderEntity
+import app.televault.td.FolderMember
+import app.televault.td.ShareTarget
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.time.DayOfWeek
+import java.time.LocalDate
+import java.time.YearMonth
+import java.time.ZoneId
+
+/**
+ * Phase 3 UI: search, dashboard, trash, multi-account, sharing and
+ * folder covers. Plain Material3 (premium styling is Phase 6).
+ * GalleryCell / FileDetailDialog live in Screens.kt (internal).
+ */
+
+private fun phase3FileKey(file: FileEntity) = "${file.chatId}:${file.messageId}"
+
+@Composable
+private fun StatRow(label: String, value: String) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        Text(label, modifier = Modifier.weight(1f))
+        Text(value)
+    }
+}
+
+@Composable
+private fun Phase3ConfirmDialog(
+    title: String,
+    text: String,
+    confirmLabel: String,
+    onDismiss: () -> Unit,
+    onConfirm: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(title) },
+        text = { Text(text) },
+        confirmButton = {
+            Button(onClick = onConfirm) { Text(confirmLabel) }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel") }
+        },
+    )
+}
+
+// ---------------------------------------------------------------------
+// 1. Search
+// ---------------------------------------------------------------------
+
+private enum class SearchDateRange(val label: String) {
+    AnyTime("Any time"),
+    Today("Today"),
+    ThisWeek("This week"),
+    ThisMonth("This month"),
+    ThisYear("This year"),
+}
+
+private enum class SearchSizeRange(val label: String) {
+    AnySize("Any size"),
+    Under1Mb("<1 MB"),
+    From1To100Mb("1-100 MB"),
+    Over100Mb(">100 MB"),
+}
+
+private fun searchDateFromEpochSeconds(range: SearchDateRange): Long {
+    val today = LocalDate.now()
+    val start = when (range) {
+        SearchDateRange.AnyTime -> return 0L
+        SearchDateRange.Today -> today
+        SearchDateRange.ThisWeek -> today.with(DayOfWeek.MONDAY)
+        SearchDateRange.ThisMonth -> today.withDayOfMonth(1)
+        SearchDateRange.ThisYear -> today.withDayOfYear(1)
+    }
+    return start.atStartOfDay(ZoneId.systemDefault()).toEpochSecond()
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun SearchScreen(viewModel: AppViewModel) {
+    val foldersState by viewModel.folders.collectAsState()
+    val filesState by viewModel.files.collectAsState()
+    // Null = index still loading; never show "no results" for that.
+    val indexLoading = foldersState == null || filesState == null
+    val folders = foldersState ?: emptyList()
+    val files = filesState ?: emptyList()
+
+    var queryText by remember { mutableStateOf("") }
+    var folderFilter by remember { mutableStateOf<Long?>(null) }
+    var kindFilter by remember { mutableStateOf<MediaKind?>(null) }
+    var dateRange by remember { mutableStateOf(SearchDateRange.AnyTime) }
+    var sizeRange by remember { mutableStateOf(SearchSizeRange.AnySize) }
+    var marked by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var selected by remember { mutableStateOf<FileEntity?>(null) }
+    var showShare by remember { mutableStateOf(false) }
+
+    fun toggleMarked(file: FileEntity) {
+        val key = phase3FileKey(file)
+        marked = if (key in marked) marked - key else marked + key
+    }
+
+    val folderNameByChat = remember(folders) {
+        folders.associate { it.chatId to it.name }
+    }
+    val searchQuery = remember(queryText, folderFilter, kindFilter, dateRange, sizeRange) {
+        val mb = 1024L * 1024L
+        Phase3Logic.SearchQuery(
+            text = queryText.trim(),
+            folderChatId = folderFilter,
+            kind = kindFilter,
+            fromEpochSeconds = searchDateFromEpochSeconds(dateRange),
+            toEpochSeconds = Long.MAX_VALUE,
+            minSizeBytes = when (sizeRange) {
+                SearchSizeRange.From1To100Mb -> mb
+                SearchSizeRange.Over100Mb -> 100L * mb
+                else -> 0L
+            },
+            maxSizeBytes = when (sizeRange) {
+                SearchSizeRange.Under1Mb -> mb
+                SearchSizeRange.From1To100Mb -> 100L * mb
+                else -> Long.MAX_VALUE
+            },
+        )
+    }
+
+    // Filtering runs off the main thread, debounced while typing;
+    // a new keystroke/filter cancels the previous pass.
+    var searching by remember { mutableStateOf(false) }
+    val results by produceState(
+        initialValue = emptyList<FileEntity>(),
+        files, folderNameByChat, searchQuery,
+    ) {
+        searching = true
+        if (searchQuery.text.isNotBlank()) delay(250)
+        value = withContext(Dispatchers.Default) {
+            files.filter { file ->
+                Phase3Logic.matchesSearch(
+                    name = file.name,
+                    folderName = folderNameByChat[file.chatId] ?: "",
+                    mimeType = file.mimeType,
+                    epochSeconds = file.epochSeconds,
+                    sizeBytes = file.sizeBytes,
+                    folderChatId = file.chatId,
+                    query = searchQuery,
+                )
+            }.sortedByDescending { it.epochSeconds }
+        }
+        searching = false
+    }
+    val markedFiles = remember(files, marked) {
+        files.filter { phase3FileKey(it) in marked }
+    }
+
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        OutlinedTextField(
+            value = queryText,
+            onValueChange = { queryText = it },
+            label = { Text("Search") },
+            placeholder = { Text("File or folder name…") },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth(),
+        )
+
+        Row(
+            modifier = Modifier.horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            FilterChip(
+                selected = folderFilter == null,
+                onClick = { folderFilter = null },
+                label = { Text("All folders") },
+            )
+            folders.forEach { folder ->
+                FilterChip(
+                    selected = folderFilter == folder.chatId,
+                    onClick = { folderFilter = folder.chatId },
+                    label = { Text(folder.name) },
+                )
+            }
+        }
+        Row(
+            modifier = Modifier.horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            FilterChip(
+                selected = kindFilter == null,
+                onClick = { kindFilter = null },
+                label = { Text("All") },
+            )
+            listOf(
+                MediaKind.Photo to "Photos",
+                MediaKind.Video to "Videos",
+                MediaKind.File to "Files",
+            ).forEach { (kind, label) ->
+                FilterChip(
+                    selected = kindFilter == kind,
+                    onClick = { kindFilter = kind },
+                    label = { Text(label) },
+                )
+            }
+        }
+        Row(
+            modifier = Modifier.horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            SearchDateRange.entries.forEach { range ->
+                FilterChip(
+                    selected = dateRange == range,
+                    onClick = { dateRange = range },
+                    label = { Text(range.label) },
+                )
+            }
+        }
+        Row(
+            modifier = Modifier.horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            SearchSizeRange.entries.forEach { range ->
+                FilterChip(
+                    selected = sizeRange == range,
+                    onClick = { sizeRange = range },
+                    label = { Text(range.label) },
+                )
+            }
+        }
+
+        if (markedFiles.isNotEmpty()) {
+            val allOffline = markedFiles.all { it.offline }
+            Card(modifier = Modifier.fillMaxWidth()) {
+                Column(
+                    Modifier.padding(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text(
+                        "${markedFiles.size} selected",
+                        style = MaterialTheme.typography.titleSmall,
+                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            "Make available offline",
+                            modifier = Modifier.weight(1f),
+                        )
+                        Switch(
+                            checked = allOffline,
+                            onCheckedChange = { offline ->
+                                markedFiles.forEach { file ->
+                                    viewModel.setFileOffline(file, offline)
+                                }
+                            },
+                        )
+                    }
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        OutlinedButton(onClick = { showShare = true }) {
+                            Text("Share to Telegram")
+                        }
+                        Button(
+                            onClick = {
+                                viewModel.trashFiles(markedFiles)
+                                marked = emptySet()
+                            },
+                        ) { Text("Trash") }
+                        OutlinedButton(onClick = { marked = emptySet() }) {
+                            Text("Clear")
+                        }
+                    }
+                }
+            }
+        }
+
+        Text(
+            when {
+                indexLoading -> "Loading your files…"
+                searching -> "Searching…"
+                results.size == 1 -> "1 result"
+                else -> "${results.size} results"
+            },
+            style = MaterialTheme.typography.bodySmall,
+        )
+
+        when {
+            indexLoading || searching -> Unit
+            files.isEmpty() -> Text("No files yet. Upload something first, then search it here.")
+            results.isEmpty() -> Text(
+                "No files match. Try a different name or clear some filters.",
+            )
+            else -> {
+                if (markedFiles.isEmpty()) {
+                    Text(
+                        "Long-press a file to select it for Trash, sharing or offline.",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
+                LazyVerticalGrid(
+                    columns = GridCells.Fixed(3),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                    modifier = Modifier.fillMaxSize(),
+                ) {
+                    items(results, key = { phase3FileKey(it) }) { file ->
+                        GalleryCell(
+                            viewModel = viewModel,
+                            file = file,
+                            marked = phase3FileKey(file) in marked,
+                            onClick = {
+                                if (marked.isNotEmpty()) {
+                                    toggleMarked(file)
+                                } else {
+                                    selected = file
+                                }
+                            },
+                            onLongClick = { toggleMarked(file) },
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    selected?.let { file ->
+        // Re-read the freshest copy (rename/download updates the index).
+        val fresh = files.firstOrNull {
+            it.chatId == file.chatId && it.messageId == file.messageId
+        } ?: file
+        FileDetailDialog(
+            viewModel = viewModel,
+            file = fresh,
+            folderName = folderNameByChat[fresh.chatId],
+            onClose = { selected = null },
+        )
+    }
+
+    if (showShare && markedFiles.isNotEmpty()) {
+        ShareToTelegramDialog(
+            viewModel = viewModel,
+            files = markedFiles,
+            onDismiss = { showShare = false },
+        )
+    }
+}
+
+// ---------------------------------------------------------------------
+// 2. Dashboard
+// ---------------------------------------------------------------------
+
+private data class DashboardStats(
+    val totalBytes: Long,
+    val fileCount: Int,
+    val kindCounts: Map<MediaKind, Int>,
+    val kindBytes: Map<MediaKind, Long>,
+    val folderRows: List<Pair<String, Pair<Int, Long>>>,
+    val trashCount: Int,
+    val trashBytes: Long,
+    val offlineCount: Int,
+    val offlineBytes: Long,
+    val largest: List<FileEntity>,
+    val thisMonthCount: Int,
+    val thisMonthBytes: Long,
+)
+
+@Composable
+internal fun DashboardCard(viewModel: AppViewModel) {
+    val foldersState by viewModel.folders.collectAsState()
+    val filesState by viewModel.files.collectAsState()
+    val trash by viewModel.trashFiles.collectAsState()
+    val folders = foldersState ?: emptyList()
+    val files = filesState ?: emptyList()
+    val indexLoading = foldersState == null || filesState == null
+
+    // Memoized: aggregating thousands of rows on every recomposition
+    // (e.g. each upload progress tick) would jank.
+    val stats = remember(files, folders, trash) {
+        val folderNameByChat = folders.associate { it.chatId to it.name }
+        val byKind = files.groupBy { mediaKindOf(it.mimeType, it.name) }
+        val byFolder = files.groupBy { it.chatId }
+        val monthStart = YearMonth.now().atDay(1)
+            .atStartOfDay(ZoneId.systemDefault()).toEpochSecond()
+        val thisMonth = files.filter { it.epochSeconds >= monthStart }
+        val offline = files.filter { it.localPath != null }
+        DashboardStats(
+            totalBytes = files.sumOf { it.sizeBytes },
+            fileCount = files.size,
+            kindCounts = byKind.mapValues { it.value.size },
+            kindBytes = byKind.mapValues { entry -> entry.value.sumOf { it.sizeBytes } },
+            folderRows = folders.map { folder ->
+                val folderFiles = byFolder[folder.chatId] ?: emptyList()
+                (folderNameByChat[folder.chatId] ?: folder.name) to
+                    (folderFiles.size to folderFiles.sumOf { it.sizeBytes })
+            }.sortedByDescending { it.second.second },
+            trashCount = trash.size,
+            trashBytes = trash.sumOf { it.sizeBytes },
+            offlineCount = offline.size,
+            offlineBytes = offline.sumOf { it.sizeBytes },
+            largest = files.sortedByDescending { it.sizeBytes }.take(5),
+            thisMonthCount = thisMonth.size,
+            thisMonthBytes = thisMonth.sumOf { it.sizeBytes },
+        )
+    }
+    // Re-read when the index changes (downloads/uploads move free space).
+    val freeSpace = remember(files.size) { viewModel.freeSpaceBytes() }
+
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(
+            Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Text("Storage", style = MaterialTheme.typography.titleMedium)
+            if (indexLoading) {
+                Text("Loading your files…")
+            } else {
+                Text(
+                    Phase3Logic.formatGb(stats.totalBytes),
+                    style = MaterialTheme.typography.headlineMedium,
+                )
+                Text(
+                    "${stats.fileCount} file(s) in ${folders.size} folder(s) on Telegram",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                HorizontalDivider()
+                listOf(
+                    MediaKind.Photo to "Photos",
+                    MediaKind.Video to "Videos",
+                    MediaKind.File to "Files",
+                ).forEach { (kind, label) ->
+                    StatRow(
+                        label,
+                        "${stats.kindCounts[kind] ?: 0} • " +
+                            formatBytes(stats.kindBytes[kind] ?: 0L),
+                    )
+                }
+                StatRow(
+                    "Uploaded this month",
+                    "${stats.thisMonthCount} • ${formatBytes(stats.thisMonthBytes)}",
+                )
+                StatRow(
+                    "Available offline on this phone",
+                    "${stats.offlineCount} • ${formatBytes(stats.offlineBytes)}",
+                )
+                StatRow(
+                    "Trash",
+                    "${stats.trashCount} • ${formatBytes(stats.trashBytes)}",
+                )
+                StatRow("Free space on this phone", formatBytes(freeSpace))
+
+                if (stats.folderRows.isNotEmpty()) {
+                    HorizontalDivider()
+                    Text("By folder", style = MaterialTheme.typography.titleSmall)
+                    stats.folderRows.forEach { (name, countAndBytes) ->
+                        StatRow(
+                            name,
+                            "${countAndBytes.first} • ${formatBytes(countAndBytes.second)}",
+                        )
+                    }
+                }
+
+                if (stats.largest.isNotEmpty()) {
+                    HorizontalDivider()
+                    Text("Largest files", style = MaterialTheme.typography.titleSmall)
+                    stats.largest.forEach { file ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Text(
+                                file.name,
+                                modifier = Modifier.weight(1f),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(formatBytes(file.sizeBytes))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------
+// 3. Trash
+// ---------------------------------------------------------------------
+
+@Composable
+internal fun TrashCard(viewModel: AppViewModel) {
+    val trash by viewModel.trashFiles.collectAsState()
+    var showTrash by remember { mutableStateOf(false) }
+    val trashBytes = remember(trash) { trash.sumOf { it.sizeBytes } }
+
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(
+            Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Text("Trash", style = MaterialTheme.typography.titleMedium)
+            Text("${trash.size} file(s) • ${formatBytes(trashBytes)}")
+            Text(
+                "Files in Trash are deleted permanently after 30 days.",
+                style = MaterialTheme.typography.bodySmall,
+            )
+            Button(onClick = { showTrash = true }) { Text("Open Trash") }
+        }
+    }
+
+    if (showTrash) {
+        TrashDialog(viewModel = viewModel, onDismiss = { showTrash = false })
+    }
+}
+
+@Composable
+private fun TrashDialog(viewModel: AppViewModel, onDismiss: () -> Unit) {
+    val trash by viewModel.trashFiles.collectAsState()
+    var deleteTarget by remember { mutableStateOf<FileEntity?>(null) }
+    var confirmEmpty by remember { mutableStateOf(false) }
+    val nowMs = remember { System.currentTimeMillis() }
+    val sorted = remember(trash) { trash.sortedBy { it.trashedAtMs } }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Trash") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    "Files here are deleted permanently after 30 days. " +
+                        "Restore brings a file back to its folder.",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                if (sorted.isEmpty()) {
+                    Text("Trash is empty.")
+                } else {
+                    LazyColumn(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 420.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        items(sorted, key = { phase3FileKey(it) }) { file ->
+                            val daysLeft = Phase3Logic.trashDaysLeft(file.trashedAtMs, nowMs)
+                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(
+                                    file.name,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    formatBytes(file.sizeBytes) + " • " + when {
+                                        daysLeft > 1 -> "$daysLeft days left"
+                                        daysLeft == 1 -> "1 day left"
+                                        else -> "deleting soon"
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                )
+                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    OutlinedButton(
+                                        onClick = {
+                                            viewModel.restoreFromTrash(listOf(file))
+                                        },
+                                    ) { Text("Restore") }
+                                    TextButton(
+                                        onClick = { deleteTarget = file },
+                                    ) {
+                                        Text(
+                                            "Delete permanently",
+                                            color = MaterialTheme.colorScheme.error,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = { confirmEmpty = true },
+                enabled = sorted.isNotEmpty(),
+            ) {
+                Text("Empty Trash", color = MaterialTheme.colorScheme.error)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Close") }
+        },
+    )
+
+    deleteTarget?.let { file ->
+        Phase3ConfirmDialog(
+            title = "Delete permanently?",
+            text = "\"${file.name}\" will be deleted from Telegram forever. " +
+                "This cannot be undone.",
+            confirmLabel = "Delete",
+            onDismiss = { deleteTarget = null },
+            onConfirm = {
+                deleteTarget = null
+                viewModel.deletePermanently(listOf(file))
+            },
+        )
+    }
+    if (confirmEmpty) {
+        Phase3ConfirmDialog(
+            title = "Empty Trash?",
+            text = "All ${sorted.size} file(s) in Trash will be deleted " +
+                "from Telegram forever. This cannot be undone.",
+            confirmLabel = "Empty Trash",
+            onDismiss = { confirmEmpty = false },
+            onConfirm = {
+                confirmEmpty = false
+                viewModel.emptyTrash()
+            },
+        )
+    }
+}
+
+// ---------------------------------------------------------------------
+// 4. Accounts + restore
+// ---------------------------------------------------------------------
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun AccountsCard(viewModel: AppViewModel) {
+    val accounts by viewModel.accounts.collectAsState()
+    val restoreProgress by viewModel.restoreProgress.collectAsState()
+    val filesState by viewModel.files.collectAsState()
+    val files = filesState ?: emptyList()
+
+    var apiId by remember { mutableStateOf("") }
+    var apiHash by remember { mutableStateOf("") }
+    var removeTarget by remember { mutableStateOf<String?>(null) }
+    var confirmDownloadAll by remember { mutableStateOf(false) }
+
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(
+            Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text("Accounts", style = MaterialTheme.typography.titleMedium)
+            if (accounts.isEmpty()) {
+                Text("No accounts yet.")
+            }
+            accounts.forEach { account ->
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        account.displayName.ifBlank { "Telegram account" },
+                        style = MaterialTheme.typography.titleSmall,
+                    )
+                    val badges = buildList {
+                        if (account.isActive) add("Active")
+                        if (account.isBackupTarget) add("Backup target")
+                        if (!account.hasCredentials) add("No API keys set")
+                    }
+                    if (badges.isNotEmpty()) {
+                        Text(
+                            badges.joinToString(" • "),
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        if (!account.isActive) {
+                            OutlinedButton(
+                                onClick = { viewModel.switchAccount(account.slotId) },
+                            ) { Text("Switch") }
+                        }
+                        if (!account.isBackupTarget) {
+                            OutlinedButton(
+                                onClick = { viewModel.setBackupTarget(account.slotId) },
+                            ) { Text("Backup here") }
+                        }
+                        TextButton(onClick = { removeTarget = account.slotId }) {
+                            Text("Remove", color = MaterialTheme.colorScheme.error)
+                        }
+                    }
+                }
+            }
+
+            HorizontalDivider()
+            Text("Add account", style = MaterialTheme.typography.titleSmall)
+            Text(
+                "Each extra account uses your own api_id/api_hash from " +
+                    "my.telegram.org — no credentials are embedded for it. " +
+                    "Never share your api_hash with anyone.",
+                style = MaterialTheme.typography.bodySmall,
+            )
+            OutlinedTextField(
+                value = apiId,
+                onValueChange = { apiId = it.filter { ch -> ch.isDigit() } },
+                label = { Text("api_id (number)") },
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            OutlinedTextField(
+                value = apiHash,
+                onValueChange = { apiHash = it.trim() },
+                label = { Text("api_hash (32 characters)") },
+                visualTransformation = PasswordVisualTransformation(),
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Button(
+                onClick = {
+                    viewModel.addAccount(apiId, apiHash)
+                    apiId = ""
+                    apiHash = ""
+                },
+                enabled = apiId.isNotBlank() && apiHash.isNotBlank(),
+                modifier = Modifier.fillMaxWidth(),
+            ) { Text("Add account") }
+
+            HorizontalDivider()
+            Text("Restore", style = MaterialTheme.typography.titleSmall)
+            Text(
+                "Rebuild this phone's index from your Telegram folders — " +
+                    "for example on a new phone. Your files stay on Telegram either way.",
+                style = MaterialTheme.typography.bodySmall,
+            )
+            if (restoreProgress != null) {
+                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                Text(restoreProgress!!, style = MaterialTheme.typography.bodySmall)
+            }
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                OutlinedButton(
+                    onClick = { viewModel.restoreAll(false) },
+                    enabled = restoreProgress == null,
+                ) { Text("Restore index") }
+                OutlinedButton(
+                    onClick = { confirmDownloadAll = true },
+                    enabled = restoreProgress == null,
+                ) { Text("Restore + download all") }
+            }
+        }
+    }
+
+    removeTarget?.let { slotId ->
+        val account = accounts.firstOrNull { it.slotId == slotId }
+        Phase3ConfirmDialog(
+            title = "Remove account?",
+            text = "\"${account?.displayName?.ifBlank { "This account" } ?: "This account"}\" " +
+                "will be removed from this phone only. Its folders and files " +
+                "stay untouched on Telegram, and you can add the account again later." +
+                if (account?.isActive == true) {
+                    " This is the active account, so TeleVault will switch away from it."
+                } else {
+                    ""
+                },
+            confirmLabel = "Remove",
+            onDismiss = { removeTarget = null },
+            onConfirm = {
+                removeTarget = null
+                viewModel.removeAccount(slotId)
+            },
+        )
+    }
+
+    if (confirmDownloadAll) {
+        val totalBytes = files.sumOf { it.sizeBytes }
+        Phase3ConfirmDialog(
+            title = "Download everything?",
+            text = "This restores the index and downloads all ${files.size} " +
+                "file(s) (${formatBytes(totalBytes)}) to this phone. " +
+                "Free space here: ${formatBytes(viewModel.freeSpaceBytes())}. " +
+                "It can take a long time and a lot of data — Wi-Fi is recommended.",
+            confirmLabel = "Restore + download",
+            onDismiss = { confirmDownloadAll = false },
+            onConfirm = {
+                confirmDownloadAll = false
+                viewModel.restoreAll(true)
+            },
+        )
+    }
+}
+
+// ---------------------------------------------------------------------
+// 5. Share files to a Telegram contact
+// ---------------------------------------------------------------------
+
+@Composable
+private fun ContactPicker(
+    viewModel: AppViewModel,
+    onPick: (ShareTarget) -> Unit,
+) {
+    var query by remember { mutableStateOf("") }
+    var results by remember { mutableStateOf<List<ShareTarget>>(emptyList()) }
+    var searching by remember { mutableStateOf(false) }
+    var searched by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(query) {
+        if (query.isBlank()) {
+            results = emptyList()
+            searched = false
+            error = null
+            return@LaunchedEffect
+        }
+        delay(350)
+        searching = true
+        try {
+            results = viewModel.searchContacts(query.trim())
+            searched = true
+            error = null
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            error = "Contact search failed. Check your connection and try again."
+            results = emptyList()
+        } finally {
+            searching = false
+        }
+    }
+
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        OutlinedTextField(
+            value = query,
+            onValueChange = { query = it },
+            label = { Text("Search contacts") },
+            placeholder = { Text("Name or @username") },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth(),
+        )
+        when {
+            searching -> Text("Searching…", style = MaterialTheme.typography.bodySmall)
+            error != null -> Text(error!!, color = MaterialTheme.colorScheme.error)
+            query.isBlank() -> Text(
+                "Type a name to search your Telegram contacts.",
+                style = MaterialTheme.typography.bodySmall,
+            )
+            searched && results.isEmpty() -> Text("No contacts found.")
+            results.isNotEmpty() -> LazyColumn(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 260.dp),
+            ) {
+                items(results, key = { it.userId }) { target ->
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { onPick(target) }
+                            .padding(vertical = 8.dp, horizontal = 4.dp),
+                    ) {
+                        Text(
+                            target.displayName.ifBlank { "Telegram user" },
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        if (target.username.isNotBlank()) {
+                            Text(
+                                "@${target.username}",
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun ShareToTelegramDialog(
+    viewModel: AppViewModel,
+    files: List<FileEntity>,
+    onDismiss: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Share to Telegram") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (files.isEmpty()) {
+                    Text("No files selected.")
+                } else {
+                    Text(
+                        "Send ${files.size} file(s) " +
+                            "(${formatBytes(files.sumOf { it.sizeBytes })}) " +
+                            "to a Telegram contact.",
+                    )
+                    if (files.any { it.partCount > 1 }) {
+                        Text(
+                            "Split files are sent with all their parts, " +
+                                "so the receiver gets the complete file.",
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
+                    ContactPicker(viewModel) { target ->
+                        viewModel.shareFilesToUser(files, target.userId)
+                        onDismiss()
+                    }
+                }
+            }
+        },
+        confirmButton = {},
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel") }
+        },
+    )
+}
+
+// ---------------------------------------------------------------------
+// 6. Share a folder (invite link + members)
+// ---------------------------------------------------------------------
+
+@Composable
+internal fun FolderShareDialog(
+    viewModel: AppViewModel,
+    folder: FolderEntity,
+    onDismiss: () -> Unit,
+) {
+    val scope = rememberCoroutineScope()
+    val clipboard = LocalClipboardManager.current
+
+    var inviteLink by remember(folder.chatId) { mutableStateOf<String?>(null) }
+    var linkBusy by remember(folder.chatId) { mutableStateOf(false) }
+    var linkError by remember(folder.chatId) { mutableStateOf<String?>(null) }
+    var confirmRevoke by remember { mutableStateOf(false) }
+
+    var members by remember(folder.chatId) { mutableStateOf<List<FolderMember>?>(null) }
+    var membersError by remember(folder.chatId) { mutableStateOf<String?>(null) }
+    var membersRefresh by remember(folder.chatId) { mutableStateOf(0) }
+    var removeTarget by remember { mutableStateOf<FolderMember?>(null) }
+    var addCanPost by remember { mutableStateOf(false) }
+
+    LaunchedEffect(folder.chatId, membersRefresh) {
+        try {
+            members = viewModel.listFolderMembers(folder)
+            membersError = null
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            membersError = "Could not load members. Check your connection and reopen this dialog."
+        }
+    }
+
+    fun refreshMembersSoon() {
+        // Add/remove run in the background; give Telegram a moment
+        // before re-reading the member list.
+        scope.launch {
+            delay(1500)
+            membersRefresh++
+        }
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Share \"${folder.name}\"") },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    "Anyone you share this folder with can see every file " +
+                        "in it — including files you upload later. Only " +
+                        "share with people you trust.",
+                )
+                if (folder.shared) {
+                    Text(
+                        "This folder is currently shared.",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
+
+                Text("Invite link", style = MaterialTheme.typography.titleSmall)
+                if (inviteLink == null) {
+                    OutlinedButton(
+                        onClick = {
+                            if (linkBusy) return@OutlinedButton
+                            linkBusy = true
+                            linkError = null
+                            scope.launch {
+                                val link = try {
+                                    viewModel.folderInviteLink(folder)
+                                } catch (e: CancellationException) {
+                                    throw e
+                                } catch (e: Exception) {
+                                    null
+                                }
+                                linkBusy = false
+                                if (link.isNullOrBlank()) {
+                                    linkError = "Could not create an invite link. " +
+                                        "Check your connection and try again."
+                                } else {
+                                    inviteLink = link
+                                }
+                            }
+                        },
+                        enabled = !linkBusy,
+                    ) { Text(if (linkBusy) "Working…" else "Create / show invite link") }
+                } else {
+                    SelectionContainer {
+                        Text(inviteLink!!, style = MaterialTheme.typography.bodySmall)
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        OutlinedButton(
+                            onClick = {
+                                clipboard.setText(AnnotatedString(inviteLink!!))
+                                viewModel.showNotice("Invite link copied.")
+                            },
+                        ) { Text("Copy link") }
+                        TextButton(
+                            onClick = { confirmRevoke = true },
+                            enabled = !linkBusy,
+                        ) {
+                            Text("Revoke link", color = MaterialTheme.colorScheme.error)
+                        }
+                    }
+                }
+                if (linkError != null) {
+                    Text(linkError!!, color = MaterialTheme.colorScheme.error)
+                }
+
+                HorizontalDivider()
+                Text("Members", style = MaterialTheme.typography.titleSmall)
+                when {
+                    membersError != null -> Text(
+                        membersError!!,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                    members == null -> Text(
+                        "Loading members…",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    members!!.isEmpty() -> Text(
+                        "No members yet — only you can see this folder.",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    else -> LazyColumn(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 200.dp),
+                    ) {
+                        items(members!!, key = { it.userId }) { member ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        member.displayName.ifBlank { "Telegram user" },
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    if (member.role.isNotBlank()) {
+                                        Text(
+                                            member.role,
+                                            style = MaterialTheme.typography.bodySmall,
+                                        )
+                                    }
+                                }
+                                TextButton(onClick = { removeTarget = member }) {
+                                    Text(
+                                        "Remove",
+                                        color = MaterialTheme.colorScheme.error,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                HorizontalDivider()
+                Text("Add member", style = MaterialTheme.typography.titleSmall)
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    FilterChip(
+                        selected = !addCanPost,
+                        onClick = { addCanPost = false },
+                        label = { Text("View only") },
+                    )
+                    FilterChip(
+                        selected = addCanPost,
+                        onClick = { addCanPost = true },
+                        label = { Text("Can upload") },
+                    )
+                }
+                ContactPicker(viewModel) { target ->
+                    viewModel.addFolderMember(folder, target.userId, addCanPost)
+                    viewModel.showNotice("Adding ${target.displayName}…")
+                    refreshMembersSoon()
+                }
+                Spacer(Modifier.height(2.dp))
+            }
+        },
+        confirmButton = {},
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Close") }
+        },
+    )
+
+    if (confirmRevoke) {
+        Phase3ConfirmDialog(
+            title = "Revoke invite link?",
+            text = "The current link will stop working. People who already " +
+                "joined keep their access — remove them from Members if needed.",
+            confirmLabel = "Revoke",
+            onDismiss = { confirmRevoke = false },
+            onConfirm = {
+                confirmRevoke = false
+                val link = inviteLink
+                if (link != null) {
+                    linkBusy = true
+                    scope.launch {
+                        val ok = try {
+                            viewModel.revokeFolderInvite(folder, link)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            false
+                        }
+                        linkBusy = false
+                        if (ok) {
+                            inviteLink = null
+                            viewModel.showNotice("Invite link revoked.")
+                        } else {
+                            linkError = "Could not revoke the link. " +
+                                "Check your connection and try again."
+                        }
+                    }
+                }
+            },
+        )
+    }
+
+    removeTarget?.let { member ->
+        Phase3ConfirmDialog(
+            title = "Remove member?",
+            text = "\"${member.displayName.ifBlank { "This member" }}\" will " +
+                "lose access to \"${folder.name}\" and its files.",
+            confirmLabel = "Remove",
+            onDismiss = { removeTarget = null },
+            onConfirm = {
+                removeTarget = null
+                viewModel.removeFolderMember(folder, member.userId)
+                refreshMembersSoon()
+            },
+        )
+    }
+}
+
+// ---------------------------------------------------------------------
+// 7. Folder cover
+// ---------------------------------------------------------------------
+
+@Composable
+internal fun FolderCoverDialog(
+    viewModel: AppViewModel,
+    folder: FolderEntity,
+    onDismiss: () -> Unit,
+) {
+    val filesState by viewModel.files.collectAsState()
+    val files = filesState ?: emptyList()
+    val photos = remember(files, folder.chatId) {
+        files.filter { file ->
+            file.chatId == folder.chatId &&
+                mediaKindOf(file.mimeType, file.name) == MediaKind.Photo
+        }.sortedByDescending { it.epochSeconds }
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Cover for \"${folder.name}\"") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    "Pick a photo from this folder to use as its cover.",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                if (folder.coverMessageId != 0L) {
+                    OutlinedButton(
+                        onClick = {
+                            viewModel.clearFolderCover(folder)
+                            onDismiss()
+                        },
+                    ) { Text("Remove cover") }
+                }
+                when {
+                    filesState == null -> Text("Loading your files…")
+                    photos.isEmpty() -> Text(
+                        "No photos in this folder yet. Upload a photo first, " +
+                            "then set it as the cover.",
+                    )
+                    else -> LazyVerticalGrid(
+                        columns = GridCells.Fixed(3),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 360.dp),
+                    ) {
+                        items(photos, key = { phase3FileKey(it) }) { file ->
+                            GalleryCell(
+                                viewModel = viewModel,
+                                file = file,
+                                marked = file.messageId == folder.coverMessageId,
+                                onClick = {
+                                    viewModel.setFolderCover(folder, file)
+                                    onDismiss()
+                                },
+                                onLongClick = {
+                                    viewModel.setFolderCover(folder, file)
+                                    onDismiss()
+                                },
+                            )
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {},
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel") }
+        },
+    )
+}

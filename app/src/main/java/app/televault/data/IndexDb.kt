@@ -16,16 +16,36 @@ import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
 import kotlinx.coroutines.flow.Flow
 
-@Entity(tableName = "folders")
+@Entity(tableName = "folders", primaryKeys = ["accountId", "chatId"])
 data class FolderEntity(
-    @PrimaryKey val chatId: Long,
+    val chatId: Long,
     val name: String,
     val createdAtEpochSeconds: Long = 0,
     /** Owning Telegram account (user id), or "default" placeholder. */
     @ColumnInfo(defaultValue = "'default'") val accountId: String = "default",
+    /** Album cover: messageId of the chosen photo in this folder, 0 = auto. */
+    @ColumnInfo(defaultValue = "0") val coverMessageId: Long = 0,
+    @ColumnInfo(defaultValue = "NULL") val coverThumbPath: String? = null,
+    /** "Make available offline" for the whole folder. */
+    @ColumnInfo(defaultValue = "0") val offline: Boolean = false,
+    /** Folder channel shared with a friend (member/invite). */
+    @ColumnInfo(defaultValue = "0") val shared: Boolean = false,
 )
 
-@Entity(tableName = "files", primaryKeys = ["chatId", "messageId"])
+/** One Telegram account known to the app (Phase 3 multi-account). */
+@Entity(tableName = "accounts")
+data class AccountEntity(
+    /** Local slot id ("slot1" = original account, then slot2, …). */
+    @PrimaryKey val slotId: String,
+    /** Telegram user id as text, "" until first login completes. */
+    val userId: String = "",
+    val displayName: String = "",
+    val addedAtMs: Long = 0,
+    /** Auto Backup uploads into this account. */
+    @ColumnInfo(defaultValue = "0") val backupTarget: Boolean = false,
+)
+
+@Entity(tableName = "files", primaryKeys = ["accountId", "chatId", "messageId"])
 data class FileEntity(
     val chatId: Long,
     val messageId: Long,
@@ -51,10 +71,15 @@ data class FileEntity(
     /** Subfolder path for folder uploads ("sub/inner"), else empty. */
     @ColumnInfo(defaultValue = "''") val relativePath: String = "",
     @ColumnInfo(defaultValue = "'default'") val accountId: String = "default",
+    /** Trash: when the user deleted it (ms), 0 = not in Trash. The
+     *  Telegram message stays until restore or permanent delete. */
+    @ColumnInfo(defaultValue = "0") val trashedAtMs: Long = 0,
+    /** "Make available offline": keep a local copy on this phone. */
+    @ColumnInfo(defaultValue = "0") val offline: Boolean = false,
 )
 
 /** One uploaded part of a split file, as found in a folder channel. */
-@Entity(tableName = "file_parts", primaryKeys = ["chatId", "groupSha256", "partIndex"])
+@Entity(tableName = "file_parts", primaryKeys = ["accountId", "chatId", "groupSha256", "partIndex"])
 data class FilePartEntity(
     val chatId: Long,
     val groupSha256: String,
@@ -71,7 +96,7 @@ data class FilePartEntity(
  * Auto Backup progress for one split file: which parts are already on
  * Telegram. Survives app kill, so finished parts never upload again.
  */
-@Entity(tableName = "backup_parts", primaryKeys = ["mediaKey", "partIndex"])
+@Entity(tableName = "backup_parts", primaryKeys = ["accountId", "mediaKey", "partIndex"])
 data class BackupPartEntity(
     val mediaKey: String,
     val partIndex: Int,
@@ -99,9 +124,9 @@ object BackupItemState {
  * never uploaded twice. Rows survive app kill / phone restart, which is
  * what makes the upload queue resumable.
  */
-@Entity(tableName = "backup_items")
+@Entity(tableName = "backup_items", primaryKeys = ["accountId", "mediaKey"])
 data class BackupItemEntity(
-    @PrimaryKey val mediaKey: String,
+    val mediaKey: String,
     val mediaId: Long,
     val volume: String,
     val uri: String,
@@ -131,9 +156,9 @@ data class BackupItemEntity(
  * "<volume>|<bucketId>|<kind>". Stored so the folder name (including any
  * " (2)" disambiguation) is stable across runs and restarts.
  */
-@Entity(tableName = "backup_folders")
+@Entity(tableName = "backup_folders", primaryKeys = ["accountId", "folderKey"])
 data class BackupFolderEntity(
-    @PrimaryKey val folderKey: String,
+    val folderKey: String,
     val bucketId: Long,
     val bucketName: String,
     val kind: String,
@@ -339,6 +364,169 @@ abstract class IndexDao {
     @Query("DELETE FROM backup_folders")
     abstract suspend fun clearBackupFolders()
 
+
+    // ---- Phase 3: accounts, Trash, offline, covers, account scope ----
+
+    @Query("SELECT * FROM accounts ORDER BY addedAtMs ASC")
+    abstract fun accountsFlow(): Flow<List<AccountEntity>>
+
+    @Query("SELECT * FROM accounts ORDER BY addedAtMs ASC")
+    abstract suspend fun accounts(): List<AccountEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    abstract suspend fun upsertAccount(account: AccountEntity)
+
+    @Query("DELETE FROM accounts WHERE slotId = :slotId")
+    abstract suspend fun deleteAccount(slotId: String)
+
+    @Query("UPDATE accounts SET backupTarget = CASE WHEN slotId = :slotId THEN 1 ELSE 0 END")
+    abstract suspend fun setBackupTarget(slotId: String)
+
+    /** Rows stamped before the user id was known adopt the real account. */
+    @Query("UPDATE folders SET accountId = :accountId WHERE accountId = 'default'")
+    abstract suspend fun adoptPlaceholderFolders(accountId: String)
+
+    @Query("UPDATE files SET accountId = :accountId WHERE accountId = 'default'")
+    abstract suspend fun adoptPlaceholderFiles(accountId: String)
+
+    @Query("UPDATE file_parts SET accountId = :accountId WHERE accountId = 'default'")
+    abstract suspend fun adoptPlaceholderFileParts(accountId: String)
+
+    @Query("UPDATE backup_items SET accountId = :accountId WHERE accountId = 'default'")
+    abstract suspend fun adoptPlaceholderBackupItems(accountId: String)
+
+    @Query("UPDATE backup_folders SET accountId = :accountId WHERE accountId = 'default'")
+    abstract suspend fun adoptPlaceholderBackupFolders(accountId: String)
+
+    @Query("UPDATE backup_parts SET accountId = :accountId WHERE accountId = 'default'")
+    abstract suspend fun adoptPlaceholderBackupParts(accountId: String)
+
+    @Query("SELECT * FROM folders WHERE accountId = :accountId ORDER BY name COLLATE NOCASE")
+    abstract fun foldersFlowForAccount(accountId: String): Flow<List<FolderEntity>>
+
+    @Query("SELECT * FROM folders WHERE accountId = :accountId")
+    abstract suspend fun foldersForAccount(accountId: String): List<FolderEntity>
+
+    @Query(
+        "SELECT * FROM files WHERE accountId = :accountId AND trashedAtMs = 0 " +
+            "ORDER BY epochSeconds DESC, messageId DESC",
+    )
+    abstract fun filesFlowForAccount(accountId: String): Flow<List<FileEntity>>
+
+    @Query(
+        "SELECT * FROM files WHERE accountId = :accountId AND trashedAtMs > 0 " +
+            "ORDER BY trashedAtMs DESC",
+    )
+    abstract fun trashFlowForAccount(accountId: String): Flow<List<FileEntity>>
+
+    @Query("SELECT * FROM files WHERE accountId = :accountId AND trashedAtMs > 0")
+    abstract suspend fun trashFilesForAccount(accountId: String): List<FileEntity>
+
+    @Query(
+        "UPDATE files SET trashedAtMs = :trashedAtMs WHERE accountId = :accountId " +
+            "AND chatId = :chatId AND messageId = :messageId",
+    )
+    abstract suspend fun setTrashedAt(
+        accountId: String, chatId: Long, messageId: Long, trashedAtMs: Long,
+    )
+
+    @Query(
+        "UPDATE files SET offline = :offline WHERE accountId = :accountId " +
+            "AND chatId = :chatId AND messageId = :messageId",
+    )
+    abstract suspend fun setFileOffline(
+        accountId: String, chatId: Long, messageId: Long, offline: Boolean,
+    )
+
+    @Query(
+        "UPDATE folders SET offline = :offline WHERE accountId = :accountId AND chatId = :chatId",
+    )
+    abstract suspend fun setFolderOffline(accountId: String, chatId: Long, offline: Boolean)
+
+    @Query(
+        "UPDATE folders SET coverMessageId = :messageId, coverThumbPath = :thumbPath " +
+            "WHERE accountId = :accountId AND chatId = :chatId",
+    )
+    abstract suspend fun setFolderCover(
+        accountId: String, chatId: Long, messageId: Long, thumbPath: String?,
+    )
+
+    @Query(
+        "UPDATE folders SET shared = :shared WHERE accountId = :accountId AND chatId = :chatId",
+    )
+    abstract suspend fun setFolderShared(accountId: String, chatId: Long, shared: Boolean)
+
+    /** Dedup must never cross accounts, and a trashed file is not proof
+     *  of a live backup copy. */
+    @Query(
+        "SELECT COUNT(*) FROM files WHERE accountId = :accountId AND sha256 = :sha256 " +
+            "AND sha256 != '' AND partsPresent >= partCount AND trashedAtMs = 0",
+    )
+    abstract suspend fun countByHashForAccount(accountId: String, sha256: String): Int
+
+    @Query(
+        "SELECT * FROM files WHERE accountId = :accountId AND sha256 = :sha256 " +
+            "AND sha256 != '' AND partsPresent >= partCount AND trashedAtMs = 0 LIMIT 1",
+    )
+    abstract suspend fun fileByHashForAccount(accountId: String, sha256: String): FileEntity?
+
+    @Query("SELECT * FROM backup_items WHERE accountId = :accountId AND mediaKey = :mediaKey")
+    abstract suspend fun backupItemForAccount(accountId: String, mediaKey: String): BackupItemEntity?
+
+    @Query("SELECT * FROM backup_items WHERE accountId = :accountId")
+    abstract suspend fun backupItemsForAccount(accountId: String): List<BackupItemEntity>
+
+    @Query(
+        "SELECT * FROM backup_items WHERE accountId = :accountId " +
+            "AND state IN ('pending', 'failed') ORDER BY dateTakenMs ASC, mediaKey ASC",
+    )
+    abstract suspend fun backupQueueForAccount(accountId: String): List<BackupItemEntity>
+
+    @Query(
+        "SELECT COALESCE(SUM(CASE WHEN state = 'done' THEN 1 ELSE 0 END), 0) AS done, " +
+            "COALESCE(SUM(CASE WHEN state IN ('pending', 'uploading') THEN 1 ELSE 0 END), 0) AS pending, " +
+            "COALESCE(SUM(CASE WHEN state = 'failed' THEN 1 ELSE 0 END), 0) AS failed " +
+            "FROM backup_items WHERE accountId = :accountId",
+    )
+    abstract fun backupCountsFlowForAccount(accountId: String): Flow<BackupCounts>
+
+    @Query("SELECT * FROM backup_folders WHERE accountId = :accountId")
+    abstract suspend fun backupFoldersForAccount(accountId: String): List<BackupFolderEntity>
+
+    @Query("DELETE FROM backup_items WHERE accountId = :accountId AND mediaKey = :mediaKey")
+    abstract suspend fun deleteBackupItemForAccount(accountId: String, mediaKey: String)
+
+    @Query("DELETE FROM backup_parts WHERE accountId = :accountId AND mediaKey = :mediaKey")
+    abstract suspend fun deleteBackupPartsForAccountItem(accountId: String, mediaKey: String)
+
+    @Query("DELETE FROM backup_folders WHERE accountId = :accountId AND folderKey = :folderKey")
+    abstract suspend fun deleteBackupFolderByKeyForAccount(accountId: String, folderKey: String)
+
+    @Query(
+        "UPDATE backup_items SET state = 'pending' " +
+            "WHERE accountId = :accountId AND state = 'uploading'",
+    )
+    abstract suspend fun resetUploadingBackupItemsForAccount(accountId: String)
+
+    /** Removing an account wipes only its local rows; Telegram files stay. */
+    @Query("DELETE FROM files WHERE accountId = :accountId")
+    abstract suspend fun deleteFilesForAccount(accountId: String)
+
+    @Query("DELETE FROM folders WHERE accountId = :accountId")
+    abstract suspend fun deleteFoldersForAccount(accountId: String)
+
+    @Query("DELETE FROM file_parts WHERE accountId = :accountId")
+    abstract suspend fun deleteFilePartsForAccount(accountId: String)
+
+    @Query("DELETE FROM backup_items WHERE accountId = :accountId")
+    abstract suspend fun deleteBackupItemsForAccount(accountId: String)
+
+    @Query("DELETE FROM backup_folders WHERE accountId = :accountId")
+    abstract suspend fun deleteBackupFoldersForAccount(accountId: String)
+
+    @Query("DELETE FROM backup_parts WHERE accountId = :accountId")
+    abstract suspend fun deleteBackupPartsForAccount(accountId: String)
+
     /**
      * Atomically replaces one folder's index rows after a rescan.
      * Delete+insert in separate transactions made the Gallery flash
@@ -362,9 +550,9 @@ abstract class IndexDao {
     entities = [
         FolderEntity::class, FileEntity::class,
         BackupItemEntity::class, BackupFolderEntity::class,
-        FilePartEntity::class, BackupPartEntity::class,
+        FilePartEntity::class, BackupPartEntity::class, AccountEntity::class,
     ],
-    version = 3,
+    version = 4,
     exportSchema = false,
 )
 abstract class IndexDb : RoomDatabase() {
@@ -445,12 +633,133 @@ abstract class IndexDb : RoomDatabase() {
             }
         }
 
+
+        /**
+         * Phase 3 (v4): Trash/offline/cover columns, accounts table, and
+         * accountId joins every primary key so two accounts can hold the
+         * same chatId/mediaKey without colliding. Tables are recreated
+         * and every row copied — the index and backup state survive.
+         */
+        val MIGRATION_3_4 = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                fun recreate(table: String, createSql: String, columns: String) {
+                    db.execSQL("CREATE TABLE `${table}_new` ($createSql)")
+                    db.execSQL(
+                        "INSERT OR IGNORE INTO `${table}_new` ($columns) " +
+                            "SELECT $columns FROM `$table`",
+                    )
+                    db.execSQL("DROP TABLE `$table`")
+                    db.execSQL("ALTER TABLE `${table}_new` RENAME TO `$table`")
+                }
+                // New columns first so the copy lists below can name them.
+                db.execSQL("ALTER TABLE `folders` ADD COLUMN `coverMessageId` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE `folders` ADD COLUMN `coverThumbPath` TEXT DEFAULT NULL")
+                db.execSQL("ALTER TABLE `folders` ADD COLUMN `offline` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE `folders` ADD COLUMN `shared` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE `files` ADD COLUMN `trashedAtMs` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE `files` ADD COLUMN `offline` INTEGER NOT NULL DEFAULT 0")
+
+                recreate(
+                    "folders",
+                    "`chatId` INTEGER NOT NULL, `name` TEXT NOT NULL, " +
+                        "`createdAtEpochSeconds` INTEGER NOT NULL, " +
+                        "`accountId` TEXT NOT NULL DEFAULT 'default', " +
+                        "`coverMessageId` INTEGER NOT NULL DEFAULT 0, " +
+                        "`coverThumbPath` TEXT DEFAULT NULL, " +
+                        "`offline` INTEGER NOT NULL DEFAULT 0, " +
+                        "`shared` INTEGER NOT NULL DEFAULT 0, " +
+                        "PRIMARY KEY(`accountId`, `chatId`)",
+                    "`chatId`, `name`, `createdAtEpochSeconds`, `accountId`, " +
+                        "`coverMessageId`, `coverThumbPath`, `offline`, `shared`",
+                )
+                recreate(
+                    "files",
+                    "`chatId` INTEGER NOT NULL, `messageId` INTEGER NOT NULL, " +
+                        "`name` TEXT NOT NULL, `sizeBytes` INTEGER NOT NULL, " +
+                        "`sha256` TEXT NOT NULL, `mimeType` TEXT NOT NULL, " +
+                        "`epochSeconds` INTEGER NOT NULL, `tdFileId` INTEGER NOT NULL, " +
+                        "`thumbTdFileId` INTEGER NOT NULL, `localPath` TEXT, " +
+                        "`thumbPath` TEXT, `durationSeconds` INTEGER NOT NULL, " +
+                        "`partCount` INTEGER NOT NULL DEFAULT 1, " +
+                        "`partsPresent` INTEGER NOT NULL DEFAULT 1, " +
+                        "`relativePath` TEXT NOT NULL DEFAULT '', " +
+                        "`accountId` TEXT NOT NULL DEFAULT 'default', " +
+                        "`trashedAtMs` INTEGER NOT NULL DEFAULT 0, " +
+                        "`offline` INTEGER NOT NULL DEFAULT 0, " +
+                        "PRIMARY KEY(`accountId`, `chatId`, `messageId`)",
+                    "`chatId`, `messageId`, `name`, `sizeBytes`, `sha256`, `mimeType`, " +
+                        "`epochSeconds`, `tdFileId`, `thumbTdFileId`, `localPath`, " +
+                        "`thumbPath`, `durationSeconds`, `partCount`, `partsPresent`, " +
+                        "`relativePath`, `accountId`, `trashedAtMs`, `offline`",
+                )
+                recreate(
+                    "file_parts",
+                    "`chatId` INTEGER NOT NULL, `groupSha256` TEXT NOT NULL, " +
+                        "`partIndex` INTEGER NOT NULL, `totalParts` INTEGER NOT NULL, " +
+                        "`messageId` INTEGER NOT NULL, `tdFileId` INTEGER NOT NULL, " +
+                        "`partSizeBytes` INTEGER NOT NULL, `partSha256` TEXT NOT NULL, " +
+                        "`accountId` TEXT NOT NULL DEFAULT 'default', " +
+                        "PRIMARY KEY(`accountId`, `chatId`, `groupSha256`, `partIndex`)",
+                    "`chatId`, `groupSha256`, `partIndex`, `totalParts`, `messageId`, " +
+                        "`tdFileId`, `partSizeBytes`, `partSha256`, `accountId`",
+                )
+                recreate(
+                    "backup_parts",
+                    "`mediaKey` TEXT NOT NULL, `partIndex` INTEGER NOT NULL, " +
+                        "`totalParts` INTEGER NOT NULL, `messageId` INTEGER NOT NULL, " +
+                        "`partSha256` TEXT NOT NULL, `updatedAtMs` INTEGER NOT NULL, " +
+                        "`accountId` TEXT NOT NULL DEFAULT 'default', " +
+                        "PRIMARY KEY(`accountId`, `mediaKey`, `partIndex`)",
+                    "`mediaKey`, `partIndex`, `totalParts`, `messageId`, " +
+                        "`partSha256`, `updatedAtMs`, `accountId`",
+                )
+                recreate(
+                    "backup_items",
+                    "`mediaKey` TEXT NOT NULL, `mediaId` INTEGER NOT NULL, " +
+                        "`volume` TEXT NOT NULL, `uri` TEXT NOT NULL, " +
+                        "`displayName` TEXT NOT NULL, `mimeType` TEXT NOT NULL, " +
+                        "`sizeBytes` INTEGER NOT NULL, " +
+                        "`dateModifiedSeconds` INTEGER NOT NULL, " +
+                        "`dateTakenMs` INTEGER NOT NULL, `bucketId` INTEGER NOT NULL, " +
+                        "`bucketName` TEXT NOT NULL, `kind` TEXT NOT NULL, " +
+                        "`folderName` TEXT NOT NULL, `folderChatId` INTEGER NOT NULL, " +
+                        "`sha256` TEXT, `state` TEXT NOT NULL, " +
+                        "`attempts` INTEGER NOT NULL, `lastError` TEXT, " +
+                        "`messageId` INTEGER NOT NULL, `updatedAtMs` INTEGER NOT NULL, " +
+                        "`accountId` TEXT NOT NULL DEFAULT 'default', " +
+                        "PRIMARY KEY(`accountId`, `mediaKey`)",
+                    "`mediaKey`, `mediaId`, `volume`, `uri`, `displayName`, `mimeType`, " +
+                        "`sizeBytes`, `dateModifiedSeconds`, `dateTakenMs`, `bucketId`, " +
+                        "`bucketName`, `kind`, `folderName`, `folderChatId`, `sha256`, " +
+                        "`state`, `attempts`, `lastError`, `messageId`, `updatedAtMs`, " +
+                        "`accountId`",
+                )
+                recreate(
+                    "backup_folders",
+                    "`folderKey` TEXT NOT NULL, `bucketId` INTEGER NOT NULL, " +
+                        "`bucketName` TEXT NOT NULL, `kind` TEXT NOT NULL, " +
+                        "`folderName` TEXT NOT NULL, `chatId` INTEGER NOT NULL, " +
+                        "`accountId` TEXT NOT NULL DEFAULT 'default', " +
+                        "PRIMARY KEY(`accountId`, `folderKey`)",
+                    "`folderKey`, `bucketId`, `bucketName`, `kind`, `folderName`, " +
+                        "`chatId`, `accountId`",
+                )
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `accounts` (" +
+                        "`slotId` TEXT NOT NULL, `userId` TEXT NOT NULL, " +
+                        "`displayName` TEXT NOT NULL, `addedAtMs` INTEGER NOT NULL, " +
+                        "`backupTarget` INTEGER NOT NULL DEFAULT 0, " +
+                        "PRIMARY KEY(`slotId`))",
+                )
+            }
+        }
+
         fun get(context: Context): IndexDb = instance ?: synchronized(this) {
             instance ?: Room.databaseBuilder(
                 context.applicationContext,
                 IndexDb::class.java,
                 "televault-index.db",
-            ).addMigrations(MIGRATION_1_2, MIGRATION_2_3)
+            ).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
                 // Only unknown future/older schemas fall back; 1 -> 2 keeps
                 // the index and adds the backup tables.
                 .fallbackToDestructiveMigration()

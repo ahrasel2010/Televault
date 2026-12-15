@@ -93,6 +93,14 @@ object Phase3Logic {
     fun trashExpired(trashedAtMs: Long, nowMs: Long): Boolean =
         trashedAtMs > 0 && nowMs - trashedAtMs >= TRASH_RETENTION_MS
 
+    /** Short "days left" label shown on Trash gallery cells. */
+    fun trashDaysLabel(trashedAtMs: Long, nowMs: Long): String =
+        when (val days = trashDaysLeft(trashedAtMs, nowMs)) {
+            0 -> "Deleting soon"
+            1 -> "1 day left"
+            else -> "$days days left"
+        }
+
     // ---- Local file manager ----
 
     /**

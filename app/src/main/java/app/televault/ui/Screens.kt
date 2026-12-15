@@ -1433,6 +1433,7 @@ internal fun GalleryCell(
     marked: Boolean,
     onClick: () -> Unit,
     onLongClick: () -> Unit,
+    extraLine: String? = null,
 ) {
     val kind = mediaKindOf(file.mimeType, file.name)
     val thumbPath by produceState<String?>(
@@ -1537,6 +1538,15 @@ internal fun GalleryCell(
                 fontSize = 10.sp,
                 maxLines = 1,
             )
+            if (extraLine != null) {
+                Text(
+                    extraLine,
+                    color = Color.White,
+                    fontSize = 10.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
         }
     }
 }
@@ -1783,6 +1793,7 @@ internal fun openExternally(context: android.content.Context, path: String, mime
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun FoldersScreen(viewModel: AppViewModel) {
     val foldersState by viewModel.folders.collectAsState()
@@ -1838,9 +1849,10 @@ private fun FoldersScreen(viewModel: AppViewModel) {
                             (if (folder.offline) " • Offline" else "") +
                             (if (folder.shared) " • Shared" else ""),
                     )
-                    Row(
+                    FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                        modifier = Modifier.fillMaxWidth(),
                     ) {
                         OutlinedButton(onClick = { renameTarget = folder }) { Text("Rename") }
                         OutlinedButton(onClick = { coverTarget = folder }) { Text("Cover") }

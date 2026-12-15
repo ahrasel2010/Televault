@@ -576,13 +576,32 @@ internal fun TrashCard(viewModel: AppViewModel) {
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun TrashDialog(viewModel: AppViewModel, onDismiss: () -> Unit) {
     val trash by viewModel.trashFiles.collectAsState()
-    var deleteTarget by remember { mutableStateOf<FileEntity?>(null) }
+    var kindFilter by remember { mutableStateOf<MediaKind?>(null) }
+    var marked by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var confirmDeleteMarked by remember { mutableStateOf(false) }
     var confirmEmpty by remember { mutableStateOf(false) }
     val nowMs = remember { System.currentTimeMillis() }
     val sorted = remember(trash) { trash.sortedBy { it.trashedAtMs } }
+    val visible = remember(sorted, kindFilter) {
+        if (kindFilter == null) {
+            sorted
+        } else {
+            sorted.filter { mediaKindOf(it.mimeType, it.name) == kindFilter }
+        }
+    }
+    // Drop marks for files that left Trash (restored/deleted elsewhere).
+    val markedFiles = remember(sorted, marked) {
+        sorted.filter { phase3FileKey(it) in marked }
+    }
+
+    fun toggleMarked(file: FileEntity) {
+        val key = phase3FileKey(file)
+        marked = if (key in marked) marked - key else marked + key
+    }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -591,49 +610,99 @@ private fun TrashDialog(viewModel: AppViewModel, onDismiss: () -> Unit) {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
                     "Files here are deleted permanently after 30 days. " +
-                        "Restore brings a file back to its folder.",
+                        "Tap files to select them, then Restore brings them " +
+                        "back to their folder.",
                     style = MaterialTheme.typography.bodySmall,
                 )
                 if (sorted.isEmpty()) {
                     Text("Trash is empty.")
                 } else {
-                    LazyColumn(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(max = 420.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
-                        items(sorted, key = { phase3FileKey(it) }) { file ->
-                            val daysLeft = Phase3Logic.trashDaysLeft(file.trashedAtMs, nowMs)
-                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                Text(
-                                    file.name,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
+                        FilterChip(
+                            selected = kindFilter == null,
+                            onClick = { kindFilter = null },
+                            label = { Text("All (${sorted.size})") },
+                        )
+                        listOf(
+                            MediaKind.Photo to "Photos",
+                            MediaKind.Video to "Videos",
+                            MediaKind.File to "Files",
+                        ).forEach { (kind, label) ->
+                            val count = sorted.count {
+                                mediaKindOf(it.mimeType, it.name) == kind
+                            }
+                            FilterChip(
+                                selected = kindFilter == kind,
+                                onClick = { kindFilter = kind },
+                                label = { Text("$label ($count)") },
+                            )
+                        }
+                    }
+                    Text(
+                        if (markedFiles.isEmpty()) {
+                            "Tap or long-press a file to select it."
+                        } else {
+                            "${markedFiles.size} selected"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        OutlinedButton(
+                            onClick = {
+                                marked = visible.map { phase3FileKey(it) }.toSet()
+                            },
+                            enabled = visible.isNotEmpty(),
+                        ) { Text("Select all") }
+                        OutlinedButton(
+                            onClick = { marked = emptySet() },
+                            enabled = markedFiles.isNotEmpty(),
+                        ) { Text("Clear") }
+                        Button(
+                            onClick = {
+                                viewModel.restoreFromTrash(markedFiles)
+                                marked = emptySet()
+                            },
+                            enabled = markedFiles.isNotEmpty(),
+                        ) { Text("Restore") }
+                        TextButton(
+                            onClick = { confirmDeleteMarked = true },
+                            enabled = markedFiles.isNotEmpty(),
+                        ) {
+                            Text(
+                                "Delete permanently",
+                                color = MaterialTheme.colorScheme.error,
+                            )
+                        }
+                    }
+                    if (visible.isEmpty()) {
+                        Text("No files of this type in Trash.")
+                    } else {
+                        LazyVerticalGrid(
+                            columns = GridCells.Fixed(3),
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(max = 380.dp),
+                        ) {
+                            items(visible, key = { phase3FileKey(it) }) { file ->
+                                GalleryCell(
+                                    viewModel = viewModel,
+                                    file = file,
+                                    marked = phase3FileKey(file) in marked,
+                                    onClick = { toggleMarked(file) },
+                                    onLongClick = { toggleMarked(file) },
+                                    extraLine = Phase3Logic.trashDaysLabel(
+                                        file.trashedAtMs,
+                                        nowMs,
+                                    ),
                                 )
-                                Text(
-                                    formatBytes(file.sizeBytes) + " • " + when {
-                                        daysLeft > 1 -> "$daysLeft days left"
-                                        daysLeft == 1 -> "1 day left"
-                                        else -> "deleting soon"
-                                    },
-                                    style = MaterialTheme.typography.bodySmall,
-                                )
-                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    OutlinedButton(
-                                        onClick = {
-                                            viewModel.restoreFromTrash(listOf(file))
-                                        },
-                                    ) { Text("Restore") }
-                                    TextButton(
-                                        onClick = { deleteTarget = file },
-                                    ) {
-                                        Text(
-                                            "Delete permanently",
-                                            color = MaterialTheme.colorScheme.error,
-                                        )
-                                    }
-                                }
                             }
                         }
                     }
@@ -653,16 +722,17 @@ private fun TrashDialog(viewModel: AppViewModel, onDismiss: () -> Unit) {
         },
     )
 
-    deleteTarget?.let { file ->
+    if (confirmDeleteMarked && markedFiles.isNotEmpty()) {
         Phase3ConfirmDialog(
             title = "Delete permanently?",
-            text = "\"${file.name}\" will be deleted from Telegram forever. " +
-                "This cannot be undone.",
+            text = "${markedFiles.size} file(s) will be deleted from " +
+                "Telegram forever. This cannot be undone.",
             confirmLabel = "Delete",
-            onDismiss = { deleteTarget = null },
+            onDismiss = { confirmDeleteMarked = false },
             onConfirm = {
-                deleteTarget = null
-                viewModel.deletePermanently(listOf(file))
+                confirmDeleteMarked = false
+                viewModel.deletePermanently(markedFiles)
+                marked = emptySet()
             },
         )
     }
@@ -675,6 +745,7 @@ private fun TrashDialog(viewModel: AppViewModel, onDismiss: () -> Unit) {
             onDismiss = { confirmEmpty = false },
             onConfirm = {
                 confirmEmpty = false
+                marked = emptySet()
                 viewModel.emptyTrash()
             },
         )
@@ -974,6 +1045,7 @@ internal fun ShareToTelegramDialog(
 // 6. Share a folder (invite link + members)
 // ---------------------------------------------------------------------
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun FolderShareDialog(
     viewModel: AppViewModel,
@@ -1064,7 +1136,10 @@ internal fun FolderShareDialog(
                     SelectionContainer {
                         Text(inviteLink!!, style = MaterialTheme.typography.bodySmall)
                     }
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
                         OutlinedButton(
                             onClick = {
                                 clipboard.setText(AnnotatedString(inviteLink!!))

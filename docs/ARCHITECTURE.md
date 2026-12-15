@@ -181,7 +181,9 @@ TeleVault ফোনের file manager হিসেবেও কাজ করব
   folder/kind/তারিখ/size filter (`Phase3Logic.matchesSearch`)।
 - **Dashboard:** মোট GB (`formatGb`), Photos/Videos/Files ও folder
   অনুযায়ী, Trash/offline size, বড় ফাইল, এই মাসের upload, free space।
-- **Trash:** delete এখন `files.trashedAtMs` বসায়; Telegram message
+- **Trash:** UI gallery-র মতো thumbnail grid (0.3.2; All/Photos/Videos/Files
+  filter, tap/long-press mark, একসঙ্গে Restore/Delete permanently)।
+  Delete এখন `files.trashedAtMs` বসায়; Telegram message
   ৩০ দিন থাকে, Restore-এ ফিরে আসে, মেয়াদ পার হলে অ্যাপ খোলার সময়
   permanent delete (split সব part + duplicate messageসহ)। Rescan
   trashed অবস্থা ধরে রাখে (hash মিললেও), Auto Backup tombstone

@@ -85,6 +85,15 @@ class Phase3LogicTest {
     }
 
     @Test
+    fun trashDaysLabelWording() {
+        val trashed = 1_000_000_000_000L
+        val day = 24L * 60 * 60 * 1000
+        assertEquals("30 days left", Phase3Logic.trashDaysLabel(trashed, trashed))
+        assertEquals("1 day left", Phase3Logic.trashDaysLabel(trashed, trashed + 29 * day))
+        assertEquals("Deleting soon", Phase3Logic.trashDaysLabel(trashed, trashed + 30 * day))
+    }
+
+    @Test
     fun dangerousPathsFlagged() {
         assertTrue(Phase3Logic.isDangerousPath("/storage/emulated/0"))
         assertTrue(Phase3Logic.isDangerousPath("/storage/emulated/0/Android/data/com.x"))

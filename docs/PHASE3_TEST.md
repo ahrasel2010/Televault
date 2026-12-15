@@ -18,7 +18,10 @@ Update install (uninstall/login লাগবে না)। প্রথম খ�
 
 ## ৩. Trash
 - [ ] Gallery থেকে Delete -> "Move to Trash", ফাইল Gallery থেকে সরে
-- [ ] Settings > Trash-এ ফাইল, বাকি দিন (৩০ থেকে কমছে) দেখায়
+- [ ] Settings > Trash gallery-র মতো thumbnail grid: ছবি/ভিডিও (durationসহ),
+      নাম ও বাকি দিন দেখা যায়; All/Photos/Videos/Files filter কাজ করে
+- [ ] Trash-এ tap/long-press mark, Select all/Clear, একসঙ্গে Restore /
+      Delete permanently হয়
 - [ ] Restore করলে ফাইল আসল folder-এ ফিরে আসে
 - [ ] আবার Trash করে Refresh/rescan — ফাইল Gallery-তে ফিরে আসে না
 - [ ] Delete permanently (confirmationসহ) — Telegram থেকেও মোছে

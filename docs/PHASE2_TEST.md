@@ -1,7 +1,7 @@
 # Phase 2 — Auto Backup + বড় ফাইল (split) ফোনে টেস্ট checklist
 
 APK: GitHub Actions artifact থেকে নামিয়ে install করো।
-**0.2.3-phase2 update:** আগেরটার ওপরেই update install হবে (stable
+**0.2.4-phase2 update:** আগেরটার ওপরেই update install হবে (stable
 signing), uninstall লাগবে না, ডাটা/লগইন থাকবে। (Phase 2-র প্রথম build-এর
 সময় একবার uninstall লেগেছিল; সেটা হয়ে গেছে।)
 
@@ -176,3 +176,9 @@ signing), uninstall লাগবে না, ডাটা/লগইন থাক�
 ## ফল জানানো
 কোন ধাপে আটকালে Settings-এর Diagnostics screenshot পাঠাও
 (গোপন তথ্য auto-hide করা থাকে)।
+
+## 0.2.4 — ভিডিও কালো স্ক্রিন fix টেস্ট
+- [ ] Videos ট্যাবে ছোট ভিডিও (WhatsApp) চাপ দিলে ছবিসহ play হয়, শুধু শব্দ নয়
+- [ ] বড় ভিডিও (68 MB) চাপ দিলে streaming-এ ছবিসহ play শুরু হয়
+- [ ] Player-এর নিচে codec লাইন (যেমন H.264 • 1920×1080) দেখায়
+- [ ] Seek করলে ছবি আটকে থাকে না

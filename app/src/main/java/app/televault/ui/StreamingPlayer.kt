@@ -4,12 +4,14 @@ import android.net.Uri
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -26,12 +28,17 @@ import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.BaseDataSource
 import androidx.media3.datasource.DataSpec
+import androidx.media3.common.Tracks
+import androidx.media3.common.VideoSize
+import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.ui.PlayerView
 import app.televault.core.Diagnostics
+import app.televault.core.PlayerLogic
 import app.televault.data.FileEntity
 import app.televault.td.TelegramRepository
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import java.io.File
@@ -189,9 +196,19 @@ fun StreamingVideoPlayer(
     val context = LocalContext.current
     var buffering by remember(file.chatId, file.messageId) { mutableStateOf(true) }
     var error by remember(file.chatId, file.messageId) { mutableStateOf<String?>(null) }
+    var videoAspect by remember(file.chatId, file.messageId) { mutableStateOf(16f / 9f) }
+    var codecLine by remember(file.chatId, file.messageId) { mutableStateOf<String?>(null) }
+    var firstFrame by remember(file.chatId, file.messageId) { mutableStateOf(false) }
+    var blackScreen by remember(file.chatId, file.messageId) { mutableStateOf(false) }
 
     val player = remember(file.chatId, file.messageId, localPath) {
-        ExoPlayer.Builder(context).build().apply {
+        // Decoder fallback: if the first (hardware) decoder cannot
+        // render this codec/profile — e.g. HEVC 10-bit/HDR from a
+        // phone camera — ExoPlayer retries with the next decoder
+        // instead of playing audio over a black screen.
+        val renderersFactory = DefaultRenderersFactory(context)
+            .setEnableDecoderFallback(true)
+        ExoPlayer.Builder(context, renderersFactory).build().apply {
             val mediaItem = MediaItem.fromUri(
                 localPath?.let { Uri.fromFile(File(it)) }
                     ?: Uri.parse("televault://stream/${file.chatId}/${file.messageId}"),
@@ -230,6 +247,40 @@ fun StreamingVideoPlayer(
                     "Tap Download to fetch the whole file, then play."
                 Diagnostics.log("stream", "player error: ${playerError.message}")
             }
+
+            override fun onVideoSizeChanged(videoSize: VideoSize) {
+                videoAspect = PlayerLogic.aspectRatio(
+                    videoSize.width,
+                    videoSize.height,
+                    videoSize.unappliedRotationDegrees,
+                )
+                Diagnostics.log(
+                    "stream",
+                    "video size ${videoSize.width}x${videoSize.height} " +
+                        "rotation ${videoSize.unappliedRotationDegrees}",
+                )
+            }
+
+            override fun onTracksChanged(tracks: Tracks) {
+                val format = tracks.groups
+                    .firstOrNull { it.type == C.TRACK_TYPE_VIDEO }
+                    ?.getTrackFormat(0)
+                if (format != null) {
+                    codecLine = PlayerLogic.codecSummary(
+                        format.sampleMimeType,
+                        format.width,
+                        format.height,
+                        format.frameRate,
+                        format.bitrate,
+                    )
+                    Diagnostics.log("stream", "video track: $codecLine")
+                }
+            }
+
+            override fun onRenderedFirstFrame() {
+                firstFrame = true
+                blackScreen = false
+            }
         }
         player.addListener(listener)
         onDispose {
@@ -243,6 +294,27 @@ fun StreamingVideoPlayer(
         }
     }
 
+    // Black-screen watchdog: audio playing but no frame rendered
+    // means the decoder/surface path failed silently. Say so and
+    // point at Open externally instead of a mute black box.
+    LaunchedEffect(player) {
+        var playingForMs = 0L
+        while (true) {
+            delay(1_000)
+            if (player.isPlaying && !firstFrame) {
+                playingForMs += 1_000
+                if (PlayerLogic.isBlackScreen(true, firstFrame, playingForMs)) {
+                    blackScreen = true
+                    Diagnostics.log(
+                        "stream",
+                        "black screen: playing ${playingForMs}ms, no frame, $codecLine",
+                    )
+                    break
+                }
+            }
+        }
+    }
+
     Column {
         Box(modifier = Modifier.fillMaxWidth()) {
             AndroidView(
@@ -250,15 +322,35 @@ fun StreamingVideoPlayer(
                     PlayerView(ctx).apply {
                         this.player = player
                         useController = true
+                        // TextureView, not the default SurfaceView:
+                        // a SurfaceView inside a Compose dialog can
+                        // stay black (audio only) on some devices
+                        // because its separate window layer does not
+                        // composite with the dialog. TextureView
+                        // renders in the normal view hierarchy.
+                        setSurfaceType(PlayerView.SURFACE_TYPE_TEXTURE_VIEW)
+                        resizeMode =
+                            androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_FIT
                     }
                 },
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(240.dp),
+                    .aspectRatio(videoAspect)
+                    .heightIn(max = 360.dp),
             )
             if (buffering && error == null) {
                 CircularProgressIndicator(modifier = Modifier.align(Alignment.Center))
             }
+        }
+        if (codecLine != null) {
+            Text(codecLine!!, style = MaterialTheme.typography.bodySmall)
+        }
+        if (blackScreen && error == null) {
+            Text(
+                "Video picture is not showing on this phone (sound only). " +
+                    "Use \"Open externally\" below to watch it.",
+                color = MaterialTheme.colorScheme.error,
+            )
         }
         if (error != null) {
             Text(error!!, color = MaterialTheme.colorScheme.error)

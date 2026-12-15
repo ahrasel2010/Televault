@@ -51,9 +51,11 @@ class MainActivity : FragmentActivity() {
 
     override fun onStop() {
         super.onStop()
-        // Leaving the app locks the Vault (master key wiped). A
-        // transfer already running continues; its pending Vault
+        // Leaving the app locks the Vault (master key wiped), except
+        // during a short grace window for the system file picker /
+        // permission dialog / document viewer we just launched.
+        // A transfer already running continues; its pending Vault
         // record makes it resumable after the next unlock.
-        if (::viewModel.isInitialized) viewModel.vault.lock()
+        if (::viewModel.isInitialized) viewModel.vault.lockOnBackground()
     }
 }

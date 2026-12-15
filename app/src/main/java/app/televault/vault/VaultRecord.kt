@@ -103,6 +103,17 @@ object VaultRecordCodec {
             if (idx > 0) fields[line.substring(0, idx)] = line.substring(idx + 1)
         }
         val itemId = dec(fields["id"]).ifBlank { return null }
+        // Reject corrupt records instead of silently mangling them
+        // (negative sizes/times made items vanish from both lists).
+        val sizeBytes = fields["size"]?.toLongOrNull() ?: return null
+        val encryptedSize = fields["encSize"]?.toLongOrNull() ?: return null
+        val trashedAt = fields["trashed"]?.toLongOrNull() ?: 0
+        val updatedAt = fields["updated"]?.toLongOrNull() ?: 0
+        if (sizeBytes < 0 || encryptedSize < 0 || trashedAt < 0 ||
+            updatedAt < 0
+        ) {
+            return null
+        }
         val parts = fields["parts"].orEmpty()
             .split(",")
             .filter { it.isNotBlank() }
@@ -121,13 +132,24 @@ object VaultRecordCodec {
                     )
                 }
             }
+        if (parts.isNotEmpty()) {
+            val total = parts.first().totalParts
+            val indices = parts.map { it.partIndex }
+            if (total <= 0 || parts.any { it.totalParts != total } ||
+                indices.distinct().size != indices.size ||
+                indices.any { it < 0 || it >= total } ||
+                parts.any { it.sizeBytes < 0 || it.messageId < 0 }
+            ) {
+                return null
+            }
+        }
         return VaultItemRecord(
             itemId = itemId,
             meta = VaultFileMeta(
                 name = dec(fields["name"]).ifBlank { "file" },
                 mimeType = dec(fields["mime"])
                     .ifBlank { "application/octet-stream" },
-                sizeBytes = fields["size"]?.toLongOrNull() ?: 0,
+                sizeBytes = sizeBytes,
                 sha256 = fields["sha"].orEmpty(),
                 createdAtMs = fields["created"]?.toLongOrNull() ?: 0,
                 album = dec(fields["album"]),
@@ -135,7 +157,7 @@ object VaultRecordCodec {
                 durationSeconds = fields["dur"]?.toIntOrNull() ?: 0,
                 originalPath = dec(fields["orig"]),
             ),
-            encryptedSize = fields["encSize"]?.toLongOrNull() ?: 0,
+            encryptedSize = encryptedSize,
             encryptedSha256 = fields["encSha"].orEmpty(),
             messageId = fields["msg"]?.toLongOrNull() ?: 0,
             tdFileId = fields["file"]?.toIntOrNull() ?: 0,
@@ -143,22 +165,52 @@ object VaultRecordCodec {
             thumbMessageId = fields["thumbMsg"]?.toLongOrNull() ?: 0,
             thumbTdFileId = fields["thumbFile"]?.toIntOrNull() ?: 0,
             thumbSha256 = fields["thumbSha"].orEmpty(),
-            trashedAtMs = fields["trashed"]?.toLongOrNull() ?: 0,
-            updatedAtMs = fields["updated"]?.toLongOrNull() ?: 0,
+            trashedAtMs = trashedAt,
+            updatedAtMs = updatedAt,
             sourceKind = dec(fields["src"]),
             sourceChatId = fields["srcChat"]?.toLongOrNull() ?: 0,
             sourceMessageId = fields["srcMsg"]?.toLongOrNull() ?: 0,
         )
     }
 
-    /** Manifest plaintext: records separated by a line of dashes. */
-    fun encodeManifest(records: List<VaultItemRecord>): String =
-        records.joinToString("\n---\n") { encode(it) }
+    /**
+     * Manifest plaintext: records separated by a line of dashes,
+     * plus deletion tombstones ("tomb=<id>@<deletedAtMs>") so a file
+     * permanently deleted on one phone does not resurrect from
+     * another phone's local index on the next sync.
+     */
+    fun encodeManifest(
+        records: List<VaultItemRecord>,
+        tombstones: Map<String, Long> = emptyMap(),
+    ): String {
+        val body = records.joinToString("\n---\n") { encode(it) }
+        if (tombstones.isEmpty()) return body
+        val tombs = tombstones.entries
+            .sortedBy { it.key }
+            .joinToString("\n") { "tomb=${enc(it.key)}@${it.value}" }
+        return if (body.isBlank()) tombs else "$body\n---\n$tombs"
+    }
 
     fun decodeManifest(text: String): List<VaultItemRecord> =
         text.split("\n---\n")
-            .filter { it.isNotBlank() }
+            .filter { it.isNotBlank() && !it.trimStart().startsWith("tomb=") }
             .mapNotNull { decode(it) }
+
+    fun decodeTombstones(text: String): Map<String, Long> =
+        text.lineSequence()
+            .filter { it.startsWith("tomb=") }
+            .mapNotNull { line ->
+                val rest = line.removePrefix("tomb=")
+                val at = rest.lastIndexOf('@')
+                if (at <= 0) {
+                    null
+                } else {
+                    val id = dec(rest.substring(0, at))
+                    val ts = rest.substring(at + 1).toLongOrNull()
+                    if (id.isBlank() || ts == null || ts < 0) null else id to ts
+                }
+            }
+            .toMap()
 }
 
 /** Vault key-header text message (wrapped keys are ciphertext). */
@@ -170,16 +222,27 @@ object VaultKeyHeader {
 
     /** Returns (wrappedPin, wrappedRecovery) or null. */
     fun decode(text: String?): Pair<String, String>? {
-        if (text.isNullOrBlank() || !text.startsWith(PREFIX)) return null
-        var pin = ""
-        var recovery = ""
-        for (line in text.lineSequence().drop(1)) {
+        if (text.isNullOrBlank()) return null
+        val lines = text.lineSequence().toList()
+        if (lines.firstOrNull()?.trim() != PREFIX) return null
+        var pin: String? = null
+        var recovery: String? = null
+        for (line in lines.drop(1)) {
             when {
-                line.startsWith("pin=") -> pin = line.removePrefix("pin=").trim()
-                line.startsWith("recovery=") ->
+                line.startsWith("pin=") -> {
+                    if (pin != null) return null
+                    pin = line.removePrefix("pin=").trim()
+                }
+                line.startsWith("recovery=") -> {
+                    if (recovery != null) return null
                     recovery = line.removePrefix("recovery=").trim()
+                }
             }
         }
-        return if (pin.isNotBlank()) pin to recovery else null
+        return if (!pin.isNullOrBlank() && !recovery.isNullOrBlank()) {
+            pin to recovery
+        } else {
+            null
+        }
     }
 }

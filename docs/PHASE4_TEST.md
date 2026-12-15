@@ -1,4 +1,13 @@
-# TeleVault Phase 4 — ফোন টেস্ট (0.4.0-phase4)
+# TeleVault Phase 4 — ফোন টেস্ট (0.4.1-phase4)
+
+0.4.1 fix: Vault-এর সব স্ক্রিনে **← Back** বোতাম + ফোনের back gesture (unlocked থেকে back = lock করে Gallery-তে ফেরা; Trash/selection থেকে back আগে সেটাই বন্ধ করে)। Recovery Key: setup-এ Step 2 হিসেবে বাধ্যতামূলক dialog, unlock স্ক্রিনে **Forgot PIN? Use Recovery Key** বোতাম, Vault Settings → **Recovery Key** অংশে current PIN দিয়ে নতুন key তৈরি (পুরোনো বাতিল) — 0.4.0-তে key কখনো দেখাই হয়নি, তাই আগে Settings থেকে নতুন key বানিয়ে লিখে রাখো। Documents picker
+থেকে ফিরলে Vault unlock থাকবে। Files tab-এর header compact (⋮ menu-তে
+sort/hidden/new folder/download/refresh), ছবি/ভিডিও thumbnail দেখাবে,
+scroll করলে search সরে যাবে। Full audit fix: setup double-tap guard,
+manifest tombstone/merge/dirty-retry, PIN/recovery rotation sync, decoy
+recovery unlock, wrong-PIN delay+intruder count persistent, fingerprint
+key cancel-এ নষ্ট হবে না, delete সৎ message, file manager symlink/
+overwrite-atomic/case-rename/state-saveable।
 
 একটা করে ধাপ করো, প্রতিটার পর ফল জানাও (screenshot দিলে ভালো)।
 **আসল দরকারি ফাইল দিয়ে প্রথমে টেস্ট কোরো না** — আগে কপি/টেস্ট ফাইল।

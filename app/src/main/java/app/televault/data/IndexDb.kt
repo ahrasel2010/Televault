@@ -219,6 +219,7 @@ data class VaultPartEntity(
     val messageId: Long,
     val tdFileId: Int,
     val partSizeBytes: Long,
+    @ColumnInfo(defaultValue = "''") val sha256: String = "",
 )
 
 data class BackupCounts(
@@ -677,7 +678,7 @@ abstract class IndexDao {
         FilePartEntity::class, BackupPartEntity::class, AccountEntity::class,
         VaultEntity::class, VaultItemEntity::class, VaultPartEntity::class,
     ],
-    version = 5,
+    version = 6,
     exportSchema = false,
 )
 abstract class IndexDb : RoomDatabase() {
@@ -915,6 +916,16 @@ abstract class IndexDb : RoomDatabase() {
             }
         }
 
+        /** Phase 4 fix: split-part hash for safe resume reuse. */
+        val MIGRATION_5_6 = object : Migration(5, 6) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "ALTER TABLE `vault_parts` ADD COLUMN `sha256` " +
+                        "TEXT NOT NULL DEFAULT ''",
+                )
+            }
+        }
+
         fun get(context: Context): IndexDb = instance ?: synchronized(this) {
             instance ?: Room.databaseBuilder(
                 context.applicationContext,
@@ -922,6 +933,7 @@ abstract class IndexDb : RoomDatabase() {
                 "televault-index.db",
             ).addMigrations(
                 MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5,
+                MIGRATION_5_6,
             )
                 // Only unknown future/older schemas fall back; 1 -> 2 keeps
                 // the index and adds the backup tables.

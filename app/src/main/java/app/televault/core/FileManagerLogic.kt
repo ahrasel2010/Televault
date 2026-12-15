@@ -104,7 +104,10 @@ object FileManagerLogic {
     fun isValidName(name: String): Boolean {
         val trimmed = name.trim()
         if (trimmed.isEmpty() || trimmed == "." || trimmed == "..") return false
-        if (trimmed.length > 255) return false
+        // Filesystem limit is 255 BYTES; a long Bangla/CJK name can
+        // pass a character check and still fail to create.
+        if (trimmed.toByteArray(Charsets.UTF_8).size > 255) return false
+        if (trimmed.endsWith(".")) return false
         return trimmed.none { it in "/\\:*?\"<>|" || it.code < 0x20 }
     }
 

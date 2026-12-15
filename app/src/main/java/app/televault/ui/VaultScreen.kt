@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.Intent
 import android.graphics.Bitmap
 import android.net.Uri
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.biometric.BiometricManager
@@ -78,12 +79,16 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.ui.PlayerView
 import app.televault.core.MediaKind
+import app.televault.core.VaultBackAction
+import app.televault.core.vaultBackAction
 import app.televault.core.formatBytes
 import app.televault.core.mediaKindOf
 import app.televault.vault.VaultDecryptor
 import app.televault.vault.VaultItemRecord
 import app.televault.vault.VaultState
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.launch
 import java.io.IOException
 import java.text.SimpleDateFormat
@@ -97,9 +102,10 @@ import java.util.Locale
  * (MainActivity). Decoy Vault looks exactly like the real one.
  */
 @Composable
-fun VaultScreen(viewModel: AppViewModel) {
+fun VaultScreen(viewModel: AppViewModel, onExit: () -> Unit = {}) {
     val vault = viewModel.vault
     val state by vault.state.collectAsState()
+    val pendingRecoveryKey by vault.pendingRecoveryKey.collectAsState()
     DisposableEffect(Unit) {
         viewModel.setSecureScreen(true)
         vault.refresh()
@@ -111,36 +117,71 @@ fun VaultScreen(viewModel: AppViewModel) {
             vault.checkAutoLock()
         }
     }
+    // System back / gesture: setup, unlock and loading leave the
+    // Vault tab; the unlocked Vault layers its own back handling
+    // (selection -> album filter -> Trash -> lock and exit). While
+    // the mandatory Recovery Key dialog is up, back does nothing
+    // until the key is saved — that dialog has its own Done exit.
+    BackHandler(
+        enabled = state !is VaultState.Unlocked &&
+            pendingRecoveryKey == null,
+    ) { onExit() }
     Column(
         modifier = Modifier.fillMaxSize(),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         when (val current = state) {
-            is VaultState.Loading -> Box(
-                Modifier.fillMaxWidth().padding(24.dp),
-                contentAlignment = Alignment.Center,
-            ) { CircularProgressIndicator() }
-            is VaultState.NotSetup -> VaultSetup(viewModel)
-            is VaultState.Locked -> VaultUnlock(viewModel, current)
-            is VaultState.Unlocked -> VaultContent(viewModel, current)
+            is VaultState.Loading -> Column(
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                VaultBackButton("Back to Gallery", onExit)
+                Box(
+                    Modifier.fillMaxWidth().padding(24.dp),
+                    contentAlignment = Alignment.Center,
+                ) { CircularProgressIndicator() }
+            }
+            is VaultState.NotSetup -> VaultSetup(viewModel, onExit)
+            is VaultState.Locked -> VaultUnlock(viewModel, current, onExit)
+            is VaultState.Unlocked -> VaultContent(viewModel, current, onExit)
+        }
+    }
+    // Shown over ANY Vault state: setup flips to Unlocked before the
+    // key returns, so this overlay (fed by VaultManager) is the only
+    // place the key reliably appears.
+    if (pendingRecoveryKey != null) {
+        RecoveryKeyDialog(pendingRecoveryKey!!) {
+            vault.consumePendingRecoveryKey()
         }
     }
 }
 
+/** Clearly visible way out of every Vault screen. */
 @Composable
-private fun VaultSetup(viewModel: AppViewModel) {
+private fun VaultBackButton(label: String, onClick: () -> Unit) {
+    OutlinedButton(onClick = onClick) { Text("← $label") }
+}
+
+@Composable
+private fun VaultSetup(viewModel: AppViewModel, onExit: () -> Unit) {
     val scope = rememberCoroutineScope()
     var pin by remember { mutableStateOf("") }
     var confirm by remember { mutableStateOf("") }
     var error by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
-    var recoveryKey by remember { mutableStateOf<String?>(null) }
 
     Column(
         modifier = Modifier.verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
+        VaultBackButton("Back to Gallery", onExit)
         Text("Private Vault", style = MaterialTheme.typography.titleLarge)
+        Text(
+            "Step 1 of 2: choose a PIN. Step 2: you will be shown a " +
+                "Recovery Key — you must save it before entering " +
+                "the Vault. It is the only way back in if you " +
+                "forget the PIN.",
+            style = MaterialTheme.typography.bodyMedium,
+        )
         Text(
             "Files in the Vault are encrypted on this phone before " +
                 "upload. Telegram only sees meaningless encrypted " +
@@ -188,8 +229,10 @@ private fun VaultSetup(viewModel: AppViewModel) {
                 if (error == null) {
                     busy = true
                     scope.launch {
+                        // On success the state flips to Unlocked and
+                        // the Recovery Key dialog appears over it
+                        // (VaultManager.pendingRecoveryKey).
                         runCatching { viewModel.vault.setupVault(pin) }
-                            .onSuccess { recoveryKey = it }
                             .onFailure {
                                 error = "Could not create Vault: ${it.message}"
                             }
@@ -198,10 +241,7 @@ private fun VaultSetup(viewModel: AppViewModel) {
                 }
             },
         ) { Text(if (busy) "Creating…" else "Create Vault") }
-    }
-
-    if (recoveryKey != null) {
-        RecoveryKeyDialog(recoveryKey!!) { recoveryKey = null }
+        TextButton(onClick = onExit) { Text("Cancel — back to Gallery") }
     }
 }
 
@@ -211,15 +251,17 @@ private fun RecoveryKeyDialog(recoveryKey: String, onDone: () -> Unit) {
     var saved by remember { mutableStateOf(false) }
     AlertDialog(
         onDismissRequest = {},
-        title = { Text("Save your Recovery Key") },
+        title = { Text("Step 2 of 2 — Save your Recovery Key") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
                     "This key opens the Vault if you forget the PIN. " +
-                        "It is shown only now. Write it down somewhere " +
+                        "It is shown only now and cannot be shown " +
+                        "again later (a new one can be created in " +
+                        "Vault Settings). Write it down somewhere " +
                         "safe — not in a screenshot inside this phone.",
                 )
-                Text(recoveryKey, style = MaterialTheme.typography.titleMedium)
+                Text(recoveryKey, style = MaterialTheme.typography.titleLarge)
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Checkbox(saved, { saved = it })
                     Text("I saved the Recovery Key")
@@ -239,7 +281,11 @@ private fun RecoveryKeyDialog(recoveryKey: String, onDone: () -> Unit) {
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun VaultUnlock(viewModel: AppViewModel, state: VaultState.Locked) {
+private fun VaultUnlock(
+    viewModel: AppViewModel,
+    state: VaultState.Locked,
+    onExit: () -> Unit,
+) {
     val vault = viewModel.vault
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
@@ -247,11 +293,13 @@ private fun VaultUnlock(viewModel: AppViewModel, state: VaultState.Locked) {
     var busy by remember { mutableStateOf(false) }
     var showRecovery by remember { mutableStateOf(false) }
     var recovery by remember { mutableStateOf("") }
+    BackHandler(enabled = showRecovery) { showRecovery = false }
 
     Column(
         modifier = Modifier.verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
+        VaultBackButton("Back to Gallery", onExit)
         Text("Vault locked", style = MaterialTheme.typography.titleLarge)
         OutlinedTextField(
             value = pin,
@@ -270,9 +318,12 @@ private fun VaultUnlock(viewModel: AppViewModel, state: VaultState.Locked) {
                 onClick = {
                     busy = true
                     scope.launch {
-                        vault.unlock(pin)
-                        pin = ""
-                        busy = false
+                        try {
+                            vault.unlock(pin)
+                        } finally {
+                            pin = ""
+                            busy = false
+                        }
                     }
                 },
             ) { Text(if (busy) "Unlocking…" else "Unlock") }
@@ -316,35 +367,66 @@ private fun VaultUnlock(viewModel: AppViewModel, state: VaultState.Locked) {
                     },
                 ) { Text("Fingerprint") }
             }
-            TextButton(onClick = { showRecovery = !showRecovery }) {
-                Text("Forgot PIN?")
-            }
+        }
+        if (!showRecovery) {
+            OutlinedButton(
+                onClick = { showRecovery = true },
+                modifier = Modifier.fillMaxWidth(),
+            ) { Text("Forgot PIN? Use Recovery Key") }
         }
         if (showRecovery) {
-            OutlinedTextField(
-                value = recovery,
-                onValueChange = { recovery = it },
-                label = { Text("Recovery Key") },
-                modifier = Modifier.fillMaxWidth(),
-            )
-            Button(
-                enabled = !busy && recovery.isNotBlank(),
-                onClick = {
-                    busy = true
-                    scope.launch {
-                        vault.unlockWithRecovery(recovery)
-                        recovery = ""
-                        busy = false
+            Card(modifier = Modifier.fillMaxWidth()) {
+                Column(
+                    Modifier.padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        "Unlock with Recovery Key",
+                        style = MaterialTheme.typography.titleMedium,
+                    )
+                    Text(
+                        "Enter the Recovery Key you saved when the " +
+                            "Vault was created. After unlocking, set " +
+                            "a new PIN in Vault Settings.",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    OutlinedTextField(
+                        value = recovery,
+                        onValueChange = { recovery = it },
+                        label = { Text("Recovery Key") },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Button(
+                        enabled = !busy && recovery.isNotBlank(),
+                        onClick = {
+                            busy = true
+                            scope.launch {
+                                try {
+                                    vault.unlockWithRecovery(recovery)
+                                } finally {
+                                    recovery = ""
+                                    busy = false
+                                }
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) { Text("Unlock with Recovery Key") }
+                    TextButton(onClick = { showRecovery = false }) {
+                        Text("← Back to PIN unlock")
                     }
-                },
-            ) { Text("Unlock with Recovery Key") }
+                }
+            }
         }
     }
 }
 
 @OptIn(ExperimentalLayoutApi::class, ExperimentalFoundationApi::class)
 @Composable
-private fun VaultContent(viewModel: AppViewModel, state: VaultState.Unlocked) {
+private fun VaultContent(
+    viewModel: AppViewModel,
+    state: VaultState.Unlocked,
+    onExit: () -> Unit,
+) {
     val vault = viewModel.vault
     val scope = rememberCoroutineScope()
     var kindTab by remember { mutableStateOf(0) }
@@ -353,6 +435,7 @@ private fun VaultContent(viewModel: AppViewModel, state: VaultState.Unlocked) {
     var showMediaPicker by remember { mutableStateOf(false) }
     var albumFilter by remember { mutableStateOf<String?>(null) }
     var albumName by remember { mutableStateOf("") }
+    var showAlbumField by remember { mutableStateOf(false) }
     var selected by remember { mutableStateOf<Set<String>>(emptySet()) }
     var viewing by remember { mutableStateOf<VaultItemRecord?>(null) }
     var renaming by remember { mutableStateOf<VaultItemRecord?>(null) }
@@ -361,7 +444,17 @@ private fun VaultContent(viewModel: AppViewModel, state: VaultState.Unlocked) {
     val documentPicker = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenMultipleDocuments(),
     ) { uris ->
-        if (uris.isNotEmpty()) vault.importUris(uris, albumName.trim())
+        vault.endExternalFlow()
+        if (uris.isNotEmpty()) {
+            if (vault.isUnlocked) {
+                vault.importUris(uris, albumName.trim())
+            } else {
+                viewModel.showNotice(
+                    "Vault locked while picking — unlock and try " +
+                        "again. Nothing was moved.",
+                )
+            }
+        }
     }
 
     LaunchedEffect(state.kind) {
@@ -379,25 +472,69 @@ private fun VaultContent(viewModel: AppViewModel, state: VaultState.Unlocked) {
             (albumFilter == null || record.meta.album == albumFilter)
     }
     val selectedRecords = state.items.filter { it.itemId in selected }
+    // If the filtered album disappears (rename/trash), don't strand
+    // the user on an empty grid with no chip left to clear.
+    LaunchedEffect(albums, albumFilter) {
+        if (albumFilter != null && albumFilter !in albums) {
+            albumFilter = null
+        }
+    }
+
+    // One back press undoes the innermost layer first; the final
+    // back locks the Vault and returns to the main tabs. Dialogs
+    // (viewer/settings/rename/delete/picker) take back themselves,
+    // so this handler stands down while any of them is open.
+    fun goBack() {
+        when (
+            vaultBackAction(
+                unlocked = true,
+                hasSelection = selected.isNotEmpty(),
+                hasAlbumFilter = albumFilter != null,
+                inTrash = showTrash,
+            )
+        ) {
+            VaultBackAction.ClearSelection -> selected = emptySet()
+            VaultBackAction.ClearAlbumFilter -> albumFilter = null
+            VaultBackAction.LeaveTrash -> {
+                showTrash = false
+                selected = emptySet()
+            }
+            VaultBackAction.LockAndExit, VaultBackAction.ExitToMain -> {
+                vault.lock()
+                onExit()
+            }
+        }
+    }
+    BackHandler(
+        enabled = viewing == null && !showSettings &&
+            renaming == null && confirmDelete == null &&
+            !showMediaPicker,
+    ) { goBack() }
 
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
+            VaultBackButton(
+                if (showTrash) "Back to Vault" else "Back",
+            ) { goBack() }
             Text(
                 if (showTrash) "Vault Trash" else "Vault",
                 style = MaterialTheme.typography.titleLarge,
             )
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                TextButton(onClick = {
-                    showTrash = !showTrash
-                    selected = emptySet()
-                }) { Text(if (showTrash) "Vault" else "Trash (${state.trashedItems.size})") }
-                TextButton(onClick = { showSettings = true }) { Text("Settings") }
-                TextButton(onClick = { vault.lock() }) { Text("Lock") }
-            }
+        }
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            TextButton(onClick = {
+                showTrash = !showTrash
+                selected = emptySet()
+            }) { Text(if (showTrash) "Vault" else "Trash (${state.trashedItems.size})") }
+            TextButton(onClick = { showSettings = true }) { Text("Settings") }
+            TextButton(onClick = {
+                vault.lock()
+                onExit()
+            }) { Text("Lock & exit") }
         }
         Text(
             "${state.liveItems.size} file(s) • ${formatBytes(state.totalBytes)}" +
@@ -415,19 +552,36 @@ private fun VaultContent(viewModel: AppViewModel, state: VaultState.Unlocked) {
         }
 
         if (!showTrash) {
-            OutlinedTextField(
-                value = albumName,
-                onValueChange = { albumName = it },
-                label = { Text("Album for new imports (optional)") },
-                modifier = Modifier.fillMaxWidth(),
-            )
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            // Compact: one action row; the album field only appears
+            // when asked for, so the grid gets the screen.
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 Button(onClick = { showMediaPicker = true }) {
                     Text("Add photos/videos")
                 }
                 OutlinedButton(
-                    onClick = { documentPicker.launch(arrayOf("*/*")) },
-                ) { Text("Add documents/files") }
+                    onClick = {
+                        vault.beginExternalFlow()
+                        documentPicker.launch(arrayOf("*/*"))
+                    },
+                ) { Text("Add documents") }
+                TextButton(onClick = { showAlbumField = !showAlbumField }) {
+                    Text(
+                        if (albumName.isBlank()) {
+                            "Album…"
+                        } else {
+                            "Album: $albumName"
+                        },
+                    )
+                }
+            }
+            if (showAlbumField) {
+                OutlinedTextField(
+                    value = albumName,
+                    onValueChange = { albumName = it },
+                    label = { Text("Album for new imports (optional)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
             }
         }
 
@@ -559,6 +713,7 @@ private fun VaultContent(viewModel: AppViewModel, state: VaultState.Unlocked) {
             },
             onChooseFiles = {
                 showMediaPicker = false
+                vault.beginExternalFlow()
                 documentPicker.launch(arrayOf("*/*"))
             },
         )
@@ -579,11 +734,14 @@ private fun VaultContent(viewModel: AppViewModel, state: VaultState.Unlocked) {
                 }
             },
             confirmButton = {
-                Button(onClick = {
+                Button(
+                    enabled = name.isNotBlank(),
+                    onClick = {
                     vault.rename(renaming!!, name.trim(), album.trim())
                     renaming = null
                     selected = emptySet()
-                }) { Text("Save") }
+                    },
+                ) { Text("Save") }
             },
             dismissButton = {
                 TextButton(onClick = { renaming = null }) { Text("Cancel") }
@@ -728,7 +886,16 @@ private fun VaultViewer(
                 Modifier.padding(14.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Text(record.meta.name, style = MaterialTheme.typography.titleMedium)
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    VaultBackButton("Back", onDismiss)
+                    Text(
+                        record.meta.name,
+                        style = MaterialTheme.typography.titleMedium,
+                    )
+                }
                 Text(
                     "${formatBytes(record.meta.sizeBytes)} • " +
                         SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US)
@@ -787,7 +954,7 @@ private fun VaultViewer(
                                         runCatching {
                                             val uri = FileProvider.getUriForFile(
                                                 context,
-                                                "${context.packageName}.files",
+                                                "${context.packageName}.fileprovider",
                                                 file,
                                             )
                                             val intent = Intent(Intent.ACTION_VIEW)
@@ -795,6 +962,7 @@ private fun VaultViewer(
                                                 .addFlags(
                                                     Intent.FLAG_GRANT_READ_URI_PERMISSION,
                                                 )
+                                            vault.beginExternalFlow()
                                             context.startActivity(
                                                 Intent.createChooser(
                                                     intent, "Open with",
@@ -812,14 +980,23 @@ private fun VaultViewer(
                 if (error != null) {
                     Text(error!!, color = MaterialTheme.colorScheme.error)
                 }
+                if (record.trashedAtMs > 0) {
+                    Text(
+                        "In Vault Trash — restore it from the Trash " +
+                            "list to move or export it.",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    TextButton(onClick = {
-                        vault.exportItem(record, removeFromVault = true)
-                        onDismiss()
-                    }) { Text("Move out") }
-                    TextButton(onClick = {
-                        vault.exportItem(record, removeFromVault = false)
-                    }) { Text("Export copy") }
+                    if (record.trashedAtMs == 0L) {
+                        TextButton(onClick = {
+                            vault.exportItem(record, removeFromVault = true)
+                            onDismiss()
+                        }) { Text("Move out") }
+                        TextButton(onClick = {
+                            vault.exportItem(record, removeFromVault = false)
+                        }) { Text("Export copy") }
+                    }
                     TextButton(onClick = onDismiss) { Text("Close") }
                 }
             }
@@ -952,6 +1129,10 @@ private fun VaultSettings(
     val scope = rememberCoroutineScope()
     var message by remember { mutableStateOf<String?>(null) }
     var newPin by remember { mutableStateOf("") }
+    var currentPin by remember { mutableStateOf("") }
+    var recoveryPin by remember { mutableStateOf("") }
+    var confirmRegenerate by remember { mutableStateOf(false) }
+    var regenerating by remember { mutableStateOf(false) }
     var decoyPin by remember { mutableStateOf("") }
     var intruder by remember { mutableStateOf(vault.intruderEnabled) }
     var showIntruders by remember { mutableStateOf(false) }
@@ -960,6 +1141,7 @@ private fun VaultSettings(
     val cameraPermission = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission(),
     ) { granted ->
+        vault.endExternalFlow()
         if (granted) {
             vault.intruderEnabled = true
             intruder = true
@@ -1048,7 +1230,63 @@ private fun VaultSettings(
                     }) { Text("Turn fingerprint unlock on") }
                 }
 
+                Text(
+                    "Recovery Key",
+                    style = MaterialTheme.typography.titleSmall,
+                )
+                Text(
+                    "The Recovery Key opens this Vault if you forget " +
+                        "the PIN (unlock screen: \"Forgot PIN? Use " +
+                        "Recovery Key\"). The current key cannot be " +
+                        "shown again — it is not stored anywhere. If " +
+                        "you never saved it or lost it, create a new " +
+                        "one here: enter your current PIN, and the " +
+                        "old key stops working immediately. If you " +
+                        "unlocked with the Recovery Key and forgot " +
+                        "the PIN, change the PIN below first.",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                OutlinedTextField(
+                    value = recoveryPin,
+                    onValueChange = {
+                        recoveryPin = it.filter(Char::isDigit).take(12)
+                    },
+                    label = { Text("Current PIN") },
+                    visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(
+                        keyboardType = KeyboardType.NumberPassword,
+                    ),
+                )
+                OutlinedButton(
+                    enabled = recoveryPin.length >= 4 && !regenerating,
+                    onClick = { confirmRegenerate = true },
+                ) {
+                    Text(
+                        if (regenerating) {
+                            "Creating…"
+                        } else {
+                            "Create new Recovery Key"
+                        },
+                    )
+                }
+
                 Text("Change PIN", style = MaterialTheme.typography.titleSmall)
+                Text(
+                    "Enter your current PIN first (not needed if you " +
+                        "unlocked with the Recovery Key).",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                OutlinedTextField(
+                    value = currentPin,
+                    onValueChange = {
+                        currentPin = it.filter(Char::isDigit).take(12)
+                    },
+                    label = { Text("Current PIN") },
+                    visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(
+                        keyboardType = KeyboardType.NumberPassword,
+                    ),
+                )
                 OutlinedTextField(
                     value = newPin,
                     onValueChange = { newPin = it.filter(Char::isDigit).take(12) },
@@ -1062,10 +1300,11 @@ private fun VaultSettings(
                     enabled = newPin.length >= 4,
                     onClick = {
                         scope.launch {
-                            runCatching { vault.changePin(newPin) }
+                            runCatching { vault.changePin(currentPin, newPin) }
                                 .onSuccess {
                                     message = "PIN changed."
                                     newPin = ""
+                                    currentPin = ""
                                 }
                                 .onFailure {
                                     message = "PIN change failed: ${it.message}"
@@ -1118,6 +1357,7 @@ private fun VaultSettings(
                             checked = intruder,
                             onCheckedChange = { checked ->
                                 if (checked) {
+                                    vault.beginExternalFlow()
                                     cameraPermission.launch(Manifest.permission.CAMERA)
                                 } else {
                                     vault.intruderEnabled = false
@@ -1145,10 +1385,56 @@ private fun VaultSettings(
         confirmButton = {
             Button(onClick = onDismiss) { Text("Done") }
         },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("← Back") }
+        },
     )
 
+    if (confirmRegenerate) {
+        AlertDialog(
+            onDismissRequest = { confirmRegenerate = false },
+            title = { Text("Create new Recovery Key?") },
+            text = {
+                Text(
+                    "A new Recovery Key will be shown once and must " +
+                        "be saved. Your old Recovery Key will stop " +
+                        "working immediately.",
+                )
+            },
+            confirmButton = {
+                Button(onClick = {
+                    confirmRegenerate = false
+                    regenerating = true
+                    scope.launch {
+                        runCatching {
+                            vault.regenerateRecoveryKey(recoveryPin)
+                        }.onSuccess {
+                            // New key shows in the mandatory save
+                            // dialog over the Vault (pendingRecoveryKey).
+                            message = "New Recovery Key created — " +
+                                "save it in the dialog."
+                            recoveryPin = ""
+                        }.onFailure {
+                            message = "Could not create Recovery " +
+                                "Key: ${it.message}"
+                        }
+                        regenerating = false
+                    }
+                }) { Text("Create new key") }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmRegenerate = false }) {
+                    Text("Cancel")
+                }
+            },
+        )
+    }
+
     if (showIntruders) {
-        val photos = remember { vault.intruderPhotos() }
+        // File IO + decrypt off the main thread (was ANR-prone).
+        val photos by produceState<List<Pair<Long, Bitmap>>?>(null) {
+            value = withContext(Dispatchers.IO) { vault.intruderPhotos() }
+        }
         AlertDialog(
             onDismissRequest = { showIntruders = false },
             title = { Text("Intruder photos") },
@@ -1157,10 +1443,12 @@ private fun VaultSettings(
                     modifier = Modifier.verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    if (photos.isEmpty()) {
+                    if (photos == null) {
+                        CircularProgressIndicator()
+                    } else if (photos!!.isEmpty()) {
                         Text("No intruder photos.")
                     }
-                    photos.forEach { (at, bitmap) ->
+                    photos?.forEach { (at, bitmap) ->
                         Text(
                             SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US)
                                 .format(Date(at)),
@@ -1176,6 +1464,11 @@ private fun VaultSettings(
             },
             confirmButton = {
                 Button(onClick = { showIntruders = false }) { Text("Close") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showIntruders = false }) {
+                    Text("← Back")
+                }
             },
         )
     }

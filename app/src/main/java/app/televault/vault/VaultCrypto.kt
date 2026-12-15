@@ -191,9 +191,9 @@ object VaultCrypto {
         // Bound the parameters before running the KDF so a tampered blob
         // cannot force a huge allocation; the AAD check below still
         // rejects any parameter change cryptographically.
-        require(timeCost in 1..16) { "kdf time cost out of range" }
-        require(memoryKiB in 8..256 * 1024) { "kdf memory out of range" }
-        require(parallelism in 1..16) { "kdf parallelism out of range" }
+        require(timeCost in 1..6) { "kdf time cost out of range" }
+        require(memoryKiB in 8..64 * 1024) { "kdf memory out of range" }
+        require(parallelism in 1..4) { "kdf parallelism out of range" }
         val saltLen = blob[15].toInt() and 0xFF
         require(saltLen in 8..64) { "salt length out of range" }
         val nonceLenOffset = 16 + saltLen

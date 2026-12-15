@@ -614,8 +614,8 @@ private fun MainScreen(viewModel: AppViewModel) {
             0 -> GalleryScreen(viewModel)
             1 -> SearchScreen(viewModel)
             2 -> FoldersScreen(viewModel)
-            3 -> VaultScreen(viewModel)
-            4 -> FilesTab(viewModel)
+            3 -> VaultScreen(viewModel, onExit = { tab = 0 })
+            4 -> FilesTab(viewModel, onExit = { tab = 0 })
             else -> SettingsScreen(viewModel)
         }
     }
@@ -627,9 +627,14 @@ private fun MainScreen(viewModel: AppViewModel) {
  * current local folder, or move local files into the Vault.
  */
 @Composable
-private fun FilesTab(viewModel: AppViewModel) {
+private fun FilesTab(viewModel: AppViewModel, onExit: () -> Unit = {}) {
     val folders by viewModel.folders.collectAsState()
     val files by viewModel.files.collectAsState()
+    val notice by viewModel.notice.collectAsState()
+    var refreshSignal by remember { mutableStateOf(0) }
+    LaunchedEffect(notice) {
+        if (notice != null) refreshSignal++
+    }
     var uploadFiles by remember { mutableStateOf<List<java.io.File>?>(null) }
     var downloadDir by remember { mutableStateOf<java.io.File?>(null) }
     var downloadSearch by remember { mutableStateOf("") }
@@ -637,8 +642,14 @@ private fun FilesTab(viewModel: AppViewModel) {
     FileManagerScreen(
         onUploadFiles = { uploadFiles = it },
         onUploadFolder = { viewModel.onFolderPathPicked(it) },
-        onDownloadHere = { downloadDir = it },
+        onDownloadHere = {
+            downloadSearch = ""
+            downloadDir = it
+        },
         onNotice = { viewModel.showNotice(it) },
+        onExit = onExit,
+        externalRefreshSignal = refreshSignal,
+        operationScope = viewModel.operationScope,
     )
 
     if (uploadFiles != null) {
@@ -654,6 +665,13 @@ private fun FilesTab(viewModel: AppViewModel) {
                         "${uploadFiles!!.size} file(s) selected.",
                         style = MaterialTheme.typography.bodySmall,
                     )
+                    if (folders.isNullOrEmpty()) {
+                        Text(
+                            "No TeleVault folder yet — create one in " +
+                                "the Folders tab, or move into the Vault.",
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
                     (folders ?: emptyList()).forEach { folder ->
                         OutlinedButton(
                             modifier = Modifier.fillMaxWidth(),
@@ -671,7 +689,9 @@ private fun FilesTab(viewModel: AppViewModel) {
                             if (viewModel.vault.isUnlocked) {
                                 viewModel.vault.importLocalFiles(
                                     uploadFiles!!,
-                                    uploadFiles!!.first().parentFile?.name ?: "",
+                                    uploadFiles!!.first().parentFile?.name
+                                        ?.takeIf { it != "0" }
+                                        ?: "Internal storage",
                                 )
                                 viewModel.showNotice(
                                     "Moving into Vault — originals are " +
@@ -723,6 +743,12 @@ private fun FilesTab(viewModel: AppViewModel) {
                     if (candidates.isEmpty()) {
                         Text("No matching TeleVault files.")
                     }
+                    if (candidates.size >= 100) {
+                        Text(
+                            "Showing first 100 — search to narrow down.",
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
                     candidates.forEach { file ->
                         OutlinedButton(
                             modifier = Modifier.fillMaxWidth(),
@@ -732,7 +758,15 @@ private fun FilesTab(viewModel: AppViewModel) {
                                 )
                                 downloadDir = null
                             },
-                        ) { Text(file.name) }
+                        ) {
+                            Text(
+                                file.name + " • " +
+                                    app.televault.core.formatBytes(
+                                        file.sizeBytes,
+                                    ),
+                                maxLines = 1,
+                            )
+                        }
                     }
                 }
             },

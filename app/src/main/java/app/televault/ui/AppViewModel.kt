@@ -62,6 +62,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     /** Phase 4 Private Vault (per-account, encrypted). */
     val vault: VaultManager = VaultManager(app, repository, viewModelScope, db)
 
+    /** Long operations (file-manager copy/delete) outlive tab switches. */
+    val operationScope: kotlinx.coroutines.CoroutineScope
+        get() = viewModelScope
+
     // True while Vault screens are visible: MainActivity sets
     // FLAG_SECURE so screenshots/recents thumbnails are blocked.
     private val _secureScreen = MutableStateFlow(false)

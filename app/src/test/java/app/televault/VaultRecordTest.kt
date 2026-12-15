@@ -108,4 +108,49 @@ class VaultRecordTest {
         )
         assertEquals(FolderInfo.KIND_FOLDER, weird!!.single().kind)
     }
+
+    @Test
+    fun manifestTombstonesRoundTrip() {
+        val record = sampleRecord()
+        val text = VaultRecordCodec.encodeManifest(
+            listOf(record),
+            mapOf("deleted-1" to 1700000001000L, "deleted 2" to 5L),
+        )
+        assertEquals(
+            listOf(record),
+            VaultRecordCodec.decodeManifest(text),
+        )
+        assertEquals(
+            mapOf("deleted-1" to 1700000001000L, "deleted 2" to 5L),
+            VaultRecordCodec.decodeTombstones(text),
+        )
+        // Tombstone-only manifest (all files deleted).
+        val only = VaultRecordCodec.encodeManifest(
+            emptyList(), mapOf("x" to 9L),
+        )
+        assertTrue(VaultRecordCodec.decodeManifest(only).isEmpty())
+        assertEquals(mapOf("x" to 9L), VaultRecordCodec.decodeTombstones(only))
+    }
+
+    @Test
+    fun corruptRecordRejected() {
+        val good = VaultRecordCodec.encode(sampleRecord())
+        assertNull(
+            VaultRecordCodec.decode(good.replace("size=123456", "size=-1")),
+        )
+        assertNull(
+            VaultRecordCodec.decode(
+                good.replace("trashed=0", "trashed=-5"),
+            ),
+        )
+    }
+
+    @Test
+    fun keyHeaderStrict() {
+        assertNull(VaultKeyHeader.decode("TVVAULT1pin=a\nrecovery=b"))
+        assertNull(
+            VaultKeyHeader.decode("TVVAULT1\npin=a\npin=b\nrecovery=c"),
+        )
+        assertNull(VaultKeyHeader.decode("TVVAULT1\npin=a\nrecovery="))
+    }
 }

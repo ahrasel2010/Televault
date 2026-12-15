@@ -1,6 +1,10 @@
 package app.televault.ui
 
 import android.content.ActivityNotFoundException
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.media.MediaMetadataRetriever
+import android.util.LruCache
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -21,7 +25,10 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
@@ -49,6 +56,9 @@ import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -64,7 +74,10 @@ import java.io.IOException
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.nio.file.Files
+import java.util.UUID
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
@@ -92,9 +105,15 @@ fun FileManagerScreen(
     onUploadFolder: (File) -> Unit,
     onDownloadHere: (File) -> Unit,
     onNotice: (String) -> Unit,
+    onExit: () -> Unit = {},
+    externalRefreshSignal: Int = 0,
+    operationScope: CoroutineScope? = null,
 ) {
     val context = LocalContext.current
-    val scope = rememberCoroutineScope()
+    // Operations run in the ViewModel scope when provided, so a tab
+    // switch does not cancel a copy/delete half-way.
+    val localScope = rememberCoroutineScope()
+    val scope = operationScope ?: localScope
     val root = remember {
         @Suppress("DEPRECATION")
         Environment.getExternalStorageDirectory() ?: File("/storage/emulated/0")
@@ -103,24 +122,47 @@ fun FileManagerScreen(
     var hasAccess by remember { mutableStateOf(hasAllFilesAccess()) }
     // The grant happens in system Settings; poll while we are waiting so
     // coming back to the app just works, no manual "recheck" tap needed.
-    LaunchedEffect(hasAccess) {
-        while (!hasAccess) {
-            delay(1_000)
+    // Poll both ways: grant in Settings resumes here, and a later
+    // revoke returns to the permission pane instead of stale errors.
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(1_500)
             hasAccess = hasAllFilesAccess()
         }
     }
 
-    var currentDir by remember { mutableStateOf(root) }
+    var currentDirPath by rememberSaveable { mutableStateOf(root.absolutePath) }
+    val currentDir = File(currentDirPath)
     var entries by remember { mutableStateOf<List<FileManagerLogic.Entry>>(emptyList()) }
     var loading by remember { mutableStateOf(false) }
     var loadError by remember { mutableStateOf<String?>(null) }
     var refreshKey by remember { mutableStateOf(0) }
 
-    var query by remember { mutableStateOf("") }
-    var showHidden by remember { mutableStateOf(false) }
-    var sortMode by remember { mutableStateOf(FileManagerLogic.SortMode.NAME) }
-    var selection by remember { mutableStateOf<Set<String>>(emptySet()) }
-    var clipboard by remember { mutableStateOf<FmClipboard?>(null) }
+    var query by rememberSaveable { mutableStateOf("") }
+    var showHidden by rememberSaveable { mutableStateOf(false) }
+    var sortModeName by rememberSaveable {
+        mutableStateOf(FileManagerLogic.SortMode.NAME.name)
+    }
+    val sortMode = runCatching {
+        FileManagerLogic.SortMode.valueOf(sortModeName)
+    }.getOrDefault(FileManagerLogic.SortMode.NAME)
+    var selection by rememberSaveable {
+        mutableStateOf<List<String>>(emptyList())
+    }
+    var clipboardPaths by rememberSaveable {
+        mutableStateOf<List<String>>(emptyList())
+    }
+    var clipboardCut by rememberSaveable { mutableStateOf(false) }
+    fun clipboard(): FmClipboard? =
+        if (clipboardPaths.isEmpty()) {
+            null
+        } else {
+            FmClipboard(clipboardPaths.map { File(it) }, clipboardCut)
+        }
+    fun setClipboard(clip: FmClipboard?) {
+        clipboardPaths = clip?.files?.map { it.absolutePath } ?: emptyList()
+        clipboardCut = clip?.cut ?: false
+    }
 
     var renameTarget by remember { mutableStateOf<File?>(null) }
     var deleteTargets by remember { mutableStateOf<List<File>?>(null) }
@@ -134,9 +176,22 @@ fun FileManagerScreen(
         refreshKey++
     }
 
+    LaunchedEffect(externalRefreshSignal) {
+        if (externalRefreshSignal != 0) {
+            // The outside job (download into this folder, Vault move
+            // deleting originals) finishes asynchronously; reload a
+            // few times so the listing catches up on its own.
+            refresh()
+            delay(4_000)
+            refresh()
+            delay(10_000)
+            refresh()
+        }
+    }
+
     fun navigateTo(dir: File) {
-        currentDir = dir
-        selection = emptySet()
+        currentDirPath = dir.absolutePath
+        selection = emptyList()
         query = ""
     }
 
@@ -166,6 +221,10 @@ fun FileManagerScreen(
         } else {
             entries = result
             loadError = null
+            val paths = result.map { it.path }.toSet()
+            if (selection.any { it !in paths }) {
+                selection = selection.filter { it in paths }
+            }
         }
         loading = false
     }
@@ -177,10 +236,12 @@ fun FileManagerScreen(
         )
     }
 
-    BackHandler(enabled = hasAccess && (selection.isNotEmpty() || currentDir != root)) {
+    BackHandler(enabled = hasAccess) {
         when {
-            selection.isNotEmpty() -> selection = emptySet()
+            selection.isNotEmpty() -> selection = emptyList()
+            query.isNotBlank() -> query = ""
             currentDir != root -> currentDir.parentFile?.let { navigateTo(it) }
+            else -> onExit()
         }
     }
 
@@ -192,11 +253,7 @@ fun FileManagerScreen(
         scope.launch {
             val uri = withContext(Dispatchers.IO) { uriForOpen(context, file) }
             if (uri == null) {
-                onNotice(
-                    "This file cannot be opened directly yet. " +
-                        "Add an external-path entry to file_paths.xml, or " +
-                        "copy it to Download first.",
-                )
+                onNotice("This file cannot be opened from here.")
                 return@launch
             }
             val intent = Intent(Intent.ACTION_VIEW).apply {
@@ -205,7 +262,7 @@ fun FileManagerScreen(
             }
             try {
                 context.startActivity(Intent.createChooser(intent, "Open with"))
-            } catch (e: ActivityNotFoundException) {
+            } catch (e: Exception) {
                 onNotice("No app on this phone can open ${file.name}.")
             }
         }
@@ -219,11 +276,12 @@ fun FileManagerScreen(
         if (files.isEmpty() && folders.isEmpty()) {
             onNotice("Nothing selected to upload.")
         }
-        selection = emptySet()
+        // Selection stays: the destination dialog for files can be
+        // cancelled, and folder uploads are queued in background.
     }
 
     fun startPaste(policy: ConflictPolicy) {
-        val clip = clipboard ?: return
+        val clip = clipboard() ?: return
         val destDir = currentDir
         pendingPaste = null
         progress = FmProgress(
@@ -243,8 +301,9 @@ fun FileManagerScreen(
                         )
                     }
                 }
-                clipboard = null
-                selection = emptySet()
+                if (result.failed == 0 && result.skipped == 0) {
+                    setClipboard(null)
+                }
                 onNotice(result.summary(if (clip.cut) "Moved" else "Copied"))
             } catch (e: CancellationException) {
                 onNotice("Cancelled. Anything already finished stays as it is.")
@@ -259,7 +318,7 @@ fun FileManagerScreen(
     }
 
     fun requestPaste() {
-        val clip = clipboard ?: return
+        val clip = clipboard() ?: return
         // Refuse recursive paste before doing anything.
         val blocked = clip.files.firstOrNull {
             !FileManagerLogic.canPasteInto(it, currentDir)
@@ -273,7 +332,7 @@ fun FileManagerScreen(
         }
         if (clip.cut && clip.files.all { it.parentFile?.absolutePath == currentDir.absolutePath }) {
             onNotice("Those items are already in this folder.")
-            clipboard = null
+            setClipboard(null)
             return
         }
         val conflicts = clip.files.filter { File(currentDir, it.name).exists() }
@@ -292,7 +351,7 @@ fun FileManagerScreen(
                 val result = withContext(Dispatchers.IO) {
                     performDelete(targets) { p -> progress = p }
                 }
-                selection = emptySet()
+                selection = selection.filter { File(it).exists() }
                 onNotice(
                     buildString {
                         append("Deleted ${result.deleted} item(s).")
@@ -303,6 +362,8 @@ fun FileManagerScreen(
                 )
             } catch (e: CancellationException) {
                 onNotice("Delete cancelled.")
+            } catch (e: Exception) {
+                onNotice("Delete failed: ${e.message ?: "unknown error"}")
             } finally {
                 progress = null
                 progressJob = null
@@ -318,137 +379,206 @@ fun FileManagerScreen(
         return
     }
 
+    val listState = rememberLazyListState()
+    var headerExpanded by remember { mutableStateOf(true) }
+    LaunchedEffect(listState.firstVisibleItemIndex) {
+        val index = listState.firstVisibleItemIndex
+        if (index == 0) headerExpanded = true
+        if (index > 4) headerExpanded = false
+    }
+    var menuOpen by remember { mutableStateOf(false) }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .padding(12.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
+            .padding(horizontal = 12.dp, vertical = 4.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
-        // Breadcrumb: Internal storage › DCIM › Camera
+        // Compact header: breadcrumb + item count + one menu button.
+        // Search/actions collapse away while scrolling the list.
         Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .horizontalScroll(rememberScrollState()),
+            modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            val crumbs = remember(currentDir, root) { breadcrumb(root, currentDir) }
-            crumbs.forEachIndexed { index, dir ->
-                if (index > 0) Text("›", style = MaterialTheme.typography.bodyMedium)
-                TextButton(onClick = { navigateTo(dir) }) {
-                    Text(
-                        if (dir == root) "Internal storage" else dir.name,
-                        maxLines = 1,
-                    )
+            Row(
+                modifier = Modifier
+                    .weight(1f)
+                    .horizontalScroll(rememberScrollState()),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                val crumbs = remember(currentDir, root) {
+                    breadcrumb(root, currentDir)
+                }
+                crumbs.forEachIndexed { index, dir ->
+                    if (index > 0) {
+                        Text("›", style = MaterialTheme.typography.bodyMedium)
+                    }
+                    TextButton(
+                        onClick = { navigateTo(dir) },
+                        contentPadding = androidx.compose.foundation.layout
+                            .PaddingValues(horizontal = 6.dp, vertical = 2.dp),
+                    ) {
+                        Text(
+                            if (dir == root) "Internal storage" else dir.name,
+                            maxLines = 1,
+                        )
+                    }
                 }
             }
-        }
-
-        OutlinedTextField(
-            value = query,
-            onValueChange = { query = it },
-            label = { Text("Search in this folder") },
-            singleLine = true,
-            modifier = Modifier.fillMaxWidth(),
-        )
-
-        FlowRow(
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            verticalArrangement = Arrangement.spacedBy(4.dp),
-        ) {
-            if (currentDir != root) {
-                OutlinedButton(
-                    onClick = { currentDir.parentFile?.let { navigateTo(it) } },
-                ) { Text("Up") }
-            }
-            OutlinedButton(onClick = { showNewFolder = true }) {
-                Text("New folder")
-            }
-            Button(onClick = { onDownloadHere(currentDir) }) {
-                Text("Download TeleVault file here")
-            }
-            clipboard?.let { clip ->
-                Button(onClick = { requestPaste() }) {
-                    Text(
-                        "Paste ${clip.files.size} item(s)" +
-                            if (clip.cut) " (move)" else "",
-                    )
-                }
-                OutlinedButton(onClick = { clipboard = null }) {
-                    Text("Clear clipboard")
-                }
-            }
-        }
-
-        FlowRow(
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            verticalArrangement = Arrangement.spacedBy(4.dp),
-            modifier = Modifier.fillMaxWidth(),
-        ) {
-            FilterChip(
-                selected = sortMode == FileManagerLogic.SortMode.NAME,
-                onClick = { sortMode = FileManagerLogic.SortMode.NAME },
-                label = { Text("Name") },
-            )
-            FilterChip(
-                selected = sortMode == FileManagerLogic.SortMode.NEWEST,
-                onClick = { sortMode = FileManagerLogic.SortMode.NEWEST },
-                label = { Text("Newest") },
-            )
-            FilterChip(
-                selected = sortMode == FileManagerLogic.SortMode.LARGEST,
-                onClick = { sortMode = FileManagerLogic.SortMode.LARGEST },
-                label = { Text("Largest") },
-            )
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("Hidden", style = MaterialTheme.typography.bodyMedium)
-                Switch(checked = showHidden, onCheckedChange = { showHidden = it })
-            }
-        }
-
-        clipboard?.let { clip ->
             Text(
-                (if (clip.cut) "Cut " else "Copied ") +
-                    "${clip.files.size} item(s). Open the destination " +
-                    "folder, then tap Paste.",
+                when {
+                    loading -> "…"
+                    loadError != null -> "!"
+                    else -> "${visible.size}"
+                },
                 style = MaterialTheme.typography.bodySmall,
+            )
+            Box {
+                TextButton(onClick = { menuOpen = true }) { Text("⋮") }
+                DropdownMenu(
+                    expanded = menuOpen,
+                    onDismissRequest = { menuOpen = false },
+                ) {
+                    DropdownMenuItem(
+                        text = { Text("New folder") },
+                        enabled = loadError == null,
+                        onClick = { menuOpen = false; showNewFolder = true },
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Download TeleVault file here") },
+                        enabled = loadError == null,
+                        onClick = {
+                            menuOpen = false
+                            onDownloadHere(currentDir)
+                        },
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Refresh") },
+                        onClick = { menuOpen = false; refresh() },
+                    )
+                    HorizontalDivider()
+                    listOf(
+                        FileManagerLogic.SortMode.NAME to "Sort: Name",
+                        FileManagerLogic.SortMode.NEWEST to "Sort: Newest",
+                        FileManagerLogic.SortMode.OLDEST to "Sort: Oldest",
+                        FileManagerLogic.SortMode.LARGEST to
+                            "Sort: Largest files",
+                    ).forEach { (mode, label) ->
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    (if (sortMode == mode) "✓ " else "") +
+                                        label,
+                                )
+                            },
+                            onClick = {
+                                sortModeName = mode.name
+                                menuOpen = false
+                            },
+                        )
+                    }
+                    DropdownMenuItem(
+                        text = {
+                            Text(
+                                (if (showHidden) "✓ " else "") +
+                                    "Show hidden files",
+                            )
+                        },
+                        onClick = {
+                            showHidden = !showHidden
+                            menuOpen = false
+                        },
+                    )
+                }
+            }
+        }
+
+        if (headerExpanded) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                if (currentDir != root) {
+                    OutlinedButton(
+                        onClick = {
+                            currentDir.parentFile?.let { navigateTo(it) }
+                        },
+                        contentPadding = androidx.compose.foundation.layout
+                            .PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                    ) { Text("↑ Up") }
+                }
+                OutlinedTextField(
+                    value = query,
+                    onValueChange = { query = it },
+                    placeholder = { Text("Search in this folder") },
+                    singleLine = true,
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(52.dp),
+                )
+                clipboard()?.let { clip ->
+                    Button(
+                        onClick = { requestPaste() },
+                        enabled = loadError == null,
+                        contentPadding = androidx.compose.foundation.layout
+                            .PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                    ) {
+                        Text(
+                            "Paste ${clip.files.size}" +
+                                if (clip.cut) " (move)" else "",
+                        )
+                    }
+                    TextButton(onClick = { setClipboard(null) }) {
+                        Text("✕")
+                    }
+                }
+            }
+        }
+
+        if (loadError != null) {
+            Text(
+                loadError!!,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.error,
             )
         }
 
         if (selection.isNotEmpty()) {
             Card(modifier = Modifier.fillMaxWidth()) {
-                Column(
-                    modifier = Modifier.padding(12.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                Row(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
                     Text(
                         "${selection.size} selected",
                         style = MaterialTheme.typography.titleSmall,
                     )
                     FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(2.dp),
                     ) {
-                        Button(onClick = { uploadSelected() }) {
-                            Text("Upload to TeleVault")
+                        TextButton(onClick = { uploadSelected() }) {
+                            Text("Upload")
                         }
-                        OutlinedButton(onClick = {
-                            clipboard = FmClipboard(
+                        TextButton(onClick = {
+                            setClipboard(FmClipboard(
                                 selection.map { File(it) }, cut = false,
-                            )
-                            selection = emptySet()
+                            ))
+                            selection = emptyList()
                             onNotice("Copied. Open a folder and tap Paste.")
                         }) { Text("Copy") }
-                        OutlinedButton(onClick = {
-                            clipboard = FmClipboard(
+                        TextButton(onClick = {
+                            setClipboard(FmClipboard(
                                 selection.map { File(it) }, cut = true,
-                            )
-                            selection = emptySet()
-                            onNotice("Cut. Open a folder and tap Paste to move.")
+                            ))
+                            selection = emptyList()
+                            onNotice("Cut. Open a folder and tap Paste.")
                         }) { Text("Cut") }
-                        OutlinedButton(onClick = {
+                        TextButton(onClick = {
                             deleteTargets = selection.map { File(it) }
                         }) { Text("Delete") }
-                        OutlinedButton(onClick = { selection = emptySet() }) {
+                        TextButton(onClick = { selection = emptyList() }) {
                             Text("Clear")
                         }
                     }
@@ -456,35 +586,22 @@ fun FileManagerScreen(
             }
         }
 
-        Text(
-            when {
-                loading -> "Loading…"
-                loadError != null -> loadError!!
-                visible.size == 1 -> "1 item"
-                else -> "${visible.size} items"
-            },
-            style = MaterialTheme.typography.bodySmall,
-        )
-
         when {
             loading -> Unit
             loadError != null -> Unit
             visible.isEmpty() -> Text(
                 if (query.isNotBlank()) {
-                    "Nothing here matches \"$query\"."
+                    "Nothing here matches \"$query\" (subfolders and " +
+                        "hidden files are not searched)."
                 } else {
                     "This folder is empty."
                 },
             )
             else -> {
-                if (selection.isEmpty()) {
-                    Text(
-                        "Long-press to select. Use ⋮ on a folder to upload " +
-                            "the whole folder.",
-                        style = MaterialTheme.typography.bodySmall,
-                    )
-                }
-                LazyColumn(modifier = Modifier.weight(1f)) {
+                LazyColumn(
+                    state = listState,
+                    modifier = Modifier.weight(1f),
+                ) {
                     items(visible, key = { it.path }) { entry ->
                         EntryRow(
                             entry = entry,
@@ -510,15 +627,15 @@ fun FileManagerScreen(
                                 }
                             },
                             onCopy = {
-                                clipboard = FmClipboard(
+                                setClipboard(FmClipboard(
                                     listOf(File(entry.path)), cut = false,
-                                )
+                                ))
                                 onNotice("Copied \"${entry.name}\".")
                             },
                             onCut = {
-                                clipboard = FmClipboard(
+                                setClipboard(FmClipboard(
                                     listOf(File(entry.path)), cut = true,
-                                )
+                                ))
                                 onNotice("Cut \"${entry.name}\".")
                             },
                             onRename = { renameTarget = File(entry.path) },
@@ -544,6 +661,7 @@ fun FileManagerScreen(
                     !FileManagerLogic.isValidName(name) ->
                         "That name is not allowed."
                     name.trim() != target.name &&
+                        !name.trim().equals(target.name, ignoreCase = true) &&
                         File(target.parentFile, name.trim()).exists() ->
                         "Something with that name already exists here."
                     else -> null
@@ -555,12 +673,23 @@ fun FileManagerScreen(
                 val dest = File(target.parentFile, name.trim())
                 scope.launch {
                     val ok = withContext(Dispatchers.IO) {
-                        target.renameTo(dest)
+                        if (dest.name.equals(target.name, ignoreCase = true) &&
+                            dest.name != target.name
+                        ) {
+                            val temp = File(
+                                target.parentFile,
+                                ".tvrename-${UUID.randomUUID()}",
+                            )
+                            target.renameTo(temp) && temp.renameTo(dest)
+                        } else {
+                            target.renameTo(dest)
+                        }
                     }
                     onNotice(
                         if (ok) "Renamed to \"${dest.name}\"."
                         else "Rename failed. The file may be in use or protected.",
                     )
+                    query = ""
                     refresh()
                 }
             },
@@ -813,16 +942,34 @@ private fun EntryRow(
                 ),
             contentAlignment = Alignment.Center,
         ) {
-            Text(
-                if (entry.isDirectory) {
-                    "DIR"
+            val thumb by produceState<Bitmap?>(
+                null, entry.path, entry.lastModifiedMillis,
+            ) {
+                value = if (entry.isDirectory) {
+                    null
                 } else {
-                    FileManagerLogic.extensionOf(entry.name)
-                        .uppercase().take(4).ifEmpty { "FILE" }
-                },
-                style = MaterialTheme.typography.labelSmall,
-                maxLines = 1,
-            )
+                    withContext(Dispatchers.IO) { fmThumbnail(entry) }
+                }
+            }
+            if (thumb != null) {
+                Image(
+                    bitmap = thumb!!.asImageBitmap(),
+                    contentDescription = entry.name,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            } else {
+                Text(
+                    if (entry.isDirectory) {
+                        "DIR"
+                    } else {
+                        FileManagerLogic.extensionOf(entry.name)
+                            .uppercase().take(4).ifEmpty { "FILE" }
+                    },
+                    style = MaterialTheme.typography.labelSmall,
+                    maxLines = 1,
+                )
+            }
         }
         Column(modifier = Modifier.weight(1f)) {
             Text(
@@ -992,6 +1139,51 @@ private fun PropertiesDialog(target: File, onDismiss: () -> Unit) {
 }
 
 // ---------------------------------------------------------------------
+// Thumbnails (images + video frames, sampled, small LRU cache)
+// ---------------------------------------------------------------------
+
+private val fmThumbCache = LruCache<String, Bitmap>(64)
+
+private fun fmThumbnail(entry: FileManagerLogic.Entry): Bitmap? {
+    val ext = FileManagerLogic.extensionOf(entry.name).lowercase()
+    val isImage = ext in setOf(
+        "jpg", "jpeg", "png", "webp", "gif", "bmp", "heic", "heif",
+    )
+    val isVideo = ext in setOf("mp4", "mkv", "webm", "mov", "3gp", "avi")
+    if (!isImage && !isVideo) return null
+    val key = "${entry.path}|${entry.lastModifiedMillis}|${entry.sizeBytes}"
+    fmThumbCache.get(key)?.let { return it }
+    val bitmap = runCatching {
+        if (isImage) {
+            val bounds = BitmapFactory.Options()
+                .apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(entry.path, bounds)
+            if (bounds.outWidth <= 0) return@runCatching null
+            var sample = 1
+            while (bounds.outWidth / sample > 160 ||
+                bounds.outHeight / sample > 160
+            ) {
+                sample *= 2
+            }
+            BitmapFactory.decodeFile(
+                entry.path,
+                BitmapFactory.Options().apply { inSampleSize = sample },
+            )
+        } else {
+            val retriever = MediaMetadataRetriever()
+            try {
+                retriever.setDataSource(entry.path)
+                retriever.getFrameAtTime(0)
+            } finally {
+                retriever.release()
+            }
+        }
+    }.getOrNull() ?: return null
+    fmThumbCache.put(key, bitmap)
+    return bitmap
+}
+
+// ---------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------
 
@@ -1012,7 +1204,7 @@ private data class FmStats(
     val folderCount: Int,
 )
 
-private fun toggle(selection: Set<String>, path: String): Set<String> =
+private fun toggle(selection: List<String>, path: String): List<String> =
     if (path in selection) selection - path else selection + path
 
 private fun breadcrumb(root: File, current: File): List<File> {
@@ -1050,14 +1242,14 @@ private fun openAllFilesSettings(context: Context, onNotice: (String) -> Unit) {
     try {
         context.startActivity(appIntent)
         return
-    } catch (e: ActivityNotFoundException) {
+    } catch (e: Exception) {
         // Some OEM builds only expose the global list; fall through.
     }
     try {
         context.startActivity(
             Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION),
         )
-    } catch (e: ActivityNotFoundException) {
+    } catch (e: Exception) {
         onNotice(
             "Could not open Settings. Allow \"All files access\" for " +
                 "TeleVault from the phone's Settings > Apps.",
@@ -1082,7 +1274,12 @@ private fun uriForOpen(context: Context, file: File): Uri? {
     }
     if (file.length() > OPEN_CACHE_FALLBACK_MAX_BYTES) return null
     return try {
-        val dir = File(context.cacheDir, "fm-open").apply { mkdirs() }
+        // Unique folder per open: same-named files from different
+        // folders must not overwrite each other's cache copy.
+        val dir = File(
+            File(context.cacheDir, "fm-open"),
+            UUID.randomUUID().toString(),
+        ).apply { mkdirs() }
         val copy = File(dir, file.name)
         FileInputStream(file).use { input ->
             FileOutputStream(copy).use { output -> input.copyTo(output) }
@@ -1123,21 +1320,30 @@ private class Counters {
     var lastReportMillis = 0L
 }
 
+private fun isSymlink(file: File): Boolean = runCatching {
+    Files.isSymbolicLink(file.toPath())
+}.getOrDefault(false)
+
 private fun scanStats(root: File): FmStats {
     var bytes = 0L
     var files = 0
     var folders = 0
-    fun walk(file: File, depth: Int) {
-        if (depth > 64) return
-        if (file.isDirectory) {
+    // Iterative (no stack overflow on deep nesting) and never
+    // follows a symlinked folder into its target.
+    val stack = ArrayDeque<Pair<File, Int>>()
+    stack.addLast(root to 0)
+    var guard = 0
+    while (stack.isNotEmpty() && guard++ < 200_000) {
+        val (file, depth) = stack.removeLast()
+        if (depth > 64) continue
+        if (file.isDirectory && !isSymlink(file)) {
             if (file != root) folders++
-            file.listFiles()?.forEach { walk(it, depth + 1) }
+            file.listFiles()?.forEach { stack.addLast(it to depth + 1) }
         } else {
             files++
-            bytes += file.length()
+            if (!isSymlink(file)) bytes += file.length()
         }
     }
-    walk(root, 0)
     return FmStats(bytes, files, folders)
 }
 
@@ -1169,6 +1375,12 @@ private suspend fun performPaste(
                 doneCount = counters.doneCount,
                 totalCount = counters.totalCount,
             ),
+        )
+    }
+    if (!cut && counters.totalBytes > destDir.usableSpace) {
+        throw IOException(
+            "Not enough free space: need " +
+                FileManagerLogic.formatSize(counters.totalBytes) + ".",
         )
     }
     report("", force = true)
@@ -1255,18 +1467,57 @@ private suspend fun copyItem(
             ConflictPolicy.KEEP_BOTH ->
                 dest = File(destDir, uniqueDestName(destDir, source.name))
             ConflictPolicy.OVERWRITE -> {
-                if (source.isDirectory && dest.isDirectory) {
+                if (source.isDirectory && dest.isDirectory &&
+                    !isSymlink(dest)
+                ) {
                     // Merge: children are copied into the existing folder.
                     return copyChildren(source, dest, policy, counters, report)
                 }
-                if (dest.isDirectory && !deleteRecursively(dest)) {
-                    return CopyOutcome.FAILED
+                if (source.isDirectory && dest.isFile) {
+                    // Folder over a file: build in a temp folder and
+                    // swap only on success, so a failed/cancelled
+                    // copy keeps the old file and never reports an
+                    // empty folder as copied.
+                    val tempDir = File(
+                        destDir, ".tvtmp-${UUID.randomUUID()}",
+                    )
+                    if (!tempDir.mkdirs()) return CopyOutcome.FAILED
+                    val outcome = try {
+                        copyChildren(source, tempDir, policy, counters, report)
+                    } catch (e: CancellationException) {
+                        deleteRecursively(tempDir)
+                        throw e
+                    }
+                    if (outcome != CopyOutcome.COPIED) {
+                        deleteRecursively(tempDir)
+                        return outcome
+                    }
+                    if (!dest.delete() || !tempDir.renameTo(dest)) {
+                        deleteRecursively(tempDir)
+                        return CopyOutcome.FAILED
+                    }
+                    dest.setLastModified(source.lastModified())
+                    return CopyOutcome.COPIED
                 }
-                // File-over-file is handled by truncating in copyFile.
+                if (dest.isDirectory) {
+                    // File over a folder: copyFile writes a temp file
+                    // first; the folder is removed only after the
+                    // copy succeeds (see copyFile swap).
+                    return if (copyFile(source, dest, counters, report)) {
+                        CopyOutcome.COPIED
+                    } else {
+                        CopyOutcome.FAILED
+                    }
+                }
+                // File-over-file: copyFile replaces atomically.
             }
         }
     }
 
+    if (source.isDirectory && isSymlink(source)) {
+        // Never recurse through a linked folder (target/cycle risk).
+        return CopyOutcome.FAILED
+    }
     if (source.isDirectory) {
         if (!dest.exists() && !dest.mkdirs()) return CopyOutcome.FAILED
         val outcome = copyChildren(source, dest, policy, counters, report)
@@ -1310,9 +1561,12 @@ private suspend fun copyFile(
     report: (String, Boolean) -> Unit,
 ): Boolean {
     report(source.name, true)
+    // Write to a temp sibling and swap at the end: cancel/failure
+    // never truncates or deletes a pre-existing destination file.
+    val temp = File(dest.parentFile, ".${dest.name}.tvtmp-${UUID.randomUUID()}")
     return try {
         FileInputStream(source).use { input ->
-            FileOutputStream(dest).use { output ->
+            FileOutputStream(temp).use { output ->
                 val buffer = ByteArray(128 * 1024)
                 while (true) {
                     currentCoroutineContext().ensureActive()
@@ -1324,16 +1578,28 @@ private suspend fun copyFile(
                 }
             }
         }
-        dest.setLastModified(source.lastModified())
+        temp.setLastModified(source.lastModified())
+        if (dest.isDirectory && !isSymlink(dest)) {
+            if (!deleteRecursively(dest)) {
+                temp.delete()
+                return false
+            }
+        } else if (dest.exists() && !dest.delete()) {
+            temp.delete()
+            return false
+        }
+        if (!temp.renameTo(dest)) {
+            temp.delete()
+            return false
+        }
         counters.doneCount++
         report(source.name, true)
         true
     } catch (e: CancellationException) {
-        // Do not leave a half-written file behind on cancel.
-        dest.delete()
+        temp.delete()
         throw e
     } catch (e: Exception) {
-        dest.delete()
+        temp.delete()
         false
     }
 }
@@ -1366,10 +1632,27 @@ private suspend fun performDelete(
     return DeleteResult(deleted, failed)
 }
 
-/** Depth-first delete; returns false if anything survived. */
+/**
+ * Iterative delete; returns false if anything survived. A symlinked
+ * folder deletes only the link, never the target's contents.
+ */
 private fun deleteRecursively(file: File): Boolean {
-    if (file.isDirectory) {
-        file.listFiles()?.forEach { deleteRecursively(it) }
+    if (!file.exists() && !isSymlink(file)) return true
+    if (!file.isDirectory || isSymlink(file)) return file.delete()
+    val stack = ArrayDeque<File>()
+    val order = ArrayList<File>()
+    stack.addLast(file)
+    var guard = 0
+    while (stack.isNotEmpty() && guard++ < 500_000) {
+        val current = stack.removeLast()
+        order += current
+        if (current.isDirectory && !isSymlink(current)) {
+            current.listFiles()?.forEach { stack.addLast(it) }
+        }
     }
-    return !file.exists() || file.delete()
+    var ok = true
+    for (item in order.asReversed()) {
+        if (item.exists() && !item.delete()) ok = false
+    }
+    return ok && !file.exists()
 }

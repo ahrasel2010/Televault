@@ -1363,7 +1363,7 @@ class VaultManager(
         ) {
             return
         }
-        IntruderCamera.captureFrontPhoto(context) { jpeg ->
+        IntruderCamera.captureFrontJpeg(context) { jpeg ->
             if (jpeg != null) storeIntruderPhoto(jpeg)
         }
     }

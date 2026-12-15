@@ -44,9 +44,11 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.UUID
 
 /** Where the active Telegram API credentials came from. */
 typealias ApiSource = app.televault.data.ApiSource
@@ -65,6 +67,51 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     /** Long operations (file-manager copy/delete) outlive tab switches. */
     val operationScope: kotlinx.coroutines.CoroutineScope
         get() = viewModelScope
+
+    // File-manager operation state lives here, not in the tab's
+    // composition: switching tabs mid-copy/delete must not orphan the
+    // progress dialog or its Cancel button, and a second operation
+    // cannot start while one is running.
+    data class FmOperationState(
+        val title: String,
+        val currentName: String = "",
+        val doneBytes: Long = 0,
+        val totalBytes: Long = 0,
+        val doneCount: Int = 0,
+        val totalCount: Int = 0,
+    )
+
+    private val _fmOperation = MutableStateFlow<FmOperationState?>(null)
+    val fmOperation: StateFlow<FmOperationState?> = _fmOperation.asStateFlow()
+    private var fmOperationJob: Job? = null
+
+    /** Claims the single FM operation slot; false if one is running. */
+    @Synchronized
+    fun tryStartFmOperation(title: String, totalCount: Int): Boolean {
+        if (_fmOperation.value != null) return false
+        _fmOperation.value = FmOperationState(title = title, totalCount = totalCount)
+        return true
+    }
+
+    @Synchronized
+    fun registerFmOperationJob(job: Job) {
+        fmOperationJob = job
+    }
+
+    fun updateFmOperation(state: FmOperationState) {
+        if (_fmOperation.value != null) _fmOperation.value = state
+    }
+
+    @Synchronized
+    fun finishFmOperation(job: Job? = null) {
+        if (job != null && fmOperationJob != null && fmOperationJob !== job) return
+        fmOperationJob = null
+        _fmOperation.value = null
+    }
+
+    fun cancelFmOperation() {
+        fmOperationJob?.cancel()
+    }
 
     // True while Vault screens are visible: MainActivity sets
     // FLAG_SECURE so screenshots/recents thumbnails are blocked.
@@ -134,6 +181,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun saveCredentials(apiIdText: String, apiHashText: String) {
+        vault.lock()
         val error = ApiCredentials.validate(apiIdText, apiHashText)
         if (error != null) {
             _setupError.value = error
@@ -161,6 +209,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
         _setupError.value = null
+        vault.lock()
         val credentials = ApiCredentials.parse(apiIdText, apiHashText)
         repository.resetEverything {
             secretStore.saveCredentials(credentials)
@@ -173,6 +222,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun switchToEmbeddedApi() {
         val embedded = embeddedCredentials ?: return
+        vault.lock()
         repository.resetEverything {
             secretStore.useOwnApi = false
             _apiSource.value = ApiSource.Embedded
@@ -189,6 +239,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun resetSetup() {
+        vault.lock()
         repository.resetEverything {
             val (creds, source) = resolveCredentials()
             _apiSource.value = source
@@ -235,28 +286,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 // Dedup + temp-file deletes are disk work: keep them
                 // off the main thread (viewModelScope is Main).
                 val (fresh, duplicates) = withContext(Dispatchers.IO) {
-                    val seenHashes = HashSet<String>()
-                    val freshList = ArrayList<Pair<File, FileMeta>>()
-                    var duplicateCount = 0
-                    for ((file, meta) in prepared) {
-                        Diagnostics.log(
-                            "upload",
-                            "picked '${meta.name}' size=${meta.sizeBytes} sha256=${meta.sha256.take(16)}…",
-                        )
-                        if (!seenHashes.add(meta.sha256) ||
-                            db.dao().countByHashForAccount(repository.accountStamp(), meta.sha256) > 0
-                        ) {
-                            duplicateCount++
-                            file.delete()
-                        } else {
-                            freshList += file to meta
-                        }
-                    }
-                    freshList to duplicateCount
+                    dedupForFolder(prepared, folderChatId)
                 }
                 if (duplicates > 0) {
                     _notice.value =
-                        "$duplicates file(s) skipped: already on Telegram (same content)."
+                        "$duplicates file(s) skipped: already in this folder (same content)."
                 }
                 if (fresh.isNotEmpty()) repository.enqueueUploads(fresh, folderChatId)
             } finally {
@@ -265,36 +299,112 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /**
+     * Dedup for a manual upload into [folderChatId]. A file whose
+     * content already lives in ANOTHER folder is copied/resent into
+     * this folder (re-uploaded from the prepared temp file) instead of
+     * being skipped; only a same-folder duplicate (or a repeat inside
+     * this batch) is skipped. Skipped temp files are deleted here.
+     * Runs on IO.
+     */
+    private suspend fun dedupForFolder(
+        prepared: List<Pair<File, FileMeta>>,
+        folderChatId: Long,
+    ): Pair<List<Pair<File, FileMeta>>, Int> {
+        val seenHashes = HashSet<String>()
+        val freshList = ArrayList<Pair<File, FileMeta>>()
+        var duplicateCount = 0
+        for ((file, meta) in prepared) {
+            Diagnostics.log(
+                "upload",
+                "picked '${meta.name}' size=${meta.sizeBytes} " +
+                    "sha256=${meta.sha256.take(16)}…",
+            )
+            if (!seenHashes.add(meta.sha256)) {
+                // Repeat inside this batch, same destination folder.
+                duplicateCount++
+                file.delete()
+                continue
+            }
+            val existing = runCatching {
+                db.dao().fileByHashForAccount(
+                    repository.accountStamp(), meta.sha256,
+                )
+            }.getOrNull()
+            if (existing != null && existing.chatId == folderChatId &&
+                existing.trashedAtMs == 0L
+            ) {
+                duplicateCount++
+                file.delete()
+            } else {
+                if (existing != null && existing.chatId != folderChatId) {
+                    Diagnostics.log(
+                        "upload",
+                        "'${meta.name}' already in another folder; " +
+                            "copying into this folder instead of skipping",
+                    )
+                }
+                freshList += file to meta
+            }
+        }
+        return freshList to duplicateCount
+    }
+
     private fun prepareFile(uri: Uri, relativePath: String = ""): Pair<File, FileMeta>? {
         val context = getApplication<Application>()
         val resolver = context.contentResolver
-        var name = "file"
-        resolver.query(uri, null, null, null, null)?.use { cursor ->
-            if (cursor.moveToFirst()) {
-                val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                if (nameIdx >= 0) cursor.getString(nameIdx)?.let { name = it }
+        var dest: File? = null
+        return try {
+            var name = "file"
+            resolver.query(uri, null, null, null, null)?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (nameIdx >= 0) cursor.getString(nameIdx)?.let { name = it }
+                }
             }
+            // Display names are untrusted: strip any path segments so
+            // the stored name can never escape a folder later.
+            name = FmSafety.sanitizeFileName(name)
+            val mime = resolver.getType(uri) ?: "application/octet-stream"
+            val safeName = name.replace(Regex("[^A-Za-z0-9._-]"), "_").take(120)
+                .ifBlank { "file" }
+            val dir = File(context.cacheDir, "uploads").apply { mkdirs() }
+            // Unique per file: same-millisecond picks with the same
+            // name must not overwrite each other's temp copy.
+            val target = File(dir, "${UUID.randomUUID()}-$safeName")
+            dest = target
+            val input = resolver.openInputStream(uri) ?: run {
+                target.delete()
+                return null
+            }
+            input.use { ins ->
+                target.outputStream().use { out -> ins.copyTo(out, 256 * 1024) }
+            }
+            val hash = Hashing.sha256Hex(target)
+            val meta = FileMeta(
+                name = name,
+                sizeBytes = target.length(),
+                sha256 = hash,
+                epochSeconds = System.currentTimeMillis() / 1000,
+                mimeType = mime,
+                relativePath = sanitizeRelativePath(relativePath),
+            )
+            target to meta
+        } catch (e: Exception) {
+            Diagnostics.log("upload", "could not prepare picked file: ${e.message}")
+            dest?.delete()
+            null
         }
-        val mime = resolver.getType(uri) ?: "application/octet-stream"
-        val safeName = name.replace(Regex("[^A-Za-z0-9._-]"), "_").take(120)
-            .ifBlank { "file" }
-        val dir = File(context.cacheDir, "uploads").apply { mkdirs() }
-        val dest = File(dir, "${System.currentTimeMillis()}-$safeName")
-        val input = resolver.openInputStream(uri) ?: return null
-        input.use { ins ->
-            dest.outputStream().use { out -> ins.copyTo(out, 256 * 1024) }
-        }
-        val hash = Hashing.sha256Hex(dest)
-        val meta = FileMeta(
-            name = name,
-            sizeBytes = dest.length(),
-            sha256 = hash,
-            epochSeconds = System.currentTimeMillis() / 1000,
-            mimeType = mime,
-            relativePath = relativePath,
-        )
-        return dest to meta
     }
+
+    /** Subfolder path for captions: plain segments only, no "..". */
+    private fun sanitizeRelativePath(path: String): String =
+        path.replace('\\', '/').split('/')
+            .map { it.trim() }
+            .filter { it.isNotEmpty() && it != "." && it != ".." }
+            .map { FmSafety.sanitizeFileName(it) }
+            .joinToString("/")
+            .take(300)
 
     /** Copies a local file (folder upload via All files access) + hashes. */
     private fun prepareLocalFile(source: File, relativePath: String): Pair<File, FileMeta>? {
@@ -307,7 +417,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val safeName = name.replace(Regex("[^A-Za-z0-9._-]"), "_").take(120)
             .ifBlank { "file" }
         val dir = File(context.cacheDir, "uploads").apply { mkdirs() }
-        val dest = File(dir, "${System.currentTimeMillis()}-$safeName")
+        val dest = File(dir, "${UUID.randomUUID()}-$safeName")
         return try {
             source.inputStream().use { ins ->
                 dest.outputStream().use { out -> ins.copyTo(out, 256 * 1024) }
@@ -320,7 +430,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 epochSeconds = (source.lastModified() / 1000)
                     .takeIf { it > 0 } ?: System.currentTimeMillis() / 1000,
                 mimeType = mime,
-                relativePath = relativePath,
+                relativePath = sanitizeRelativePath(relativePath),
             )
         } catch (e: Exception) {
             Diagnostics.log("folder-upload", "could not read '$name': ${e.message}")
@@ -334,8 +444,21 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      * subfolders, into a TeleVault folder of the same name. This is the
      * primary folder-upload path; the SAF picker remains as fallback.
      */
-    fun onFolderPathPicked(root: File) {
-        if (_preparing.value) return
+    fun onFolderPathPicked(root: File) = onFoldersPathPicked(listOf(root))
+
+    /**
+     * Uploads several folders one after another (file-manager
+     * multi-select): every selected folder is queued, none is
+     * silently dropped because the previous one is still preparing.
+     */
+    fun onFoldersPathPicked(roots: List<File>) {
+        if (roots.isEmpty()) return
+        if (_preparing.value) {
+            _notice.value =
+                "Another upload is being prepared. Wait for it, then " +
+                    "pick the folder(s) again."
+            return
+        }
         if (BackupProgress.state.value.running || repository.isTransferBusy()) {
             _notice.value =
                 "Another upload is running (Auto Backup or manual). " +
@@ -345,81 +468,111 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         _preparing.value = true
         viewModelScope.launch {
             try {
-                val context = getApplication<Application>()
-                val files = withContext(Dispatchers.IO) {
-                    root.walkTopDown()
-                        .onEnter { dir -> dir == root || !dir.name.startsWith(".") }
-                        .filter { it.isFile }
-                        .map { file ->
-                            val rel = file.parentFile
-                                ?.relativeToOrNull(root)?.path
-                                ?.replace(File.separatorChar, '/') ?: ""
-                            file to rel
-                        }
-                        .toList()
-                }
-                val totalBytes = withContext(Dispatchers.IO) {
-                    files.sumOf { it.first.length() }
-                }
-                if (files.isEmpty()) {
-                    _notice.value = "That folder has no files to upload."
-                    return@launch
-                }
-                if (totalBytes > context.cacheDir.usableSpace - 100_000_000L) {
-                    _notice.value =
-                        "Folder is too large to prepare on this phone " +
-                            "(${app.televault.core.formatBytes(totalBytes)}; " +
-                            "not enough free space for the temporary copies). " +
-                            "Upload it in smaller parts."
-                    return@launch
-                }
-                val folderName = root.name.trim().take(80).ifBlank { "Uploaded folder" }
-                val folder = runCatching { repository.ensureFolder(folderName) }
-                    .getOrElse {
-                        Diagnostics.log("folder-upload", "ensureFolder failed: ${it.message}")
-                        _notice.value = "Could not create/open the TeleVault folder. " +
-                            "Check you are logged in, then try again."
-                        return@launch
-                    }
-                val seenHashes = HashSet<String>()
-                val fresh = ArrayList<Pair<File, FileMeta>>()
-                var duplicates = 0
-                var unreadable = 0
-                for ((source, relativePath) in files) {
-                    val prepared = withContext(Dispatchers.IO) {
-                        prepareLocalFile(source, relativePath)
-                    }
-                    if (prepared == null) {
-                        unreadable++
-                        continue
-                    }
-                    val (file, meta) = prepared
-                    if (!seenHashes.add(meta.sha256) ||
-                        db.dao().countByHashForAccount(repository.accountStamp(), meta.sha256) > 0
-                    ) {
-                        duplicates++
-                        withContext(Dispatchers.IO) { file.delete() }
-                    } else {
-                        fresh += file to meta
-                    }
-                }
-                if (fresh.isNotEmpty()) {
-                    repository.enqueueUploads(fresh, folder.chatId)
-                }
-                _notice.value = buildString {
-                    append(
-                        "${fresh.size} file(s) from '${root.name}' queued " +
-                            "into folder '${folder.name}'.",
-                    )
-                    if (duplicates > 0) {
-                        append(" $duplicates already on Telegram (skipped).")
-                    }
-                    if (unreadable > 0) {
-                        append(" $unreadable could not be read.")
-                    }
+                for (root in roots) {
+                    uploadOneFolderPath(root)
                 }
             } finally {
                 _preparing.value = false
+            }
+        }
+    }
+
+    /**
+     * Iterative folder walk for upload: never follows a symlinked
+     * directory, visits each canonical directory once (symlink cycles
+     * cannot loop), skips hidden subfolders, depth-capped. IO only.
+     */
+    private fun walkFolderForUpload(root: File): List<Pair<File, String>> {
+        val out = ArrayList<Pair<File, String>>()
+        val visited = HashSet<String>()
+        val stack = ArrayDeque<Pair<File, Int>>()
+        stack.addLast(root to 0)
+        var guard = 0
+        while (stack.isNotEmpty() && guard++ < 500_000) {
+            val (dir, depth) = stack.removeLast()
+            if (depth > 64) continue
+            if (!visited.add(FmSafety.canonical(dir).path)) continue
+            val children = runCatching { dir.listFiles() }.getOrNull()
+                ?: continue
+            for (child in children) {
+                when {
+                    FmSafety.isSymlink(child) -> {
+                        // Linked files upload their target's content
+                        // once; linked folders are never entered.
+                        if (child.isFile) {
+                            val rel = child.parentFile
+                                ?.relativeToOrNull(root)?.path
+                                ?.replace(File.separatorChar, '/') ?: ""
+                            out += child to rel
+                        }
+                    }
+                    child.isDirectory -> {
+                        if (!child.name.startsWith(".")) {
+                            stack.addLast(child to depth + 1)
+                        }
+                    }
+                    child.isFile -> {
+                        val rel = child.parentFile
+                            ?.relativeToOrNull(root)?.path
+                            ?.replace(File.separatorChar, '/') ?: ""
+                        out += child to rel
+                    }
+                }
+            }
+        }
+        return out
+    }
+
+    private suspend fun uploadOneFolderPath(root: File) {
+        val context = getApplication<Application>()
+        val files = withContext(Dispatchers.IO) { walkFolderForUpload(root) }
+        val totalBytes = withContext(Dispatchers.IO) {
+            files.sumOf { it.first.length() }
+        }
+        if (files.isEmpty()) {
+            _notice.value = "'${root.name}' has no files to upload."
+            return
+        }
+        if (totalBytes > context.cacheDir.usableSpace - 100_000_000L) {
+            _notice.value =
+                "Folder '${root.name}' is too large to prepare on this phone " +
+                    "(${app.televault.core.formatBytes(totalBytes)}; " +
+                    "not enough free space for the temporary copies). " +
+                    "Upload it in smaller parts."
+            return
+        }
+        val folderName = root.name.trim().take(80).ifBlank { "Uploaded folder" }
+        val folder = runCatching { repository.ensureFolder(folderName) }
+            .getOrElse {
+                Diagnostics.log("folder-upload", "ensureFolder failed: ${it.message}")
+                _notice.value = "Could not create/open the TeleVault folder. " +
+                    "Check you are logged in, then try again."
+                return
+            }
+        val prepared = ArrayList<Pair<File, FileMeta>>()
+        var unreadable = 0
+        for ((source, relativePath) in files) {
+            val item = withContext(Dispatchers.IO) {
+                prepareLocalFile(source, relativePath)
+            }
+            if (item == null) unreadable++ else prepared += item
+        }
+        val (fresh, duplicates) = withContext(Dispatchers.IO) {
+            dedupForFolder(prepared, folder.chatId)
+        }
+        if (fresh.isNotEmpty()) {
+            repository.enqueueUploads(fresh, folder.chatId)
+        }
+        _notice.value = buildString {
+            append(
+                "${fresh.size} file(s) from '${root.name}' queued " +
+                    "into folder '${folder.name}'.",
+            )
+            if (duplicates > 0) {
+                append(" $duplicates already in that folder (skipped).")
+            }
+            if (unreadable > 0) {
+                append(" $unreadable could not be read.")
             }
         }
     }
@@ -475,27 +628,16 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         "Check you are logged in, then try again."
                     return@launch
                 }
-                val seenHashes = HashSet<String>()
-                val fresh = ArrayList<Pair<File, FileMeta>>()
-                var duplicates = 0
+                val preparedAll = ArrayList<Pair<File, FileMeta>>()
                 var unreadable = 0
                 for (pickedFile in picked.files) {
                     val prepared = withContext(Dispatchers.IO) {
                         prepareFile(pickedFile.uri, pickedFile.relativePath)
                     }
-                    if (prepared == null) {
-                        unreadable++
-                        continue
-                    }
-                    val (file, meta) = prepared
-                    if (!seenHashes.add(meta.sha256) ||
-                        db.dao().countByHashForAccount(repository.accountStamp(), meta.sha256) > 0
-                    ) {
-                        duplicates++
-                        withContext(Dispatchers.IO) { file.delete() }
-                    } else {
-                        fresh += file to meta
-                    }
+                    if (prepared == null) unreadable++ else preparedAll += prepared
+                }
+                val (fresh, duplicates) = withContext(Dispatchers.IO) {
+                    dedupForFolder(preparedAll, folder.chatId)
                 }
                 if (fresh.isNotEmpty()) {
                     repository.enqueueUploads(fresh, folder.chatId)
@@ -506,7 +648,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                             "into folder '${folder.name}'.",
                     )
                     if (duplicates > 0) {
-                        append(" $duplicates already on Telegram (skipped).")
+                        append(" $duplicates already in that folder (skipped).")
                     }
                     if (unreadable > 0) {
                         append(" $unreadable could not be read.")
@@ -590,7 +732,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 Thumbnails.durationSeconds(File(path))
             }
             if (seconds > 0) {
-                db.dao().setDuration(entity.chatId, entity.messageId, seconds)
+                db.dao().setDuration(entity.accountId, entity.chatId, entity.messageId, seconds)
             }
         }
         if (Thumbnails.existing(context, entity.sha256) == null) {
@@ -601,7 +743,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             }
             if (generated != null) {
                 db.dao().setThumbPath(
-                    entity.chatId, entity.messageId, generated.file.absolutePath,
+                    entity.accountId, entity.chatId, entity.messageId, generated.file.absolutePath,
                 )
                 if (entity.thumbTdFileId == 0) {
                     repository.backfillThumbnail(entity, generated.file)
@@ -633,7 +775,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val context = getApplication<Application>()
         // Local hash-named cache: survives rescan/index loss, no download.
         Thumbnails.existing(context, entity.sha256)?.let {
-            db.dao().setThumbPath(entity.chatId, entity.messageId, it.absolutePath)
+            db.dao().setThumbPath(entity.accountId, entity.chatId, entity.messageId, it.absolutePath)
             return it.absolutePath
         }
         // Server thumbnail (attached at upload since 0.2.1).
@@ -647,7 +789,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             )
             if (generated != null) {
                 db.dao().setThumbPath(
-                    entity.chatId, entity.messageId, generated.file.absolutePath,
+                    entity.accountId, entity.chatId, entity.messageId, generated.file.absolutePath,
                 )
                 fillDuration(entity, Thumbnails.durationSeconds(File(local)))
                 return generated.file.absolutePath
@@ -705,7 +847,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         if (entity.durationSeconds == 0 &&
             entity.mimeType.startsWith("video/") && seconds > 0
         ) {
-            db.dao().setDuration(entity.chatId, entity.messageId, seconds)
+            db.dao().setDuration(entity.accountId, entity.chatId, entity.messageId, seconds)
         }
     }
 
@@ -744,8 +886,27 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     // ---- Auto Backup (Phase 2) ----
 
-    private val backupSettingsStore = BackupSettingsStore.get(app)
-    val backupSettings: StateFlow<BackupSettings> = backupSettingsStore.settings
+    // The settings store is per backup-target account; when the
+    // target changes the UI must follow the NEW account's settings,
+    // not keep showing (and editing) the old account's.
+    private var backupSettingsStore = BackupSettingsStore.get(app)
+    private val _backupSettings =
+        MutableStateFlow(backupSettingsStore.settings.value)
+    val backupSettings: StateFlow<BackupSettings> = _backupSettings.asStateFlow()
+    private var backupSettingsJob: Job? = null
+
+    private fun rebindBackupSettingsStore() {
+        backupSettingsStore = BackupSettingsStore.get(getApplication())
+        backupSettingsJob?.cancel()
+        backupSettingsJob = viewModelScope.launch {
+            backupSettingsStore.settings.collect { _backupSettings.value = it }
+        }
+        backupSettingsStore.refresh()
+    }
+
+    init {
+        rebindBackupSettingsStore()
+    }
     val backupProgress: StateFlow<BackupProgressState> = BackupProgress.state
     @OptIn(ExperimentalCoroutinesApi::class)
     val backupCounts: StateFlow<BackupCounts> = combine(
@@ -758,7 +919,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         .stateIn(viewModelScope, SharingStarted.Eagerly, BackupCounts())
 
     fun refreshBackupSettings() {
-        backupSettingsStore.refresh()
+        rebindBackupSettingsStore()
     }
 
     // Source folders for the Settings picker (junk folders never listed).
@@ -1022,16 +1183,39 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             _notice.value = "The main account cannot be removed here."
             return
         }
+        vault.lock()
         viewModelScope.launch {
             if (repository.activeSlot.value == slotId) {
                 val mainCreds = credentialsForSlot(AccountStore.MAIN_SLOT)
-                if (mainCreds != null) {
-                    repository.switchAccount(AccountStore.MAIN_SLOT, mainCreds)
-                    secretStore = SecretStore(context, AccountStore.MAIN_SLOT)
-                } else {
-                    repository.closeClient()
+                if (mainCreds == null) {
+                    _notice.value =
+                        "Cannot remove the active account: the main " +
+                            "account has no API keys to switch back to. " +
+                            "Switch accounts first, then remove."
+                    return@launch
                 }
+                val switched = runCatching {
+                    repository.switchAccount(AccountStore.MAIN_SLOT, mainCreds)
+                }.getOrDefault(false)
+                if (!switched) {
+                    // Abort: deleting the still-active account's
+                    // session/credentials under the running client
+                    // would corrupt the login state.
+                    _notice.value =
+                        "Could not switch away from that account, so " +
+                            "it was NOT removed. Try again in a moment."
+                    return@launch
+                }
+                secretStore = SecretStore(context, AccountStore.MAIN_SLOT)
+                val mainRow = runCatching {
+                    db.dao().accounts()
+                        .firstOrNull { it.slotId == AccountStore.MAIN_SLOT }
+                }.getOrNull()
+                _accountStamp.value =
+                    mainRow?.userId?.takeIf { it.isNotBlank() } ?: "default"
             }
+            val wasBackupTarget =
+                AccountStore.backupTargetSlot(context) == slotId
             val row = runCatching {
                 db.dao().accounts().firstOrNull { it.slotId == slotId }
             }.getOrNull()
@@ -1046,6 +1230,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 ).deleteRecursively()
             }
             SecretStore(context, slotId).clearAll()
+            // Clear that account's Auto Backup settings too, so a
+            // later account reusing the slot does not inherit an
+            // enabled backup schedule/folder choices.
+            runCatching {
+                BackupSettingsStore.get(context, slotId)
+                    .update { BackupSettings() }
+            }
             runCatching {
                 val userId = row?.userId ?: ""
                 if (userId.isNotBlank()) {
@@ -1064,6 +1255,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 db.dao().deleteAccount(slotId)
             }
             AccountStore.forgetSlot(context, slotId)
+            if (wasBackupTarget) {
+                // forgetSlot reset the target to main; follow it in
+                // the settings UI and reschedule/cancel accordingly.
+                rebindBackupSettingsStore()
+                runCatching { BackupScheduler.refresh(context) }
+            }
             _notice.value =
                 "Account removed from this phone. Its Telegram files are untouched."
         }
@@ -1072,6 +1269,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun setBackupTarget(slotId: String) {
         val context = getApplication<Application>()
         AccountStore.setBackupTargetSlot(context, slotId)
+        // Point the settings UI at the new target's store right away.
+        rebindBackupSettingsStore()
         viewModelScope.launch {
             runCatching { db.dao().setBackupTarget(slotId) }
             BackupScheduler.refresh(context)
@@ -1185,7 +1384,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Uploads local files chosen in the file manager into a folder. */
     fun onLocalFilesPicked(files: List<File>, folderChatId: Long) {
-        if (files.isEmpty() || _preparing.value) return
+        if (files.isEmpty()) return
+        if (_preparing.value) {
+            _notice.value = "Another upload is being prepared. Wait for it."
+            return
+        }
         if (BackupProgress.state.value.running || repository.isTransferBusy()) {
             _notice.value = "Another upload is running. Wait for it to finish."
             return
@@ -1200,18 +1403,22 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     _notice.value = "Those files could not be read."
                     return@launch
                 }
-                val fresh = withContext(Dispatchers.IO) {
-                    prepared.filter { (_, meta) ->
-                        db.dao().countByHashForAccount(
-                            repository.accountStamp(), meta.sha256,
-                        ) == 0
-                    }
+                // Same-folder duplicates skip; content that lives in
+                // another folder is copied into this one.
+                val (fresh, duplicates) = withContext(Dispatchers.IO) {
+                    dedupForFolder(prepared, folderChatId)
                 }
                 if (fresh.isEmpty()) {
-                    _notice.value = "Already in TeleVault — nothing to upload."
+                    _notice.value =
+                        "Already in this folder — nothing to upload."
                 } else {
                     repository.enqueueUploads(fresh, folderChatId)
-                    _notice.value = "Uploading ${fresh.size} file(s)…"
+                    _notice.value = buildString {
+                        append("Uploading ${fresh.size} file(s)…")
+                        if (duplicates > 0) {
+                            append(" $duplicates already in this folder.")
+                        }
+                    }
                 }
             } finally {
                 _preparing.value = false
@@ -1230,14 +1437,48 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             val result = withContext(Dispatchers.IO) {
                 runCatching {
                     dir.mkdirs()
-                    val existing = dir.list()?.toSet() ?: emptySet()
-                    val name = app.televault.core.Phase3Logic
-                        .uniqueName(existing, file.name)
+                    // The stored name is untrusted: sanitize it so it
+                    // can never contain a path or ".." escape, pick a
+                    // case-insensitively unique name (broken symlinks
+                    // count as taken), write to a temp sibling and
+                    // rename into place so a failure never leaves a
+                    // truncated file under the real name.
+                    val safeName = FmSafety.sanitizeFileName(file.name)
+                    val existing = dir.list()?.toList() ?: emptyList()
+                    val name = FmSafety.uniqueName(existing, safeName)
                     val dest = File(dir, name)
-                    File(path).inputStream().use { input ->
-                        dest.outputStream().use { output -> input.copyTo(output) }
+                    require(
+                        FmSafety.canonical(dest.parentFile ?: dir).path ==
+                            FmSafety.canonical(dir).path,
+                    ) { "destination escapes the chosen folder" }
+                    val temp = File(dir, ".tvdl-${UUID.randomUUID()}")
+                    try {
+                        File(path).inputStream().use { input ->
+                            temp.outputStream().use { output ->
+                                input.copyTo(output)
+                            }
+                        }
+                        if (FmSafety.lexists(dest)) {
+                            // Something appeared under that name while
+                            // copying; never overwrite it silently.
+                            val retryName = FmSafety.uniqueName(
+                                dir.list()?.toList() ?: emptyList(), safeName,
+                            )
+                            val retryDest = File(dir, retryName)
+                            check(temp.renameTo(retryDest)) {
+                                "could not move the downloaded file into place"
+                            }
+                            retryDest
+                        } else {
+                            check(temp.renameTo(dest)) {
+                                "could not move the downloaded file into place"
+                            }
+                            dest
+                        }
+                    } catch (e: Exception) {
+                        temp.delete()
+                        throw e
                     }
-                    dest
                 }
             }
             _notice.value = result.fold(

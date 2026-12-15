@@ -27,6 +27,7 @@ import app.televault.data.VaultPartEntity
 import app.televault.media.Thumbnails
 import app.televault.td.TelegramRepository
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -38,6 +39,8 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.security.KeyStore
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -106,10 +109,21 @@ class VaultManager(
 
     fun consumePendingRecoveryKey() {
         _pendingRecoveryKey.value = null
+        _pendingRecoveryIsDecoy.value = false
     }
 
-    private var masterKey: ByteArray? = null
-    private var activeKind: String = FolderInfo.KIND_VAULT
+    /** True when [pendingRecoveryKey] belongs to the decoy Vault. */
+    private val _pendingRecoveryIsDecoy = MutableStateFlow(false)
+    val pendingRecoveryIsDecoy: StateFlow<Boolean> =
+        _pendingRecoveryIsDecoy.asStateFlow()
+
+    private fun parkPendingRecoveryKey(key: String, isDecoy: Boolean) {
+        _pendingRecoveryIsDecoy.value = isDecoy
+        _pendingRecoveryKey.value = key
+    }
+
+    @Volatile private var masterKey: ByteArray? = null
+    @Volatile private var activeKind: String = FolderInfo.KIND_VAULT
     /** Account the unlocked session belongs to (snapshot at unlock). */
     @Volatile private var sessionAccountId: String? = null
     /** True when this session was opened with the Recovery Key. */
@@ -118,14 +132,237 @@ class VaultManager(
     private val authMutex = Mutex()
     /** Serializes item mutations (trash/rename/delete publish). */
     private val itemMutex = Mutex()
+    /** Serializes import/export/resume batches against each other. */
+    private val transferMutex = Mutex()
+    /**
+     * Serializes Vault blob uploads. The repository reports the last
+     * upload through a shared slot, so two concurrent Vault uploads
+     * could cross-report; a concurrent Gallery upload can then only
+     * make a Vault upload report failure (pending/resume), never
+     * attach the wrong message to a record.
+     */
+    private val uploadMutex = Mutex()
+    /** Serializes encrypted-blob downloads into the shared cache. */
+    private val downloadMutex = Mutex()
+    private val historyMutex = Mutex()
     /** Open decryptors, closed on lock so playback cannot continue. */
     private val activeDecryptors =
         java.util.Collections.synchronizedSet(mutableSetOf<VaultDecryptor>())
-    /** Records that failed to decode; blocks manifest overwrite. */
-    @Volatile private var decodeFailures = 0
+    /**
+     * Records that failed to decode; blocks manifest overwrite.
+     * Local and manifest counts are kept apart so re-fetching the
+     * manifest does not double-count, and scoped to one Vault kind.
+     */
+    @Volatile private var localDecodeFailures = 0
+    @Volatile private var manifestDecodeFailures = 0
+    @Volatile private var decodeKind: String? = null
+    private val decodeFailures: Int
+        get() = localDecodeFailures + manifestDecodeFailures
+    /** Last manifest-sync failure, surfaced in import/op results. */
+    @Volatile private var lastManifestError: String? = null
     /** Deletion tombstones for the active Vault (itemId -> deletedAt). */
     @Volatile private var tombstones: Map<String, Long> = emptyMap()
+    @Volatile private var tombstoneScope: Pair<String, String>? = null
     @Volatile private var lastActivityMs = System.currentTimeMillis()
+    /**
+     * Bumped by every lock(). Auth/rotation/item ops capture it at
+     * entry and abort before committing if it changed, so an unlock
+     * finishing after the app was backgrounded (or a PIN rotation
+     * racing a lock) can never leave/enter an Unlocked session.
+     */
+    private val lockGeneration = AtomicLong(0)
+    @Volatile private var backgrounded = false
+    /**
+     * Master-key users. lock() detaches the key immediately but only
+     * zeroes the array once no auth/rotation/crypto op is using it;
+     * zeroing it mid-rotation would wrap a zeroed key, and zeroing
+     * it mid-encrypt would silently corrupt the blob.
+     */
+    private val masterLock = Any()
+    private val masterUsers = AtomicInteger(0)
+    private val parkedWipes = ArrayList<ByteArray>()
+    /** Cached channel history for tdFileId remapping (per scope). */
+    @Volatile private var historyCacheKey: String? = null
+    @Volatile private var historyCacheAtMs = 0L
+    @Volatile private var historyCache: List<TelegramRepository.VaultMessage> =
+        emptyList()
+
+    /** Identity of one unlocked session, captured at op start. */
+    private data class Session(
+        val accountId: String,
+        val kind: String,
+        val generation: Long,
+    )
+
+    init {
+        // Plaintext temp files from a killed previous process must
+        // not survive startup.
+        cleanupPlaintextTemps()
+        // Auto-lock + account-switch lock run in the manager, not in
+        // the Vault tab: leaving the tab must not disable them.
+        scope.launch {
+            while (true) {
+                delay(15_000)
+                runCatching { checkAutoLock() }
+            }
+        }
+    }
+
+    private fun cleanupPlaintextTemps() {
+        runCatching { File(context.cacheDir, "vault-open").deleteRecursively() }
+        runCatching { File(context.cacheDir, "vault-import").deleteRecursively() }
+    }
+
+    /** Acquires the master key; pair with [releaseMaster]. */
+    private fun acquireMaster(): ByteArray? = synchronized(masterLock) {
+        val master = masterKey ?: return@synchronized null
+        masterUsers.incrementAndGet()
+        master
+    }
+
+    private fun releaseMaster() {
+        synchronized(masterLock) {
+            if (masterUsers.decrementAndGet() <= 0) {
+                masterUsers.set(0)
+                parkedWipes.forEach { it.fill(0) }
+                parkedWipes.clear()
+            }
+        }
+    }
+
+    private inline fun <T> withMaster(block: (ByteArray) -> T): T? {
+        val master = acquireMaster() ?: return null
+        return try {
+            block(master)
+        } finally {
+            releaseMaster()
+        }
+    }
+
+    private suspend fun <T> withMasterSuspend(
+        block: suspend (ByteArray) -> T,
+    ): T? {
+        val master = acquireMaster() ?: return null
+        return try {
+            block(master)
+        } finally {
+            releaseMaster()
+        }
+    }
+
+    /**
+     * Captures the current session, or null when locked / when the
+     * Telegram account changed under the session (which also locks:
+     * Vault rows, channels and keys are per-account and must never
+     * be acted on from another account's login).
+     */
+    private fun captureSession(): Session? {
+        if (masterKey == null) return null
+        val account = sessionAccountId ?: return null
+        if (!stampMatches(account)) {
+            // Includes a placeholder session meeting a real login:
+            // rows adopt into the real account on the next unlock.
+            Diagnostics.log("vault", "account changed; locking Vault")
+            lock()
+            return null
+        }
+        return Session(account, activeKind, lockGeneration.get())
+    }
+
+    /**
+     * True when the live Telegram stamp agrees with [account].
+     * "default" stamp means the user id is not known yet (startup):
+     * it does not invalidate a real-account session, but a real
+     * stamp never matches a placeholder or different account.
+     */
+    private fun stampMatches(account: String): Boolean {
+        val stamp = repository.accountStamp()
+        return stamp == account ||
+            (stamp == "default" && account != "default")
+    }
+
+    private fun sessionValid(session: Session): Boolean =
+        masterKey != null &&
+            session.generation == lockGeneration.get() &&
+            sessionAccountId == session.accountId &&
+            activeKind == session.kind &&
+            stampMatches(session.accountId)
+
+    // ---- persisted tombstones (scoped per account + kind) ----
+
+    private fun tombstonePrefKey(account: String, kind: String) =
+        "tombstones_${account}_$kind"
+
+    private fun loadPersistedTombstones(
+        account: String,
+        kind: String,
+    ): Map<String, Long> {
+        val text = prefs.getString(tombstonePrefKey(account, kind), null)
+            ?: return emptyMap()
+        return VaultRecordCodec.decodeTombstones(text)
+    }
+
+    private fun savePersistedTombstones(
+        account: String,
+        kind: String,
+        map: Map<String, Long>,
+    ) {
+        val cutoff = System.currentTimeMillis() - 90L * 24 * 3600 * 1000
+        val pruned = map.filterValues { it >= cutoff }
+        if (pruned.isEmpty()) {
+            prefs.edit().remove(tombstonePrefKey(account, kind)).apply()
+        } else {
+            prefs.edit().putString(
+                tombstonePrefKey(account, kind),
+                VaultRecordCodec.encodeManifest(emptyList(), pruned),
+            ).apply()
+        }
+    }
+
+    /** Persisted + in-memory tombstones for one scope, merged. */
+    private fun tombstonesFor(
+        account: String,
+        kind: String,
+    ): Map<String, Long> {
+        val cutoff = System.currentTimeMillis() - 90L * 24 * 3600 * 1000
+        val inMemory =
+            if (tombstoneScope == account to kind) tombstones else emptyMap()
+        val merged = VaultSyncLogic.mergeTombstones(
+            loadPersistedTombstones(account, kind), inMemory, cutoff,
+        )
+        tombstones = merged
+        tombstoneScope = account to kind
+        return merged
+    }
+
+    private fun recordTombstones(
+        account: String,
+        kind: String,
+        additions: Map<String, Long>,
+    ): Map<String, Long> {
+        val cutoff = System.currentTimeMillis() - 90L * 24 * 3600 * 1000
+        val merged = VaultSyncLogic.mergeTombstones(
+            tombstonesFor(account, kind), additions, cutoff,
+        )
+        tombstones = merged
+        tombstoneScope = account to kind
+        savePersistedTombstones(account, kind, merged)
+        return merged
+    }
+
+    private fun manifestWarning(): String {
+        val parts = ArrayList<String>()
+        if (decodeFailures > 0) {
+            parts += "$decodeFailures Vault record(s) could not be " +
+                "read; manifest sync is paused so nothing is " +
+                "overwritten."
+        }
+        lastManifestError?.let {
+            parts += "Manifest sync failed ($it); it will retry " +
+                "on next unlock."
+        }
+        return if (parts.isEmpty()) "" else " " + parts.joinToString(" ")
+    }
 
 
     private fun accountId(): String {
@@ -170,7 +407,38 @@ class VaultManager(
         get() = prefs.getInt("auto_lock_min", 5)
         set(value) = prefs.edit().putInt("auto_lock_min", value).apply()
 
+    /**
+     * Screenshot policy for one Vault kind: blocked (FLAG_SECURE)
+     * unless the user turned "Allow screenshots" on in that Vault's
+     * own Settings. Stored per account AND per kind, default
+     * blocked, so the decoy Vault has its own separate setting and
+     * opening it never reveals (or inherits) the real Vault's
+     * choice. Only read/written while that kind is unlocked, when
+     * [accountId] is the session account. Setup/unlock/recovery
+     * screens ignore this and stay blocked always (UI enforces).
+     */
+    fun allowScreenshots(kind: String): Boolean =
+        prefs.getBoolean("allow_screenshots_${accountId()}_$kind", false)
+
+    fun setAllowScreenshots(kind: String, allow: Boolean) {
+        prefs.edit()
+            .putBoolean("allow_screenshots_${accountId()}_$kind", allow)
+            .apply()
+        Diagnostics.log(
+            "vault",
+            "screenshots ${if (allow) "allowed" else "blocked"} " +
+                "for kind=$kind",
+        )
+    }
+
     fun checkAutoLock() {
+        // Account switched / logged out under an unlocked session:
+        // lock regardless of the idle timeout or external grace.
+        val session = sessionAccountId
+        if (masterKey != null && session != null && !stampMatches(session)) {
+            lock()
+            return
+        }
         // Never auto-lock out from under an open system picker /
         // document viewer (see beginExternalFlow).
         if (System.currentTimeMillis() < externalGraceUntilMs) return
@@ -182,26 +450,100 @@ class VaultManager(
         }
     }
 
+    /**
+     * Adopts Vault rows stamped with the placeholder account
+     * ("default", written before the Telegram user id was known)
+     * into the real account, mirroring the folder/file adoption.
+     * Only when the stored account agrees with the live one, so a
+     * different account logging in never inherits them. The DAO has
+     * no adopt-placeholder query for the Vault tables, so rows are
+     * copied through the existing upserts.
+     */
+    private suspend fun adoptPlaceholderVaultRows(account: String) {
+        if (account == "default") return
+        val stored = AccountScope.storedAccountId(context)
+        if (!stored.isNullOrBlank() && stored != account) return
+        val placeholder = dao.vaultsForAccount("default")
+        if (placeholder.isEmpty()) return
+        val existing = dao.vaultsForAccount(account)
+        var adoptedAny = false
+        for (vault in placeholder) {
+            if (existing.any { it.kind == vault.kind }) continue
+            dao.upsertVault(vault.copy(accountId = account))
+            adoptedAny = true
+            for (item in dao.vaultItems("default", vault.kind)) {
+                dao.upsertVaultItem(item.copy(accountId = account))
+                for (part in dao.vaultParts(
+                    "default", vault.kind, item.itemId,
+                )) {
+                    dao.upsertVaultPart(part.copy(accountId = account))
+                }
+            }
+            // Scoped prefs follow the rows.
+            val oldTombs = loadPersistedTombstones("default", vault.kind)
+            if (oldTombs.isNotEmpty() &&
+                loadPersistedTombstones(account, vault.kind).isEmpty()
+            ) {
+                savePersistedTombstones(account, vault.kind, oldTombs)
+            }
+        }
+        if (adoptedAny) {
+            dao.deleteVaultItemsForAccount("default")
+            dao.deleteVaultPartsForAccount("default")
+            dao.deleteVaultsForAccount("default")
+            Diagnostics.log("vault", "adopted placeholder Vault rows")
+        }
+    }
+
     // ---- lifecycle ----
 
-    /** Discovers Vault channels (Registry) and sets Locked/NotSetup. */
+    /**
+     * Discovers Vault channels (Registry) and sets Locked/NotSetup.
+     * NotSetup is only shown after a successful Registry load with
+     * no Vault row: showing setup on a failed/stale check would let
+     * the user create a duplicate Vault and orphan the real one.
+     * NOTE: ensureFoldersLoaded() caches after the first load, so a
+     * Vault created on another phone after this login is not seen
+     * until the repository gains a forced Registry re-sync API;
+     * setupVault() re-checks the same way before creating.
+     */
     fun refresh() {
+        backgrounded = false
         if (_state.value is VaultState.Unlocked) return
+        // Plaintext temps from a killed import/viewer session.
+        if (!transferMutex.isLocked) cleanupPlaintextTemps()
         scope.launch {
             runCatching {
                 repository.ensureFoldersLoaded()
+                adoptPlaceholderVaultRows(accountId())
                 // An unlock may have completed while we were loading;
                 // never stomp Unlocked back to Locked/NotSetup.
                 if (_state.value is VaultState.Unlocked) return@launch
                 val vaults = dao.vaultsForAccount(accountId())
                 val real = vaults.firstOrNull { it.kind == FolderInfo.KIND_VAULT }
-                if (real == null) {
-                    _state.value = VaultState.NotSetup
-                } else {
-                    ensureWrappedKeys(real)
-                    _state.value = VaultState.Locked(
-                        hasDecoy = vaults.any { it.kind == FolderInfo.KIND_DECOY },
-                    )
+                val hasDecoy = vaults.any { it.kind == FolderInfo.KIND_DECOY }
+                when {
+                    real != null -> {
+                        ensureWrappedKeys(real)
+                        // Heal a Registry persist that failed at setup.
+                        if (repository.accountStamp() == accountId()) {
+                            runCatching { repository.persistRegistryNow() }
+                        }
+                        _state.value = VaultState.Locked(hasDecoy = hasDecoy)
+                    }
+                    hasDecoy -> {
+                        // Decoy without the real Vault means the
+                        // Registry load is partial/stale. Never offer
+                        // setup here (duplicate Vault risk).
+                        _state.value = VaultState.Locked(
+                            hasDecoy = true,
+                            error = "Vault channel not found yet. " +
+                                "Check the connection and tap " +
+                                "\"Check again\" — do not create a " +
+                                "new Vault.",
+                        )
+                    }
+                    else -> _state.value = VaultState.NotSetup
                 }
             }.onFailure {
                 Diagnostics.log("vault", "refresh failed: ${it.message}")
@@ -209,7 +551,10 @@ class VaultManager(
                     val hasDecoy = (_state.value as? VaultState.Locked)
                         ?.hasDecoy ?: false
                     _state.value = VaultState.Locked(
-                        hasDecoy = hasDecoy, error = it.message,
+                        hasDecoy = hasDecoy,
+                        error = "Could not check for an existing " +
+                            "Vault (${it.message}). Tap \"Check " +
+                            "again\" when back online.",
                     )
                 }
             }
@@ -217,34 +562,132 @@ class VaultManager(
     }
 
     /**
-     * Wrapped keys come from the key-header message. Also re-syncs
-     * when local keys exist, so a PIN/Recovery-Key rotation done on
-     * another phone takes effect here (old PIN/key stop working).
-     * Offline/history failure keeps the local copy.
+     * Wrapped keys come from the NEWEST key-header message in the
+     * channel. The stored keyMessageId is only a hint: rotation may
+     * have fallen back to sending a fresh header message, and
+     * preferring the stored id would resurrect the old PIN/Recovery
+     * Key. Re-syncs even when local keys exist, so a rotation done
+     * on another phone takes effect here. Offline/history failure
+     * keeps the local copy unless [strict] (rotation must not edit
+     * a header it could not read first).
      */
-    private suspend fun ensureWrappedKeys(vault: VaultEntity): VaultEntity {
-        val history = runCatching { repository.vaultHistory(vault.chatId) }
-            .getOrDefault(emptyList())
-        if (history.isEmpty()) return vault
-        val preferred = history.firstOrNull {
-            it.messageId == vault.keyMessageId &&
-                VaultKeyHeader.decode(it.text) != null
-        } ?: history.firstOrNull { VaultKeyHeader.decode(it.text) != null }
-            ?: return vault
-        val header = VaultKeyHeader.decode(preferred.text) ?: return vault
+    private suspend fun ensureWrappedKeys(
+        vault: VaultEntity,
+        strict: Boolean = false,
+    ): VaultEntity {
+        val history = if (strict) {
+            repository.vaultHistory(vault.chatId)
+        } else {
+            runCatching { repository.vaultHistory(vault.chatId) }
+                .getOrDefault(emptyList())
+        }
+        cacheHistory(vault.accountId, vault.kind, vault.chatId, history)
+        val (ref, header) = VaultSyncLogic.newestKeyHeader(
+            history.map { it.toRef() },
+        ) ?: return vault
         if (header.first == vault.wrappedPin &&
             header.second == vault.wrappedRecovery &&
-            preferred.messageId == vault.keyMessageId
+            ref.messageId == vault.keyMessageId
         ) {
             return vault
         }
         val updated = vault.copy(
-            keyMessageId = preferred.messageId,
+            keyMessageId = ref.messageId,
             wrappedPin = header.first,
             wrappedRecovery = header.second,
         )
         dao.upsertVault(updated)
         return updated
+    }
+
+    private fun TelegramRepository.VaultMessage.toRef() = VaultHistoryRef(
+        messageId = messageId,
+        caption = caption,
+        text = text,
+        tdFileId = tdFileId,
+        dateEpochSeconds = dateEpochSeconds,
+    )
+
+    private fun historyKey(account: String, kind: String, chatId: Long) =
+        "$account|$kind|$chatId"
+
+    private fun cacheHistory(
+        account: String,
+        kind: String,
+        chatId: Long,
+        history: List<TelegramRepository.VaultMessage>,
+    ) {
+        if (history.isEmpty()) return
+        historyCacheKey = historyKey(account, kind, chatId)
+        historyCacheAtMs = System.currentTimeMillis()
+        historyCache = history
+    }
+
+    /**
+     * Channel history for tdFileId remapping: cached for a few
+     * minutes so a thumbnail grid does not refetch per cell, forced
+     * fresh after a failed download.
+     */
+    private suspend fun historyFor(
+        session: Session,
+        force: Boolean = false,
+    ): List<TelegramRepository.VaultMessage> {
+        val vault = dao.vaultForAccount(session.accountId, session.kind)
+            ?: return emptyList()
+        val key = historyKey(session.accountId, session.kind, vault.chatId)
+        if (!force && historyCacheKey == key &&
+            System.currentTimeMillis() - historyCacheAtMs < 5 * 60_000L
+        ) {
+            return historyCache
+        }
+        return historyMutex.withLock {
+            if (!force && historyCacheKey == key &&
+                System.currentTimeMillis() - historyCacheAtMs < 5 * 60_000L
+            ) {
+                return@withLock historyCache
+            }
+            val fresh = runCatching { repository.vaultHistory(vault.chatId) }
+                .getOrNull()
+            if (fresh != null) {
+                cacheHistory(session.accountId, session.kind, vault.chatId, fresh)
+                fresh
+            } else if (historyCacheKey == key) {
+                historyCache
+            } else {
+                emptyList()
+            }
+        }
+    }
+
+    /**
+     * Remaps tdFileIds from channel history (new-phone restore:
+     * stored tdFileIds belong to the other phone's TDLib database)
+     * and persists/publishes the corrected record.
+     */
+    private suspend fun remapRecord(
+        record: VaultItemRecord,
+        session: Session,
+        force: Boolean = false,
+    ): VaultItemRecord {
+        val history = historyFor(session, force)
+        if (history.isEmpty()) return record
+        val remapped = VaultSyncLogic.remapTdFileIds(
+            record, history.map { it.toRef() },
+            CAPTION_ITEM, CAPTION_PART, CAPTION_THUMB,
+        )
+        if (remapped == record) return record
+        if (sessionValid(session)) {
+            val pending = dao.vaultItems(session.accountId, session.kind)
+                .firstOrNull { it.itemId == record.itemId }?.pending
+                ?: VaultSyncLogic.isPending(remapped)
+            persistRecord(remapped, pending, session)
+            publishItems(
+                currentItems().map {
+                    if (it.itemId == record.itemId) remapped else it
+                },
+            )
+        }
+        return remapped
     }
 
     /**
@@ -277,35 +720,84 @@ class VaultManager(
     /** Background lock, respecting an in-flight external picker. */
     fun lockOnBackground() {
         if (System.currentTimeMillis() < externalGraceUntilMs) return
+        backgrounded = true
         lock()
     }
 
+    /**
+     * App returned to the foreground (UI lifecycle ON_RESUME). Ends
+     * any external-flow grace: the document viewer / picker is back,
+     * so the next backgrounding must lock normally instead of
+     * riding the leftover grace window.
+     */
+    fun onForeground() {
+        backgrounded = false
+        if (externalGraceUntilMs > 0L) {
+            endExternalFlow()
+        } else {
+            touch()
+        }
+        checkAutoLock()
+    }
+
+    /**
+     * Locks immediately: session detached, decryptors closed,
+     * plaintext temps deleted, and [lockGeneration] bumped so any
+     * in-flight unlock/rotation/item op aborts before committing.
+     * The master-key array itself is zeroed at once unless an
+     * auth/rotation/crypto op is still using it, in which case
+     * zeroing is deferred until that op releases it (it will abort
+     * on the generation check). A pending Recovery Key is kept
+     * until the user saves it or regenerates: losing it on lock
+     * could lock the user out of a fresh Vault forever. Also the
+     * entry point for account remove/reset wiring.
+     */
     fun lock() {
-        masterKey?.fill(0)
-        masterKey = null
+        val generation = lockGeneration.incrementAndGet()
+        synchronized(masterLock) {
+            val master = masterKey
+            masterKey = null
+            if (master != null) {
+                if (masterUsers.get() <= 0) {
+                    master.fill(0)
+                } else {
+                    parkedWipes += master
+                }
+            }
+        }
         sessionAccountId = null
         unlockedViaRecovery = false
         externalGraceUntilMs = 0L
-        // A Recovery Key dialog must not survive into the locked
-        // screen; a lost key can be regenerated in Vault Settings.
-        _pendingRecoveryKey.value = null
+        tombstones = emptyMap()
+        tombstoneScope = null
+        localDecodeFailures = 0
+        manifestDecodeFailures = 0
+        decodeKind = null
+        historyCacheKey = null
+        historyCache = emptyList()
         synchronized(activeDecryptors) {
             activeDecryptors.forEach { runCatching { it.close() } }
             activeDecryptors.clear()
         }
         // Plaintext temp files must not outlive the unlocked session.
-        runCatching { File(context.cacheDir, "vault-open").deleteRecursively() }
-        runCatching { File(context.cacheDir, "vault-import").deleteRecursively() }
+        cleanupPlaintextTemps()
         scope.launch {
             val vaults = runCatching { dao.vaultsForAccount(accountId()) }
                 .getOrDefault(emptyList())
             // A fast re-unlock may have finished meanwhile.
+            if (generation != lockGeneration.get()) return@launch
             if (_state.value is VaultState.Unlocked && masterKey != null) {
                 return@launch
             }
             _state.value = if (vaults.any { it.kind == FolderInfo.KIND_VAULT }) {
                 VaultState.Locked(
                     hasDecoy = vaults.any { it.kind == FolderInfo.KIND_DECOY },
+                )
+            } else if (vaults.any { it.kind == FolderInfo.KIND_DECOY }) {
+                VaultState.Locked(
+                    hasDecoy = true,
+                    error = "Vault channel not found yet. Check the " +
+                        "connection and tap \"Check again\".",
                 )
             } else {
                 VaultState.NotSetup
@@ -326,50 +818,97 @@ class VaultManager(
      * user ONCE (it is never stored in plaintext anywhere).
      */
     private fun requireValidPin(pin: String) {
+        // 4-digit PINs stay valid (existing Vaults); the UI pushes
+        // for 6+ on setup/change.
         require(pin.length in 4..12 && pin.all { it.isDigit() }) {
             "PIN must be 4-12 digits"
         }
     }
 
-    suspend fun setupVault(pin: String): String = authMutex.withLock {
-        requireValidPin(pin)
-        // Never overwrite an existing Vault: that would orphan its
-        // channel and every file in it.
-        require(
-            dao.vaultForAccount(accountId(), FolderInfo.KIND_VAULT) == null,
-        ) { "Vault already exists — unlock it instead" }
-        val recoveryKey = VaultCrypto.generateRecoveryKey()
-        createVault(FolderInfo.KIND_VAULT, pin, recoveryKey)
-        // createVault already switched state to Unlocked; park the key
-        // where the UI overlay will show it over the unlocked Vault.
-        _pendingRecoveryKey.value = recoveryKey
-        recoveryKey
+    private fun requireForeground() {
+        check(!backgrounded) { "Vault is locked in the background" }
+    }
+
+    suspend fun setupVault(pin: String): String {
+        val generation = lockGeneration.get()
+        return authMutex.withLock {
+            requireValidPin(pin)
+            requireForeground()
+            check(generation == lockGeneration.get()) {
+                "Vault was locked; try again"
+            }
+            // Re-check the Registry/rows right before creating: a
+            // Vault created on another phone must never be duplicated
+            // (that orphans its channel and every file in it). A
+            // failed Registry load aborts setup instead of guessing.
+            // (ensureFoldersLoaded caches; a forced Registry re-sync
+            // API in the repository is still needed for a Vault
+            // created after this login — see refresh().)
+            repository.ensureFoldersLoaded()
+            val account = accountId()
+            adoptPlaceholderVaultRows(account)
+            val existing = dao.vaultsForAccount(account)
+            require(existing.isEmpty()) {
+                "Vault already exists — unlock it instead"
+            }
+            val recoveryKey = VaultCrypto.generateRecoveryKey()
+            createVault(
+                FolderInfo.KIND_VAULT, pin, recoveryKey,
+                account = account, generation = generation,
+            )
+            // Park the key where the UI overlay shows it over any
+            // state; it survives a lock until saved/regenerated.
+            parkPendingRecoveryKey(recoveryKey, isDecoy = false)
+            if (_state.value !is VaultState.Unlocked) {
+                // Locked/backgrounded during setup: the Vault now
+                // exists, so never fall back to the setup screen.
+                _state.value = VaultState.Locked(hasDecoy = false)
+            }
+            recoveryKey
+        }
     }
 
     /** Creates the decoy Vault (real Vault must be unlocked). */
-    suspend fun setupDecoy(pin: String) = authMutex.withLock {
-        val unlocked = _state.value as? VaultState.Unlocked
-            ?: throw IllegalStateException("Unlock the Vault first")
-        require(!unlocked.isDecoy) { "Already in the decoy Vault" }
-        requireValidPin(pin)
-        require(
-            dao.vaultForAccount(accountId(), FolderInfo.KIND_DECOY) == null,
-        ) { "Decoy Vault already exists" }
-        // The decoy PIN must not open the real Vault.
-        val real = dao.vaultForAccount(accountId(), FolderInfo.KIND_VAULT)
-            ?.let { ensureWrappedKeys(it) }
-        if (real != null && real.wrappedPin.isNotBlank()) {
-            val opensReal = withContext(Dispatchers.Default) {
-                runCatching {
-                    VaultCrypto.unwrapMasterKey(real.wrappedPin, pin)
-                }.isSuccess
+    suspend fun setupDecoy(pin: String) {
+        val generation = lockGeneration.get()
+        authMutex.withLock {
+            val session = captureSession()
+                ?: throw IllegalStateException("Unlock the Vault first")
+            val unlocked = _state.value as? VaultState.Unlocked
+                ?: throw IllegalStateException("Unlock the Vault first")
+            require(!unlocked.isDecoy) { "Already in the decoy Vault" }
+            requireValidPin(pin)
+            require(
+                dao.vaultForAccount(session.accountId, FolderInfo.KIND_DECOY) == null,
+            ) { "Decoy Vault already exists" }
+            // The decoy PIN must not open the real Vault.
+            val real = dao.vaultForAccount(
+                session.accountId, FolderInfo.KIND_VAULT,
+            )?.let { ensureWrappedKeys(it) }
+            if (real != null && real.wrappedPin.isNotBlank()) {
+                val opensReal = withContext(Dispatchers.Default) {
+                    runCatching {
+                        VaultCrypto.unwrapMasterKey(real.wrappedPin, pin)
+                    }.isSuccess
+                }
+                require(!opensReal) {
+                    "Decoy PIN must be different from the Vault PIN"
+                }
             }
-            require(!opensReal) { "Decoy PIN must be different from the Vault PIN" }
+            check(generation == lockGeneration.get() && sessionValid(session)) {
+                "Vault was locked; decoy not created"
+            }
+            val recoveryKey = VaultCrypto.generateRecoveryKey()
+            createVault(
+                FolderInfo.KIND_DECOY, pin, recoveryKey,
+                unlockAfter = false,
+                account = session.accountId, generation = generation,
+            )
+            parkPendingRecoveryKey(recoveryKey, isDecoy = true)
+            if (sessionValid(session)) {
+                setMessage("Decoy Vault created. Its PIN opens an empty Vault.")
+            }
         }
-        val recoveryKey = VaultCrypto.generateRecoveryKey()
-        createVault(FolderInfo.KIND_DECOY, pin, recoveryKey, unlockAfter = false)
-        _pendingRecoveryKey.value = recoveryKey
-        setMessage("Decoy Vault created. Its PIN opens an empty Vault.")
     }
 
     private suspend fun createVault(
@@ -377,6 +916,8 @@ class VaultManager(
         pin: String,
         recoveryKey: String,
         unlockAfter: Boolean = true,
+        account: String,
+        generation: Long,
     ) {
         val chatId = repository.createVaultChannel()
         val master = VaultCrypto.newMasterKey()
@@ -394,7 +935,7 @@ class VaultManager(
             )
             dao.upsertVault(
                 VaultEntity(
-                    accountId = accountId(),
+                    accountId = account,
                     kind = kind,
                     chatId = chatId,
                     keyMessageId = keyMessageId,
@@ -403,11 +944,22 @@ class VaultManager(
                     createdAtMs = System.currentTimeMillis(),
                 ),
             )
-            repository.persistRegistryNow()
-            if (unlockAfter) {
-                masterKey = master.copyOf()
+            // Only persist the Registry from the account that owns
+            // the new Vault; a mid-setup account switch must not
+            // write this channel into another account's Registry.
+            // refresh() heals a skipped persist on the next entry.
+            if (repository.accountStamp() == account) {
+                runCatching { repository.persistRegistryNow() }
+            }
+            // Enter the session only if no lock/background/account
+            // change intervened; the Vault exists either way and the
+            // Recovery Key dialog still shows on return.
+            if (unlockAfter && generation == lockGeneration.get() &&
+                !backgrounded && repository.accountStamp() == account
+            ) {
+                synchronized(masterLock) { masterKey = master.copyOf() }
                 activeKind = kind
-                sessionAccountId = accountId()
+                sessionAccountId = account
                 unlockedViaRecovery = false
                 clearWrongPins()
                 touch()
@@ -419,39 +971,67 @@ class VaultManager(
     }
 
     /** Tries the real PIN first, then the decoy PIN. */
-    suspend fun unlock(pin: String): Boolean = authMutex.withLock {
-        if (_state.value is VaultState.Unlocked) return@withLock true
-        wrongPinDelay()
-        val vaults = dao.vaultsForAccount(accountId())
-        for (kind in listOf(FolderInfo.KIND_VAULT, FolderInfo.KIND_DECOY)) {
-            val vault = vaults.firstOrNull { it.kind == kind } ?: continue
-            val withKeys = runCatching { ensureWrappedKeys(vault) }
-                .getOrDefault(vault)
-            if (withKeys.wrappedPin.isBlank()) continue
-            val master = withContext(Dispatchers.Default) {
-                runCatching {
-                    VaultCrypto.unwrapMasterKey(withKeys.wrappedPin, pin)
-                }.getOrNull()
+    suspend fun unlock(pin: String): Boolean {
+        val generation = lockGeneration.get()
+        return authMutex.withLock {
+            if (_state.value is VaultState.Unlocked) return@withLock true
+            // A lock that intervened while queued (backgrounding)
+            // cancels this attempt; it must not unlock in background.
+            if (generation != lockGeneration.get() || backgrounded) {
+                return@withLock false
             }
-            if (master != null) {
-                return@withLock finishUnlock(kind, master, viaRecovery = false)
+            wrongPinDelay()
+            if (generation != lockGeneration.get() || backgrounded) {
+                return@withLock false
             }
+            val account = accountId()
+            adoptPlaceholderVaultRows(account)
+            val vaults = dao.vaultsForAccount(account)
+            for (kind in listOf(FolderInfo.KIND_VAULT, FolderInfo.KIND_DECOY)) {
+                val vault = vaults.firstOrNull { it.kind == kind } ?: continue
+                val withKeys = runCatching { ensureWrappedKeys(vault) }
+                    .getOrDefault(vault)
+                if (withKeys.wrappedPin.isBlank()) continue
+                val master = withContext(Dispatchers.Default) {
+                    runCatching {
+                        VaultCrypto.unwrapMasterKey(withKeys.wrappedPin, pin)
+                    }.getOrNull()
+                }
+                if (master != null) {
+                    return@withLock finishUnlock(
+                        kind, master, viaRecovery = false,
+                        account = account, generation = generation,
+                    )
+                }
+                if (generation != lockGeneration.get() || backgrounded) {
+                    return@withLock false
+                }
+            }
+            val count = recordWrongPin()
+            if (count >= 3) maybeIntruderSelfie()
+            _state.value = VaultState.Locked(
+                hasDecoy = vaults.any { it.kind == FolderInfo.KIND_DECOY },
+                error = "Wrong PIN",
+            )
+            false
         }
-        val count = recordWrongPin()
-        if (count >= 3) maybeIntruderSelfie()
-        _state.value = VaultState.Locked(
-            hasDecoy = vaults.any { it.kind == FolderInfo.KIND_DECOY },
-            error = "Wrong PIN",
-        )
-        false
     }
 
     /** Recovery-Key unlock; tries the real Vault, then the decoy. */
-    suspend fun unlockWithRecovery(recoveryKey: String): Boolean =
-        authMutex.withLock {
+    suspend fun unlockWithRecovery(recoveryKey: String): Boolean {
+        val generation = lockGeneration.get()
+        return authMutex.withLock {
             if (_state.value is VaultState.Unlocked) return@withLock true
+            if (generation != lockGeneration.get() || backgrounded) {
+                return@withLock false
+            }
             wrongPinDelay()
-            val vaults = dao.vaultsForAccount(accountId())
+            if (generation != lockGeneration.get() || backgrounded) {
+                return@withLock false
+            }
+            val account = accountId()
+            adoptPlaceholderVaultRows(account)
+            val vaults = dao.vaultsForAccount(account)
             for (kind in listOf(FolderInfo.KIND_VAULT, FolderInfo.KIND_DECOY)) {
                 val vault = vaults.firstOrNull { it.kind == kind } ?: continue
                 val withKeys = runCatching { ensureWrappedKeys(vault) }
@@ -466,7 +1046,10 @@ class VaultManager(
                     }.getOrNull()
                 }
                 if (master != null) {
-                    val ok = finishUnlock(kind, master, viaRecovery = true)
+                    val ok = finishUnlock(
+                        kind, master, viaRecovery = true,
+                        account = account, generation = generation,
+                    )
                     if (ok) {
                         setMessage(
                             "Unlocked with Recovery Key. Set a new PIN " +
@@ -474,6 +1057,9 @@ class VaultManager(
                         )
                     }
                     return@withLock ok
+                }
+                if (generation != lockGeneration.get() || backgrounded) {
+                    return@withLock false
                 }
             }
             recordWrongPin()
@@ -483,40 +1069,85 @@ class VaultManager(
             )
             false
         }
+    }
 
     /**
-     * Atomically enters the unlocked session; on any failure the
-     * master key is wiped and the Vault stays Locked with an error.
+     * Atomically enters the unlocked session; on any failure (or a
+     * lock/background/account change during the load) the master
+     * key is wiped and the Vault stays Locked.
      */
     private suspend fun finishUnlock(
         kind: String,
         master: ByteArray,
         viaRecovery: Boolean,
+        account: String,
+        generation: Long,
     ): Boolean {
-        masterKey = master
+        if (generation != lockGeneration.get() || backgrounded ||
+            !stampMatches(account)
+        ) {
+            master.fill(0)
+            return false
+        }
+        synchronized(masterLock) { masterKey = master }
         activeKind = kind
-        sessionAccountId = accountId()
+        sessionAccountId = account
         unlockedViaRecovery = viaRecovery
+        val session = Session(account, kind, generation)
         return try {
-            loadItems(kind)
-            if (_state.value !is VaultState.Unlocked) {
+            loadItems(session)
+            if (_state.value !is VaultState.Unlocked ||
+                !sessionValid(session) || backgrounded
+            ) {
                 throw IllegalStateException("Vault load failed")
             }
             clearWrongPins()
             touch()
             true
         } catch (e: Exception) {
-            master.fill(0)
-            masterKey = null
-            sessionAccountId = null
-            unlockedViaRecovery = false
-            _state.value = VaultState.Locked(
-                hasDecoy = runCatching {
-                    dao.vaultsForAccount(accountId())
-                        .any { it.kind == FolderInfo.KIND_DECOY }
-                }.getOrDefault(false),
-                error = "Could not open Vault: ${e.message}",
-            )
+            synchronized(masterLock) {
+                if (masterKey === master) {
+                    masterKey = null
+                    if (masterUsers.get() <= 0) {
+                        master.fill(0)
+                    } else {
+                        parkedWipes += master
+                    }
+                } else {
+                    // lock() already detached it; it is wiped there
+                    // or parked until its users release it.
+                    if (master !in parkedWipes && masterUsers.get() <= 0) {
+                        master.fill(0)
+                    }
+                }
+            }
+            if (sessionAccountId == account && activeKind == kind) {
+                sessionAccountId = null
+                unlockedViaRecovery = false
+            }
+            // Do not stomp a newer session/state.
+            if (generation == lockGeneration.get() &&
+                _state.value !is VaultState.Unlocked
+            ) {
+                _state.value = VaultState.Locked(
+                    hasDecoy = runCatching {
+                        dao.vaultsForAccount(account)
+                            .any { it.kind == FolderInfo.KIND_DECOY }
+                    }.getOrDefault(false),
+                    error = "Could not open Vault: ${e.message}",
+                )
+            } else if (_state.value is VaultState.Unlocked &&
+                masterKey == null
+            ) {
+                // Locked during load: loadItems may have published
+                // Unlocked just before the lock landed.
+                _state.value = VaultState.Locked(
+                    hasDecoy = runCatching {
+                        dao.vaultsForAccount(account)
+                            .any { it.kind == FolderInfo.KIND_DECOY }
+                    }.getOrDefault(false),
+                )
+            }
             false
         }
     }
@@ -524,116 +1155,174 @@ class VaultManager(
     /**
      * Changes the PIN of the currently unlocked Vault. The current
      * PIN must be re-entered, except in a Recovery-Key session
-     * (where the PIN is by definition forgotten).
+     * (where the PIN is by definition forgotten). Aborts without
+     * committing if the Vault locks/backgrounds or the account
+     * changes mid-rotation; the master key is held via
+     * [acquireMaster] so a racing lock cannot zero it in use.
      */
-    suspend fun changePin(currentPin: String, newPin: String) =
+    suspend fun changePin(currentPin: String, newPin: String) {
+        val generation = lockGeneration.get()
         authMutex.withLock {
             requireValidPin(newPin)
-            val master = masterKey
+            requireForeground()
+            val session = captureSession()
                 ?: throw IllegalStateException("Vault is locked")
-            val vault = dao.vaultForAccount(accountId(), activeKind)
-                ?.let { ensureWrappedKeys(it) }
-                ?: throw IllegalStateException("Vault not found")
-            if (!unlockedViaRecovery) {
-                val unwrapped = withContext(Dispatchers.Default) {
-                    runCatching {
-                        VaultCrypto.unwrapMasterKey(
-                            vault.wrappedPin, currentPin,
-                        )
-                    }.getOrNull()
+            check(session.generation == generation) {
+                "Vault was locked; PIN not changed"
+            }
+            val master = acquireMaster()
+                ?: throw IllegalStateException("Vault is locked")
+            try {
+                val vault = dao.vaultForAccount(session.accountId, session.kind)
+                    ?.let { ensureWrappedKeys(it, strict = true) }
+                    ?: throw IllegalStateException("Vault not found")
+                if (!unlockedViaRecovery) {
+                    val unwrapped = withContext(Dispatchers.Default) {
+                        runCatching {
+                            VaultCrypto.unwrapMasterKey(
+                                vault.wrappedPin, currentPin,
+                            )
+                        }.getOrNull()
+                    }
+                    val ok = unwrapped != null && unwrapped.contentEquals(master)
+                    unwrapped?.fill(0)
+                    require(ok) { "Current PIN is wrong" }
                 }
-                val ok = unwrapped != null && unwrapped.contentEquals(master)
-                unwrapped?.fill(0)
-                require(ok) { "Current PIN is wrong" }
-            }
-            // The new PIN must not also open the other (real/decoy)
-            // Vault: unlock tries the real PIN first, so a collision
-            // would silently make the decoy unreachable.
-            val otherKind = if (activeKind == FolderInfo.KIND_VAULT) {
-                FolderInfo.KIND_DECOY
-            } else {
-                FolderInfo.KIND_VAULT
-            }
-            val other = dao.vaultForAccount(accountId(), otherKind)
-                ?.let { ensureWrappedKeys(it) }
-            if (other != null && other.wrappedPin.isNotBlank()) {
-                val opensOther = withContext(Dispatchers.Default) {
-                    runCatching {
-                        VaultCrypto.unwrapMasterKey(other.wrappedPin, newPin)
-                    }.isSuccess
+                // The new PIN must not also open the other
+                // (real/decoy) Vault: unlock tries the real PIN
+                // first, so a collision would silently make the
+                // decoy unreachable.
+                val otherKind = if (session.kind == FolderInfo.KIND_VAULT) {
+                    FolderInfo.KIND_DECOY
+                } else {
+                    FolderInfo.KIND_VAULT
                 }
-                require(!opensOther) {
-                    "This PIN is already used by the other Vault"
+                val other = dao.vaultForAccount(session.accountId, otherKind)
+                    ?.let { ensureWrappedKeys(it) }
+                if (other != null && other.wrappedPin.isNotBlank()) {
+                    val opensOther = withContext(Dispatchers.Default) {
+                        runCatching {
+                            VaultCrypto.unwrapMasterKey(other.wrappedPin, newPin)
+                        }.isSuccess
+                    }
+                    require(!opensOther) {
+                        "This PIN is already used by the other Vault"
+                    }
                 }
+                require(vault.wrappedRecovery.isNotBlank()) {
+                    "Recovery Key header missing; cannot change PIN safely"
+                }
+                val wrappedPin = withContext(Dispatchers.Default) {
+                    VaultCrypto.wrapMasterKey(master, newPin)
+                }
+                // Last check before committing the rotation.
+                check(sessionValid(session) && !backgrounded) {
+                    "Vault was locked; PIN not changed"
+                }
+                val keyMessageId = repository.sendVaultText(
+                    vault.chatId,
+                    VaultKeyHeader.encode(wrappedPin, vault.wrappedRecovery),
+                    editMessageId = vault.keyMessageId,
+                )
+                // Remote header is committed; always mirror locally
+                // for consistency even if a lock landed during send.
+                dao.upsertVault(
+                    vault.copy(
+                        keyMessageId = keyMessageId, wrappedPin = wrappedPin,
+                    ),
+                )
+                if (sessionValid(session)) {
+                    unlockedViaRecovery = false
+                    setMessage("PIN changed.")
+                }
+            } finally {
+                releaseMaster()
             }
-            require(vault.wrappedRecovery.isNotBlank()) {
-                "Recovery Key header missing; cannot change PIN safely"
-            }
-            val wrappedPin = withContext(Dispatchers.Default) {
-                VaultCrypto.wrapMasterKey(master, newPin)
-            }
-            val keyMessageId = repository.sendVaultText(
-                vault.chatId,
-                VaultKeyHeader.encode(wrappedPin, vault.wrappedRecovery),
-                editMessageId = vault.keyMessageId,
-            )
-            dao.upsertVault(
-                vault.copy(keyMessageId = keyMessageId, wrappedPin = wrappedPin),
-            )
-            unlockedViaRecovery = false
-            setMessage("PIN changed.")
         }
+    }
 
     /**
      * Creates a NEW Recovery Key for the currently unlocked Vault,
-     * after re-entering the current PIN. The old Recovery Key stops
-     * working immediately (its wrapped copy is replaced in the
-     * key-header message and locally). This is also the rescue path
-     * for a key that was never seen/saved at setup: the current key
-     * itself can never be shown again, it is not stored anywhere.
-     * The new key is parked in [pendingRecoveryKey] for the
-     * mandatory save dialog and also returned.
+     * after re-entering the current PIN, under [authMutex] like
+     * every other rotation. The old Recovery Key stops working
+     * immediately. The new key is parked in [pendingRecoveryKey]
+     * (kept across a lock until saved) and also returned.
      */
     suspend fun regenerateRecoveryKey(currentPin: String): String {
-        val master = masterKey ?: throw IllegalStateException("Vault is locked")
-        val vault = dao.vaultForAccount(accountId(), activeKind)
-            ?: throw IllegalStateException("Vault not found")
-        val withKeys = ensureWrappedKeys(vault)
-        val unwrapped = withContext(Dispatchers.Default) {
-            runCatching {
-                VaultCrypto.unwrapMasterKey(withKeys.wrappedPin, currentPin)
-            }.getOrNull()
+        val generation = lockGeneration.get()
+        return authMutex.withLock {
+            requireForeground()
+            val session = captureSession()
+                ?: throw IllegalStateException("Vault is locked")
+            check(session.generation == generation) {
+                "Vault was locked; Recovery Key not changed"
+            }
+            val master = acquireMaster()
+                ?: throw IllegalStateException("Vault is locked")
+            try {
+                val vault = dao.vaultForAccount(session.accountId, session.kind)
+                    ?: throw IllegalStateException("Vault not found")
+                val withKeys = ensureWrappedKeys(vault, strict = true)
+                val unwrapped = withContext(Dispatchers.Default) {
+                    runCatching {
+                        VaultCrypto.unwrapMasterKey(
+                            withKeys.wrappedPin, currentPin,
+                        )
+                    }.getOrNull()
+                }
+                val pinOk = unwrapped != null &&
+                    unwrapped.contentEquals(master)
+                unwrapped?.fill(0)
+                require(pinOk) { "Wrong PIN" }
+                val recoveryKey = VaultCrypto.generateRecoveryKey()
+                val wrappedRecovery = withContext(Dispatchers.Default) {
+                    VaultCrypto.wrapMasterKey(
+                        master,
+                        VaultCrypto.normalizeRecoveryKey(recoveryKey),
+                    )
+                }
+                check(sessionValid(session) && !backgrounded) {
+                    "Vault was locked; Recovery Key not changed"
+                }
+                val keyMessageId = repository.sendVaultText(
+                    vault.chatId,
+                    VaultKeyHeader.encode(withKeys.wrappedPin, wrappedRecovery),
+                    editMessageId = vault.keyMessageId,
+                )
+                dao.upsertVault(
+                    vault.copy(
+                        keyMessageId = keyMessageId,
+                        wrappedPin = withKeys.wrappedPin,
+                        wrappedRecovery = wrappedRecovery,
+                    ),
+                )
+                parkPendingRecoveryKey(
+                    recoveryKey,
+                    isDecoy = session.kind == FolderInfo.KIND_DECOY,
+                )
+                if (sessionValid(session)) {
+                    setMessage(
+                        "New Recovery Key created. The old one no " +
+                            "longer works.",
+                    )
+                }
+                recoveryKey
+            } finally {
+                releaseMaster()
+            }
         }
-        val pinOk = unwrapped != null && unwrapped.contentEquals(master)
-        unwrapped?.fill(0)
-        require(pinOk) { "Wrong PIN" }
-        val recoveryKey = VaultCrypto.generateRecoveryKey()
-        val wrappedRecovery = withContext(Dispatchers.Default) {
-            VaultCrypto.wrapMasterKey(
-                master, VaultCrypto.normalizeRecoveryKey(recoveryKey),
-            )
-        }
-        val keyMessageId = repository.sendVaultText(
-            vault.chatId,
-            VaultKeyHeader.encode(withKeys.wrappedPin, wrappedRecovery),
-            editMessageId = vault.keyMessageId,
-        )
-        dao.upsertVault(
-            vault.copy(
-                keyMessageId = keyMessageId,
-                wrappedPin = withKeys.wrappedPin,
-                wrappedRecovery = wrappedRecovery,
-            ),
-        )
-        _pendingRecoveryKey.value = recoveryKey
-        setMessage("New Recovery Key created. The old one no longer works.")
-        return recoveryKey
     }
 
     // ---- item loading / manifest sync ----
 
-    private fun recordCipher(record: VaultItemRecord): String {
-        val master = masterKey ?: throw IllegalStateException("Vault is locked")
+    private fun recordCipher(record: VaultItemRecord): String =
+        withMaster { master -> recordCipher(record, master) }
+            ?: throw IllegalStateException("Vault is locked")
+
+    private fun recordCipher(
+        record: VaultItemRecord,
+        master: ByteArray,
+    ): String {
         val blob = VaultCrypto.encryptBytes(
             VaultRecordCodec.encode(record).toByteArray(Charsets.UTF_8),
             master,
@@ -642,75 +1331,169 @@ class VaultManager(
         return Base64.encodeToString(blob, Base64.NO_WRAP)
     }
 
-    private fun decodeRecord(entity: VaultItemEntity): VaultItemRecord? {
-        val master = masterKey ?: return null
-        return runCatching {
-            val plain = VaultCrypto.decryptBytes(
-                Base64.decode(entity.recordCipher, Base64.NO_WRAP),
-                master,
-                aad = "record:${entity.itemId}",
-            )
-            VaultRecordCodec.decode(String(plain, Charsets.UTF_8))
-        }.getOrNull()
+    private fun decodeRecord(
+        entity: VaultItemEntity,
+        master: ByteArray,
+    ): VaultItemRecord? = runCatching {
+        val plain = VaultCrypto.decryptBytes(
+            Base64.decode(entity.recordCipher, Base64.NO_WRAP),
+            master,
+            aad = "record:${entity.itemId}",
+        )
+        VaultRecordCodec.decode(String(plain, Charsets.UTF_8))
+    }.getOrNull()
+
+    private fun manifestDirtyKey(account: String, kind: String) =
+        "manifest_dirty_${account}_$kind"
+
+    private fun markManifestDirty(session: Session) {
+        prefs.edit()
+            .putBoolean(manifestDirtyKey(session.accountId, session.kind), true)
+            .apply()
     }
 
-    private fun manifestDirtyKey() =
-        "manifest_dirty_${accountId()}_$activeKind"
+    /** Vault blob upload, serialized against other Vault uploads. */
+    private suspend fun uploadBlob(
+        file: File,
+        chatId: Long,
+        caption: String,
+    ) = uploadMutex.withLock {
+        repository.uploadVaultBlob(file, chatId, caption)
+    }
 
-    private suspend fun loadItems(kind: String) {
-        val masterAtStart = masterKey
-        val entities = dao.vaultItems(accountId(), kind)
-        val local = entities.mapNotNull { decodeRecord(it) }
-        decodeFailures = entities.size - local.size
-        var items = local
+    private suspend fun loadItems(session: Session) {
+        decodeKind = session.kind
+        localDecodeFailures = 0
+        manifestDecodeFailures = 0
+        lastManifestError = null
+        val entities = dao.vaultItems(session.accountId, session.kind)
+        val pendingIds = entities.filter { it.pending }
+            .map { it.itemId }.toSet()
+        val local = withMasterSuspend { master ->
+            withContext(Dispatchers.Default) {
+                entities.mapNotNull { decodeRecord(it, master) }
+            }
+        } ?: throw IllegalStateException("Vault is locked")
+        localDecodeFailures = entities.size - local.size
+        // Persisted tombstones apply even when the manifest cannot
+        // be fetched: a moved-out/deleted file must not ghost back.
+        var items = local.filter {
+            it.itemId !in tombstonesFor(session.accountId, session.kind)
+        }
+        var syncError: String? = null
         // Manifest is the cross-phone truth; merge by itemId, newest
-        // wins, tombstones delete.
-        runCatching { syncFromManifest(kind, local) }
+        // wins, tombstones always delete.
+        runCatching { syncFromManifest(session, local, pendingIds) }
             .onSuccess { merged -> if (merged != null) items = merged }
             .onFailure {
                 Diagnostics.log("vault", "manifest sync failed: ${it.message}")
+                syncError = it.message
+                lastManifestError = it.message
             }
-        // Locked (or re-unlocked as another Vault) while syncing:
-        // do not resurrect an Unlocked state without its master key.
-        if (masterKey == null || masterKey !== masterAtStart) return
+        if (!sessionValid(session) || backgrounded) {
+            throw IllegalStateException("Vault was locked while opening")
+        }
+        // New-phone restore: stored tdFileIds are from the other
+        // phone's TDLib database. Remap every record from channel
+        // history now (one fetch, cached) and persist corrections,
+        // so download/thumbnail/export work immediately.
+        items = runCatching {
+            val history = historyFor(session)
+            if (history.isEmpty()) {
+                items
+            } else {
+                val refs = history.map { it.toRef() }
+                items.map { record ->
+                    val remapped = VaultSyncLogic.remapTdFileIds(
+                        record, refs,
+                        CAPTION_ITEM, CAPTION_PART, CAPTION_THUMB,
+                    )
+                    if (remapped != record && sessionValid(session)) {
+                        persistRecord(
+                            remapped, record.itemId in pendingIds, session,
+                        )
+                    }
+                    remapped
+                }
+            }
+        }.getOrDefault(items)
+        if (!sessionValid(session) || backgrounded) {
+            throw IllegalStateException("Vault was locked while opening")
+        }
+        val warnings = ArrayList<String>()
+        if (decodeFailures > 0) {
+            warnings += "$decodeFailures Vault record(s) could not " +
+                "be read. Manifest sync is paused so nothing is " +
+                "overwritten; your files are still in the Vault " +
+                "channel."
+        }
+        if (syncError != null) {
+            warnings += "Could not sync the Vault manifest " +
+                "($syncError). Showing this phone's copy; sync " +
+                "retries on next unlock."
+        }
         _state.value = VaultState.Unlocked(
-            kind = kind,
+            kind = session.kind,
             items = items.sortedByDescending { it.meta.createdAtMs },
+            message = warnings.joinToString(" ").ifBlank { null },
         )
         // A previous manifest push failed (offline): retry now that
         // we are unlocked and have merged the remote manifest.
-        if (prefs.getBoolean(manifestDirtyKey(), false)) {
-            scope.launch { runCatching { pushManifest() } }
+        if (prefs.getBoolean(
+                manifestDirtyKey(session.accountId, session.kind), false,
+            ) && decodeFailures == 0
+        ) {
+            scope.launch {
+                runCatching { pushManifest(session) }
+                    .onFailure {
+                        if (sessionValid(session)) {
+                            setMessage(
+                                "Manifest sync failed: ${it.message}. " +
+                                    "It will retry on next unlock.",
+                                session,
+                            )
+                        }
+                    }
+            }
         }
     }
 
-    /** Remote manifest records + tombstones, or null when none. */
+    /**
+     * Remote manifest records + tombstones from the NEWEST manifest
+     * message, or null only when history was read successfully and
+     * no manifest exists yet. Any fetch/download/decrypt failure
+     * throws: callers must not treat "could not read" as "empty"
+     * and overwrite the remote manifest.
+     */
     private suspend fun fetchRemoteManifest(
-        kind: String,
+        session: Session,
     ): Pair<List<VaultItemRecord>, Map<String, Long>>? {
-        val master = masterKey ?: return null
-        val vault = dao.vaultForAccount(accountId(), kind) ?: return null
-        val history = repository.vaultHistory(vault.chatId)
-        val manifestMessage = history.firstOrNull {
-            it.messageId == vault.manifestMessageId &&
-                it.caption?.startsWith(CAPTION_MANIFEST) == true &&
-                it.tdFileId != 0
-        } ?: history.firstOrNull {
-            it.caption?.startsWith(CAPTION_MANIFEST) == true && it.tdFileId != 0
-        } ?: return null
-        val blob = repository.downloadVaultBlob(manifestMessage.tdFileId)
+        val vault = dao.vaultForAccount(session.accountId, session.kind)
             ?: return null
-        if (blob.length() > 64L * 1024 * 1024) return null
-        val plain = withContext(Dispatchers.IO) {
-            VaultCrypto.decryptBytes(blob.readBytes(), master, aad = AAD_MANIFEST)
+        val history = repository.vaultHistory(vault.chatId)
+        cacheHistory(session.accountId, session.kind, vault.chatId, history)
+        val manifestMessage = VaultSyncLogic.newestManifest(
+            history.map { it.toRef() }, CAPTION_MANIFEST,
+        ) ?: return null
+        val blob = repository.downloadVaultBlob(manifestMessage.tdFileId)
+            ?: throw IllegalStateException("manifest download failed")
+        if (blob.length() > 64L * 1024 * 1024) {
+            throw IllegalStateException("manifest is too large")
         }
+        val plain = withMasterSuspend { master ->
+            withContext(Dispatchers.IO) {
+                VaultCrypto.decryptBytes(
+                    blob.readBytes(), master, aad = AAD_MANIFEST,
+                )
+            }
+        } ?: throw IllegalStateException("Vault is locked")
         val text = String(plain, Charsets.UTF_8)
         val records = VaultRecordCodec.decodeManifest(text)
         val chunks = text.split("\n---\n").count {
             it.isNotBlank() && !it.trimStart().startsWith("tomb=")
         }
-        if (chunks > records.size) {
-            decodeFailures += chunks - records.size
+        if (decodeKind == session.kind) {
+            manifestDecodeFailures = (chunks - records.size).coerceAtLeast(0)
         }
         if (vault.manifestMessageId != manifestMessage.messageId) {
             dao.upsertVault(
@@ -721,46 +1504,27 @@ class VaultManager(
     }
 
     private suspend fun syncFromManifest(
-        kind: String,
+        session: Session,
         local: List<VaultItemRecord>,
+        pendingIds: Set<String>,
     ): List<VaultItemRecord>? {
-        val (remote, remoteTombstones) = fetchRemoteManifest(kind)
+        val (remote, remoteTombstones) = fetchRemoteManifest(session)
             ?: return null
-        val cutoff = System.currentTimeMillis() - 90L * 24 * 3600 * 1000
-        tombstones = (tombstones + remoteTombstones)
-            .filterValues { it >= cutoff }
-        val pendingIds = dao.vaultItems(accountId(), kind)
-            .filter { it.pending }.map { it.itemId }.toSet()
-        val byId = LinkedHashMap<String, VaultItemRecord>()
-        local.forEach { byId[it.itemId] = it }
-        remote.forEach { record ->
-            val existing = byId[record.itemId]
-            if (existing == null || record.updatedAtMs >= existing.updatedAtMs) {
-                byId[record.itemId] = record
+        val allTombstones = recordTombstones(
+            session.accountId, session.kind, remoteTombstones,
+        )
+        val merged = VaultSyncLogic.mergeRecords(
+            local, remote, allTombstones, pendingIds,
+        )
+        val mergedIds = merged.map { it.itemId }.toSet()
+        (local.map { it.itemId }.toSet() - mergedIds).forEach { id ->
+            dao.deleteVaultItem(session.accountId, session.kind, id)
+            dao.deleteVaultParts(session.accountId, session.kind, id)
+        }
+        if (sessionValid(session)) {
+            merged.forEach { record ->
+                persistRecord(record, record.itemId in pendingIds, session)
             }
-        }
-        // Tombstoned items are deleted everywhere, including locally.
-        val merged = byId.values.filter { record ->
-            val deletedAt = tombstones[record.itemId]
-            deletedAt == null || record.updatedAtMs > deletedAt
-        }
-        val removedIds = byId.keys - merged.map { it.itemId }.toSet()
-        removedIds.forEach { id ->
-            dao.deleteVaultItem(accountId(), kind, id)
-            dao.deleteVaultParts(accountId(), kind, id)
-        }
-        merged.forEach { record ->
-            dao.upsertVaultItem(
-                VaultItemEntity(
-                    accountId = accountId(),
-                    kind = kind,
-                    itemId = record.itemId,
-                    recordCipher = recordCipher(record),
-                    trashedAtMs = record.trashedAtMs,
-                    pending = record.itemId in pendingIds,
-                    updatedAtMs = record.updatedAtMs,
-                ),
-            )
         }
         return merged
     }
@@ -768,97 +1532,167 @@ class VaultManager(
     /**
      * Uploads the encrypted manifest. Merges the remote manifest
      * first so an offline/partial local state can never overwrite
-     * records it has not seen; failures set a persistent dirty flag
-     * retried on the next unlock.
+     * records it has not seen; if the remote manifest cannot be
+     * read, the push aborts (dirty flag set, retried on next
+     * unlock) instead of overwriting it. Pending uploads are never
+     * published. Failures surface via [lastManifestError] and the
+     * thrown exception, never silently.
      */
-    private suspend fun pushManifest() = manifestMutex.withLock {
-        val master = masterKey ?: return@withLock
-        val unlocked = _state.value as? VaultState.Unlocked ?: return@withLock
-        if (decodeFailures > 0) {
-            // A corrupt record must not be silently dropped from the
-            // manifest by overwriting it.
-            prefs.edit().putBoolean(manifestDirtyKey(), true).apply()
-            throw IllegalStateException(
-                "Manifest not updated: $decodeFailures record(s) unreadable",
-            )
-        }
-        val vault = dao.vaultForAccount(accountId(), activeKind)
-            ?: return@withLock
-        var records = unlocked.items
-        runCatching { fetchRemoteManifest(activeKind) }
-            .getOrNull()?.let { (remote, remoteTombstones) ->
-                val cutoff = System.currentTimeMillis() -
-                    90L * 24 * 3600 * 1000
-                tombstones = (tombstones + remoteTombstones)
-                    .filterValues { it >= cutoff }
-                val byId = LinkedHashMap<String, VaultItemRecord>()
-                remote.forEach { byId[it.itemId] = it }
-                records.forEach { record ->
-                    val existing = byId[record.itemId]
-                    if (existing == null ||
-                        record.updatedAtMs >= existing.updatedAtMs
-                    ) {
-                        byId[record.itemId] = record
+    private suspend fun pushManifest(session: Session) =
+        manifestMutex.withLock {
+            if (!sessionValid(session)) {
+                markManifestDirty(session)
+                lastManifestError = "Vault locked before sync"
+                throw IllegalStateException(
+                    "Manifest sync pending: Vault locked",
+                )
+            }
+            if (decodeFailures > 0) {
+                // A corrupt record must not be silently dropped
+                // from the manifest by overwriting it.
+                markManifestDirty(session)
+                lastManifestError =
+                    "$decodeFailures record(s) unreadable"
+                throw IllegalStateException(
+                    "Manifest not updated: $decodeFailures " +
+                        "record(s) unreadable",
+                )
+            }
+            val vault = dao.vaultForAccount(session.accountId, session.kind)
+                ?: throw IllegalStateException("Vault not found")
+            try {
+                val pendingIds = dao.vaultItems(
+                    session.accountId, session.kind,
+                ).filter { it.pending }.map { it.itemId }.toSet()
+                var records = currentItems()
+                // Throws on fetch failure: no overwrite, see above.
+                val remote = fetchRemoteManifest(session)
+                val allTombstones = if (remote != null) {
+                    recordTombstones(
+                        session.accountId, session.kind, remote.second,
+                    )
+                } else {
+                    tombstonesFor(session.accountId, session.kind)
+                }
+                if (remote != null) {
+                    records = VaultSyncLogic.mergeRecords(
+                        records, remote.first, allTombstones, pendingIds,
+                    )
+                    if (sessionValid(session)) {
+                        publishItems(records, session)
+                    }
+                } else {
+                    records = records.filter {
+                        it.itemId !in allTombstones
                     }
                 }
-                records = byId.values.filter { record ->
-                    val deletedAt = tombstones[record.itemId]
-                    deletedAt == null || record.updatedAtMs > deletedAt
+                val publishable = VaultSyncLogic.manifestRecords(
+                    records, pendingIds,
+                )
+                check(sessionValid(session)) {
+                    "Vault was locked; manifest sync pending"
                 }
-                publishItems(records)
-            }
-        val plain = VaultRecordCodec.encodeManifest(records, tombstones)
-            .toByteArray(Charsets.UTF_8)
-        val blob = VaultCrypto.encryptBytes(plain, master, aad = AAD_MANIFEST)
-        val temp = File(
-            File(context.cacheDir, "vault-upload").apply { mkdirs() },
-            "${UUID.randomUUID()}.bin",
-        )
-        try {
-            withContext(Dispatchers.IO) { temp.writeBytes(blob) }
-            val uploaded = repository.uploadVaultBlob(
-                temp, vault.chatId, CAPTION_MANIFEST,
-            ) ?: throw IllegalStateException("Manifest upload failed")
-            val oldManifest = vault.manifestMessageId
-            dao.upsertVault(vault.copy(manifestMessageId = uploaded.messageId))
-            if (oldManifest != 0L && oldManifest != uploaded.messageId) {
-                runCatching {
-                    repository.deleteVaultMessages(vault.chatId, listOf(oldManifest))
+                val plain = VaultRecordCodec.encodeManifest(
+                    publishable, allTombstones,
+                ).toByteArray(Charsets.UTF_8)
+                val blob = withMaster { master ->
+                    VaultCrypto.encryptBytes(plain, master, aad = AAD_MANIFEST)
+                } ?: throw IllegalStateException("Vault is locked")
+                val temp = File(
+                    File(context.cacheDir, "vault-upload").apply { mkdirs() },
+                    "${UUID.randomUUID()}.bin",
+                )
+                try {
+                    withContext(Dispatchers.IO) { temp.writeBytes(blob) }
+                    check(sessionValid(session)) {
+                        "Vault was locked; manifest sync pending"
+                    }
+                    val uploaded = uploadBlob(
+                        temp, vault.chatId, CAPTION_MANIFEST,
+                    ) ?: throw IllegalStateException("Manifest upload failed")
+                    val oldManifest = vault.manifestMessageId
+                    // Mirror the new manifest id locally even if a
+                    // lock landed during upload (consistency); only
+                    // delete the old message from the owning account.
+                    val latest = dao.vaultForAccount(
+                        session.accountId, session.kind,
+                    ) ?: vault
+                    dao.upsertVault(
+                        latest.copy(manifestMessageId = uploaded.messageId),
+                    )
+                    if (oldManifest != 0L &&
+                        oldManifest != uploaded.messageId &&
+                        repository.accountStamp() == session.accountId
+                    ) {
+                        runCatching {
+                            repository.deleteVaultMessages(
+                                vault.chatId, listOf(oldManifest),
+                            )
+                        }
+                    }
+                    prefs.edit().remove(
+                        manifestDirtyKey(session.accountId, session.kind),
+                    ).apply()
+                    lastManifestError = null
+                    historyCacheKey = null
+                } finally {
+                    temp.delete()
                 }
+            } catch (e: Exception) {
+                markManifestDirty(session)
+                lastManifestError = e.message ?: "unknown error"
+                throw e
             }
-            prefs.edit().remove(manifestDirtyKey()).apply()
-        } catch (e: Exception) {
-            prefs.edit().putBoolean(manifestDirtyKey(), true).apply()
-            throw e
-        } finally {
-            temp.delete()
         }
+
+    private fun setBusy(
+        busy: Boolean,
+        message: String? = null,
+        session: Session? = null,
+    ) {
+        if (session != null && !sessionValid(session)) return
+        val current = _state.value as? VaultState.Unlocked ?: return
+        if (session != null && current.kind != session.kind) return
+        _state.value = current.copy(
+            busy = busy, message = message ?: current.message,
+        )
     }
 
-    private fun setBusy(busy: Boolean, message: String? = null) {
+    private fun setMessage(message: String, session: Session? = null) {
+        if (session != null && !sessionValid(session)) return
         val current = _state.value as? VaultState.Unlocked ?: return
-        _state.value = current.copy(busy = busy, message = message ?: current.message)
-    }
-
-    private fun setMessage(message: String) {
-        val current = _state.value as? VaultState.Unlocked ?: return
+        if (session != null && current.kind != session.kind) return
         _state.value = current.copy(message = message)
     }
 
-    private fun publishItems(items: List<VaultItemRecord>) {
+    private fun publishItems(
+        items: List<VaultItemRecord>,
+        session: Session? = null,
+    ) {
+        if (session != null && !sessionValid(session)) return
         val current = _state.value as? VaultState.Unlocked ?: return
+        if (session != null && current.kind != session.kind) return
         _state.value = current.copy(
             items = items.sortedByDescending { it.meta.createdAtMs },
         )
     }
 
-    private suspend fun persistRecord(record: VaultItemRecord, pending: Boolean) {
+    private suspend fun persistRecord(
+        record: VaultItemRecord,
+        pending: Boolean,
+        session: Session,
+        master: ByteArray? = null,
+    ) {
         dao.upsertVaultItem(
             VaultItemEntity(
-                accountId = accountId(),
-                kind = activeKind,
+                accountId = session.accountId,
+                kind = session.kind,
                 itemId = record.itemId,
-                recordCipher = recordCipher(record),
+                recordCipher = if (master != null) {
+                    recordCipher(record, master)
+                } else {
+                    recordCipher(record)
+                },
                 trashedAtMs = record.trashedAtMs,
                 pending = pending,
                 updatedAtMs = record.updatedAtMs,
@@ -875,169 +1709,224 @@ class VaultManager(
         val cleanupPlainCopy: Boolean,
     )
 
-    /** Imports phone files picked by Uri; deletes the source after success. */
+    /**
+     * Imports phone files picked by Uri; deletes the source after
+     * success. Batches are serialized with export/resume
+     * ([transferMutex]) and bound to the session captured here: a
+     * lock or account switch mid-batch keeps remaining sources
+     * untouched outside the Vault.
+     */
     fun importUris(uris: List<Uri>, album: String) {
         if (uris.isEmpty()) return
-        if (masterKey == null) {
+        val session = captureSession()
+        if (session == null) {
             // Locked while picking (grace expired): never touch the
             // sources, they stay exactly where they were.
             Diagnostics.log("vault", "import skipped: Vault locked")
             return
         }
         scope.launch {
-            setBusy(true, "Encrypting and uploading to Vault…")
-            var ok = 0
-            var failed = 0
-            var notDeleted = 0
-            for (uri in uris) {
-                val prepared = runCatching { prepareUri(uri, album) }.getOrNull()
-                if (prepared == null) {
-                    failed++
-                    continue
-                }
-                val imported = runCatching { importPrepared(prepared) }
-                    .getOrDefault(false)
-                if (imported) {
-                    ok++
-                    if (!runCatching { prepared.deleteAfter() }
-                            .getOrDefault(false)
-                    ) {
-                        notDeleted++
+            transferMutex.withLock {
+                touch()
+                setBusy(true, "Encrypting and uploading to Vault…", session)
+                var ok = 0
+                var failed = 0
+                var notDeleted = 0
+                for (uri in uris) {
+                    if (!sessionValid(session)) {
+                        failed++
+                        continue
                     }
-                } else {
-                    failed++
+                    val prepared = runCatching { prepareUri(uri, album) }
+                        .getOrNull()
+                    if (prepared == null) {
+                        failed++
+                        continue
+                    }
+                    val imported = runCatching {
+                        importPrepared(prepared, session)
+                    }.getOrDefault(false)
+                    if (imported) {
+                        ok++
+                        if (!sessionValid(session) ||
+                            !runCatching { prepared.deleteAfter() }
+                                .getOrDefault(false)
+                        ) {
+                            notDeleted++
+                        }
+                    } else {
+                        failed++
+                    }
+                    if (prepared.cleanupPlainCopy) prepared.file.delete()
                 }
-                if (prepared.cleanupPlainCopy) prepared.file.delete()
+                setBusy(false, session = session)
+                setMessage(
+                    buildString {
+                        append("$ok file(s) moved into the Vault.")
+                        if (failed > 0) append(" $failed failed (kept outside).")
+                        if (notDeleted > 0) {
+                            append(
+                                " $notDeleted original(s) could not be " +
+                                    "deleted from the phone — delete " +
+                                    "them manually.",
+                            )
+                        }
+                        append(manifestWarning())
+                    },
+                    session,
+                )
+                touch()
             }
-            setBusy(false)
-            setMessage(
-                buildString {
-                    append("$ok file(s) moved into the Vault.")
-                    if (failed > 0) append(" $failed failed (kept outside).")
-                    if (notDeleted > 0) {
-                        append(
-                            " $notDeleted original(s) could not be deleted " +
-                                "from the phone — delete them manually.",
-                        )
-                    }
-                },
-            )
         }
     }
 
     /** Imports local files (file manager); deletes source after success. */
     fun importLocalFiles(files: List<File>, album: String) {
-        if (files.isEmpty() || masterKey == null) return
+        if (files.isEmpty()) return
+        val session = captureSession() ?: return
         scope.launch {
-            setBusy(true, "Encrypting and uploading to Vault…")
-            var ok = 0
-            var failed = 0
-            var notDeleted = 0
-            for (source in files) {
-                val prepared = runCatching {
-                    prepareLocal(source, album, deleteSource = true)
-                }.getOrNull()
-                if (prepared == null) {
-                    failed++
-                    continue
-                }
-                if (runCatching { importPrepared(prepared) }.getOrDefault(false)) {
-                    ok++
-                    if (!runCatching { prepared.deleteAfter() }
-                            .getOrDefault(false)
-                    ) {
-                        notDeleted++
+            transferMutex.withLock {
+                touch()
+                setBusy(true, "Encrypting and uploading to Vault…", session)
+                var ok = 0
+                var failed = 0
+                var notDeleted = 0
+                for (source in files) {
+                    if (!sessionValid(session)) {
+                        failed++
+                        continue
                     }
-                } else {
-                    failed++
-                }
-            }
-            setBusy(false)
-            setMessage(
-                "$ok file(s) moved into the Vault." +
-                    (if (failed > 0) " $failed failed (kept outside)." else "") +
-                    (if (notDeleted > 0) {
-                        " $notDeleted original(s) could not be deleted."
+                    val prepared = runCatching {
+                        prepareLocal(source, album, deleteSource = true)
+                    }.getOrNull()
+                    if (prepared == null) {
+                        failed++
+                        continue
+                    }
+                    if (runCatching {
+                            importPrepared(prepared, session)
+                        }.getOrDefault(false)
+                    ) {
+                        ok++
+                        if (!sessionValid(session) ||
+                            !runCatching { prepared.deleteAfter() }
+                                .getOrDefault(false)
+                        ) {
+                            notDeleted++
+                        }
                     } else {
-                        ""
-                    }),
-            )
+                        failed++
+                    }
+                }
+                setBusy(false, session = session)
+                setMessage(
+                    "$ok file(s) moved into the Vault." +
+                        (if (failed > 0) {
+                            " $failed failed (kept outside)."
+                        } else {
+                            ""
+                        }) +
+                        (if (notDeleted > 0) {
+                            " $notDeleted original(s) could not be deleted."
+                        } else {
+                            ""
+                        }) + manifestWarning(),
+                    session,
+                )
+                touch()
+            }
         }
     }
 
     /** Moves TeleVault Gallery files into the Vault (original removed). */
     fun importTeleVaultFiles(entities: List<FileEntity>, album: String) {
-        if (entities.isEmpty() || masterKey == null) return
+        if (entities.isEmpty()) return
+        val session = captureSession() ?: return
         scope.launch {
-            setBusy(true, "Encrypting and uploading to Vault…")
-            var ok = 0
-            var failed = 0
-            var notDeleted = 0
-            for (entity in entities) {
-                val path = runCatching {
-                    repository.downloadToLocal(entity)
-                }.getOrNull()
-                if (path == null) {
-                    failed++
-                    continue
-                }
-                val source = File(path)
-                val meta = VaultFileMeta(
-                    name = entity.name,
-                    mimeType = entity.mimeType,
-                    // Hash the downloaded bytes themselves: the index
-                    // hash can be blank/stale and encryption verifies.
-                    sizeBytes = source.length(),
-                    sha256 = withContext(Dispatchers.IO) {
-                        Hashing.sha256Hex(source)
-                    },
-                    createdAtMs = entity.epochSeconds * 1000,
-                    album = album,
-                    relativePath = entity.relativePath,
-                    durationSeconds = entity.durationSeconds,
-                )
-                val prepared = PreparedSource(
-                    file = source,
-                    meta = meta,
-                    deleteAfter = {
-                        val deleted = runCatching {
-                            repository.deleteFiles(listOf(entity))
-                        }.getOrDefault(0)
-                        source.delete()
-                        deleted > 0
-                    },
-                    cleanupPlainCopy = false,
-                )
-                if (runCatching {
-                        importPrepared(
-                            prepared,
-                            sourceKind = "televault",
-                            sourceChatId = entity.chatId,
-                            sourceMessageId = entity.messageId,
-                        )
-                    }.getOrDefault(false)
-                ) {
-                    ok++
-                    if (!runCatching { prepared.deleteAfter() }
-                            .getOrDefault(false)
-                    ) {
-                        notDeleted++
+            transferMutex.withLock {
+                touch()
+                setBusy(true, "Encrypting and uploading to Vault…", session)
+                var ok = 0
+                var failed = 0
+                var notDeleted = 0
+                for (entity in entities) {
+                    if (!sessionValid(session)) {
+                        failed++
+                        continue
                     }
-                } else {
-                    failed++
-                    source.delete()
-                }
-            }
-            setBusy(false)
-            setMessage(
-                "$ok file(s) moved into the Vault." +
-                    (if (failed > 0) " $failed failed (kept in Gallery)." else "") +
-                    (if (notDeleted > 0) {
-                        " $notDeleted still in Gallery — delete manually."
+                    val path = runCatching {
+                        repository.downloadToLocal(entity)
+                    }.getOrNull()
+                    if (path == null) {
+                        failed++
+                        continue
+                    }
+                    val source = File(path)
+                    // Hash/probe on IO, never the caller's thread.
+                    val meta = withContext(Dispatchers.IO) {
+                        VaultFileMeta(
+                            name = entity.name,
+                            mimeType = entity.mimeType,
+                            // Hash the downloaded bytes themselves:
+                            // the index hash can be blank/stale.
+                            sizeBytes = source.length(),
+                            sha256 = Hashing.sha256Hex(source),
+                            createdAtMs = entity.epochSeconds * 1000,
+                            album = album,
+                            relativePath = entity.relativePath,
+                            durationSeconds = entity.durationSeconds,
+                        )
+                    }
+                    val prepared = PreparedSource(
+                        file = source,
+                        meta = meta,
+                        deleteAfter = {
+                            val deleted = runCatching {
+                                repository.deleteFiles(listOf(entity))
+                            }.getOrDefault(0)
+                            source.delete()
+                            deleted > 0
+                        },
+                        cleanupPlainCopy = false,
+                    )
+                    if (runCatching {
+                            importPrepared(
+                                prepared, session,
+                                sourceKind = "televault",
+                                sourceChatId = entity.chatId,
+                                sourceMessageId = entity.messageId,
+                            )
+                        }.getOrDefault(false)
+                    ) {
+                        ok++
+                        if (!sessionValid(session) ||
+                            !runCatching { prepared.deleteAfter() }
+                                .getOrDefault(false)
+                        ) {
+                            notDeleted++
+                        }
                     } else {
-                        ""
-                    }),
-            )
+                        failed++
+                        source.delete()
+                    }
+                }
+                setBusy(false, session = session)
+                setMessage(
+                    "$ok file(s) moved into the Vault." +
+                        (if (failed > 0) {
+                            " $failed failed (kept in Gallery)."
+                        } else {
+                            ""
+                        }) +
+                        (if (notDeleted > 0) {
+                            " $notDeleted still in Gallery — delete manually."
+                        } else {
+                            ""
+                        }) + manifestWarning(),
+                    session,
+                )
+                touch()
+            }
         }
     }
 
@@ -1057,35 +1946,35 @@ class VaultManager(
             val dir = File(context.cacheDir, "vault-import").apply { mkdirs() }
             val copy = File(dir, "${UUID.randomUUID()}.tmp")
             try {
-            val input = resolver.openInputStream(uri)
-                ?: return@withContext null
-            input.use { ins ->
-                copy.outputStream().use { out -> ins.copyTo(out) }
-            }
-            PreparedSource(
-                file = copy,
-                meta = VaultFileMeta(
-                    name = name,
-                    mimeType = mime,
-                    sizeBytes = copy.length(),
-                    sha256 = Hashing.sha256Hex(copy),
-                    createdAtMs = System.currentTimeMillis(),
-                    album = album.ifBlank { bucket },
-                    originalPath = originalPath,
-                    durationSeconds = durationOf(copy, mime, name),
-                ),
-                deleteAfter = {
-                    // MediaStore delete may need user consent on some
-                    // phones; All files access path delete is the
-                    // fallback. Report honestly if both fail.
-                    val byResolver = runCatching {
-                        resolver.delete(uri, null, null) > 0
-                    }.getOrDefault(false)
-                    byResolver || (originalPath.isNotBlank() &&
-                        File(originalPath).delete())
-                },
-                cleanupPlainCopy = true,
-            )
+                val input = resolver.openInputStream(uri)
+                    ?: return@withContext null
+                input.use { ins ->
+                    copy.outputStream().use { out -> ins.copyTo(out) }
+                }
+                PreparedSource(
+                    file = copy,
+                    meta = VaultFileMeta(
+                        name = name,
+                        mimeType = mime,
+                        sizeBytes = copy.length(),
+                        sha256 = Hashing.sha256Hex(copy),
+                        createdAtMs = System.currentTimeMillis(),
+                        album = album.ifBlank { bucket },
+                        originalPath = originalPath,
+                        durationSeconds = durationOf(copy, mime, name),
+                    ),
+                    deleteAfter = {
+                        // MediaStore delete may need user consent on
+                        // some phones; All files access path delete
+                        // is the fallback. Report honestly if both fail.
+                        val byResolver = runCatching {
+                            resolver.delete(uri, null, null) > 0
+                        }.getOrDefault(false)
+                        byResolver || (originalPath.isNotBlank() &&
+                            File(originalPath).delete())
+                    },
+                    cleanupPlainCopy = true,
+                )
             } catch (e: Exception) {
                 // Plaintext copy must not linger on failure.
                 copy.delete()
@@ -1093,17 +1982,18 @@ class VaultManager(
             }
         }
 
-    private fun prepareLocal(
+    /** Hash + media probe on IO (was hashing on the main thread). */
+    private suspend fun prepareLocal(
         source: File,
         album: String,
         deleteSource: Boolean,
-    ): PreparedSource? {
-        if (!source.isFile) return null
+    ): PreparedSource? = withContext(Dispatchers.IO) {
+        if (!source.isFile) return@withContext null
         val mime = android.webkit.MimeTypeMap.getSingleton()
             .getMimeTypeFromExtension(
                 source.extension.lowercase(),
             ) ?: "application/octet-stream"
-        return PreparedSource(
+        PreparedSource(
             file = source,
             meta = VaultFileMeta(
                 name = source.name,
@@ -1156,66 +2046,112 @@ class VaultManager(
     /**
      * Encrypt -> upload blob (+ encrypted thumbnail) -> record ->
      * manifest. The source is deleted by the caller ONLY after this
-     * returns true, so a failed upload never loses the file.
+     * returns true, so a failed upload never loses the file. The
+     * master key is held for the whole op so a racing lock cannot
+     * zero it mid-encrypt; a lock before upload aborts with the
+     * pending record kept for Resume.
      */
     private suspend fun importPrepared(
         prepared: PreparedSource,
+        session: Session,
         sourceKind: String = "phone",
         sourceChatId: Long = 0,
         sourceMessageId: Long = 0,
     ): Boolean {
-        val master = masterKey ?: return false
-        val vault = dao.vaultForAccount(accountId(), activeKind) ?: return false
-        val itemId = UUID.randomUUID().toString()
-        val pendingDir = File(context.filesDir, "vault-pending")
-            .apply { mkdirs() }
-        val encrypted = File(pendingDir, "$activeKind-$itemId.bin")
-        withContext(Dispatchers.IO) {
-            prepared.file.inputStream().use { input ->
-                encrypted.outputStream().use { output ->
-                    VaultCrypto.encryptStream(input, output, master, prepared.meta)
+        if (!sessionValid(session)) return false
+        val master = acquireMaster() ?: return false
+        try {
+            val vault = dao.vaultForAccount(session.accountId, session.kind)
+                ?: return false
+            val itemId = UUID.randomUUID().toString()
+            val pendingDir = File(context.filesDir, "vault-pending")
+                .apply { mkdirs() }
+            val encrypted = File(pendingDir, "${session.kind}-$itemId.bin")
+            withContext(Dispatchers.IO) {
+                prepared.file.inputStream().use { input ->
+                    encrypted.outputStream().use { output ->
+                        VaultCrypto.encryptStream(
+                            input, output, master, prepared.meta,
+                        )
+                    }
                 }
             }
-        }
-        val encryptedSha = withContext(Dispatchers.IO) {
-            Hashing.sha256Hex(encrypted)
-        }
-        var record = VaultItemRecord(
-            itemId = itemId,
-            meta = prepared.meta,
-            encryptedSize = encrypted.length(),
-            encryptedSha256 = encryptedSha,
-            updatedAtMs = System.currentTimeMillis(),
-            sourceKind = sourceKind,
-            sourceChatId = sourceChatId,
-            sourceMessageId = sourceMessageId,
-        )
-        // Pending record first: a kill mid-upload leaves a resumable
-        // item instead of an orphan blob.
-        persistRecord(record, pending = true)
-        publishItems(currentItems() + record)
-        val uploaded = uploadEncryptedBlob(record, encrypted, vault.chatId)
-        if (uploaded == null) {
-            setMessage(
-                "Upload paused/failed — \"${prepared.meta.name}\" is kept " +
-                    "as a pending Vault item; tap Resume to finish.",
+            val encryptedSha = withContext(Dispatchers.IO) {
+                Hashing.sha256Hex(encrypted)
+            }
+            var record = VaultItemRecord(
+                itemId = itemId,
+                meta = prepared.meta,
+                encryptedSize = encrypted.length(),
+                encryptedSha256 = encryptedSha,
+                updatedAtMs = System.currentTimeMillis(),
+                sourceKind = sourceKind,
+                sourceChatId = sourceChatId,
+                sourceMessageId = sourceMessageId,
             )
-            return false
+            // Pending record first: a kill mid-upload leaves a
+            // resumable item instead of an orphan blob. Pending
+            // records are never published to the manifest.
+            persistRecord(record, pending = true, session, master)
+            publishItems(currentItems() + record, session)
+            if (!sessionValid(session)) return false
+            val uploaded = uploadEncryptedBlob(
+                record, encrypted, vault.chatId, session,
+            )
+            if (uploaded == null) {
+                setMessage(
+                    "Upload paused/failed — \"${prepared.meta.name}\" " +
+                        "is kept as a pending Vault item; tap Resume " +
+                        "to finish.",
+                    session,
+                )
+                return false
+            }
+            record = uploaded
+            // Deleted (tombstoned) while uploading: do not resurrect.
+            if (record.itemId in
+                tombstonesFor(session.accountId, session.kind)
+            ) {
+                encrypted.delete()
+                return false
+            }
+            // Encrypted thumbnail (best effort; never blocks import).
+            if (sessionValid(session)) {
+                record = uploadThumbnail(record, prepared, session)
+            }
+            // Preserve a trash/rename that landed during upload.
+            currentItems().firstOrNull { it.itemId == record.itemId }
+                ?.let { current ->
+                    record = record.copy(
+                        meta = record.meta.copy(
+                            name = current.meta.name,
+                            album = current.meta.album,
+                        ),
+                        trashedAtMs = current.trashedAtMs,
+                    )
+                }
+            // Blob is safely stored; mirror the completed record
+            // even if a lock landed during upload, and mark the
+            // manifest dirty so the next unlock publishes it.
+            persistRecord(record, pending = false, session, master)
+            dao.deleteVaultParts(session.accountId, session.kind, itemId)
+            markManifestDirty(session)
+            publishItems(
+                currentItems().map { if (it.itemId == itemId) record else it },
+                session,
+            )
+            // A manifest hiccup (offline) must not report failure
+            // and invite a duplicate re-import; it is surfaced in
+            // the batch result via manifestWarning().
+            if (sessionValid(session)) {
+                runCatching { pushManifest(session) }
+            }
+            encrypted.delete()
+            touch()
+            return true
+        } finally {
+            releaseMaster()
         }
-        record = uploaded
-        // Encrypted thumbnail (best effort; never blocks the import).
-        record = uploadThumbnail(record, prepared)
-        persistRecord(record, pending = false)
-        dao.deleteVaultParts(accountId(), activeKind, itemId)
-        publishItems(
-            currentItems().map { if (it.itemId == itemId) record else it },
-        )
-        // Blob+record are safely stored; a manifest hiccup (offline)
-        // must not report failure and invite a duplicate re-import.
-        runCatching { pushManifest() }
-        encrypted.delete()
-        touch()
-        return true
     }
 
     private fun currentItems(): List<VaultItemRecord> =
@@ -1226,12 +2162,15 @@ class VaultManager(
         record: VaultItemRecord,
         encrypted: File,
         chatId: Long,
+        session: Session,
     ): VaultItemRecord? {
         val threshold = repository.splitThresholdBytes
         if (encrypted.length() <= threshold) {
-            val uploaded = repository.uploadVaultBlob(
+            if (!sessionValid(session)) return null
+            val uploaded = uploadBlob(
                 encrypted, chatId, "$CAPTION_ITEM${record.itemId}",
             ) ?: return null
+            historyCacheKey = null
             return record.copy(
                 messageId = uploaded.messageId,
                 tdFileId = uploaded.fileId,
@@ -1240,8 +2179,9 @@ class VaultManager(
             )
         }
         val plan = SplitLogic.plan(encrypted.length(), threshold)
-        val doneParts = dao.vaultParts(accountId(), activeKind, record.itemId)
-            .associateBy { it.partIndex }
+        val doneParts = dao.vaultParts(
+            session.accountId, session.kind, record.itemId,
+        ).associateBy { it.partIndex }
         val refs = ArrayList<VaultPartRef>()
         for (part in plan) {
             val existing = doneParts[part.index]
@@ -1257,23 +2197,28 @@ class VaultManager(
                 )
                 continue
             }
+            if (!sessionValid(session)) return null
             val partFile = File(
                 File(context.cacheDir, "vault-parts").apply { mkdirs() },
-                "${record.itemId}-${part.index}.bin",
+                "${record.itemId}-${part.index}-${UUID.randomUUID()}.bin",
             )
             val created = withContext(Dispatchers.IO) {
                 repository.createPartFileFrom(encrypted, part, partFile)
-            } ?: return null
-            val uploaded = repository.uploadVaultBlob(
+            } ?: run {
+                partFile.delete()
+                return null
+            }
+            val uploaded = uploadBlob(
                 partFile, chatId,
                 "$CAPTION_PART${record.itemId}:${part.index}/${plan.size}",
             )
             partFile.delete()
             if (uploaded == null) return null
+            historyCacheKey = null
             dao.upsertVaultPart(
                 VaultPartEntity(
-                    accountId = accountId(),
-                    kind = activeKind,
+                    accountId = session.accountId,
+                    kind = session.kind,
                     itemId = record.itemId,
                     partIndex = part.index,
                     totalParts = plan.size,
@@ -1298,40 +2243,96 @@ class VaultManager(
 
     /** Resumes a pending (interrupted) import. */
     fun resumePending(record: VaultItemRecord) {
-        if (masterKey == null) return
+        val session = captureSession() ?: return
         scope.launch {
-            setBusy(true, "Resuming Vault upload…")
-            try {
-                val vault = dao.vaultForAccount(accountId(), activeKind)
-                val encrypted = File(
-                    File(context.filesDir, "vault-pending"),
-                    "$activeKind-${record.itemId}.bin",
-                )
-                if (vault == null || !encrypted.exists()) {
-                    setMessage("Pending file is missing; import it again.")
-                    return@launch
+            transferMutex.withLock {
+                touch()
+                setBusy(true, "Resuming Vault upload…", session)
+                try {
+                    if (!sessionValid(session)) {
+                        setMessage("Vault locked; resume cancelled.", session)
+                        return@withLock
+                    }
+                    val vault = dao.vaultForAccount(
+                        session.accountId, session.kind,
+                    )
+                    val encrypted = File(
+                        File(context.filesDir, "vault-pending"),
+                        "${session.kind}-${record.itemId}.bin",
+                    )
+                    if (vault == null || !encrypted.exists()) {
+                        setMessage(
+                            "Pending file is missing; import it again.",
+                            session,
+                        )
+                        return@withLock
+                    }
+                    val uploaded = uploadEncryptedBlob(
+                        record, encrypted, vault.chatId, session,
+                    )
+                    if (uploaded == null) {
+                        setMessage(
+                            "Resume did not finish; tap Resume again.",
+                            session,
+                        )
+                        return@withLock
+                    }
+                    if (uploaded.itemId in
+                        tombstonesFor(session.accountId, session.kind)
+                    ) {
+                        encrypted.delete()
+                        setMessage(
+                            "Pending item was deleted; upload discarded.",
+                            session,
+                        )
+                        return@withLock
+                    }
+                    val completed = currentItems()
+                        .firstOrNull { it.itemId == uploaded.itemId }
+                        ?.let { current ->
+                            uploaded.copy(
+                                meta = uploaded.meta.copy(
+                                    name = current.meta.name,
+                                    album = current.meta.album,
+                                ),
+                                trashedAtMs = current.trashedAtMs,
+                            )
+                        } ?: uploaded
+                    val master = acquireMaster()
+                    try {
+                        persistRecord(
+                            completed, pending = false, session, master,
+                        )
+                    } finally {
+                        if (master != null) releaseMaster()
+                    }
+                    dao.deleteVaultParts(
+                        session.accountId, session.kind, record.itemId,
+                    )
+                    markManifestDirty(session)
+                    publishItems(
+                        currentItems().map {
+                            if (it.itemId == record.itemId) completed else it
+                        },
+                        session,
+                    )
+                    if (sessionValid(session)) {
+                        runCatching { pushManifest(session) }
+                    }
+                    encrypted.delete()
+                    setMessage(
+                        "Vault upload finished." + manifestWarning(),
+                        session,
+                    )
+                } catch (e: Exception) {
+                    setMessage(
+                        "Resume failed: ${e.message ?: "unknown error"}",
+                        session,
+                    )
+                } finally {
+                    setBusy(false, session = session)
+                    touch()
                 }
-                val uploaded = uploadEncryptedBlob(
-                    record, encrypted, vault.chatId,
-                )
-                if (uploaded == null) {
-                    setMessage("Resume did not finish; tap Resume again.")
-                    return@launch
-                }
-                persistRecord(uploaded, pending = false)
-                dao.deleteVaultParts(accountId(), activeKind, record.itemId)
-                publishItems(
-                    currentItems().map {
-                        if (it.itemId == record.itemId) uploaded else it
-                    },
-                )
-                runCatching { pushManifest() }
-                encrypted.delete()
-                setMessage("Vault upload finished.")
-            } catch (e: Exception) {
-                setMessage("Resume failed: ${e.message ?: "unknown error"}")
-            } finally {
-                setBusy(false)
             }
         }
     }
@@ -1339,8 +2340,8 @@ class VaultManager(
     private suspend fun uploadThumbnail(
         record: VaultItemRecord,
         prepared: PreparedSource,
+        session: Session,
     ): VaultItemRecord {
-        val master = masterKey ?: return record
         val kind = mediaKindOf(record.meta.mimeType, record.meta.name)
         if (kind == MediaKind.File) return record
         return runCatching {
@@ -1355,20 +2356,25 @@ class VaultManager(
             } finally {
                 generated.file.delete()
             }
-            val blob = VaultCrypto.encryptBytes(
-                plainThumb, master, aad = "thumb:${record.itemId}",
-            )
+            val blob = withMaster { master ->
+                VaultCrypto.encryptBytes(
+                    plainThumb, master, aad = "thumb:${record.itemId}",
+                )
+            } ?: return record
             val temp = File(
                 File(context.cacheDir, "vault-upload").apply { mkdirs() },
                 "${UUID.randomUUID()}.bin",
             )
             try {
                 withContext(Dispatchers.IO) { temp.writeBytes(blob) }
-                val vault = dao.vaultForAccount(accountId(), activeKind)
-                    ?: return record
-                val uploaded = repository.uploadVaultBlob(
+                val vault = dao.vaultForAccount(
+                    session.accountId, session.kind,
+                ) ?: return record
+                if (!sessionValid(session)) return record
+                val uploaded = uploadBlob(
                     temp, vault.chatId, "$CAPTION_THUMB${record.itemId}",
                 ) ?: return record
+                historyCacheKey = null
                 record.copy(
                     updatedAtMs = System.currentTimeMillis(),
                     thumbMessageId = uploaded.messageId,
@@ -1387,13 +2393,30 @@ class VaultManager(
 
     /**
      * Local copy of the encrypted blob (joined when split), verified
-     * against the blob hash. Caller deletes it when done. The plain
-     * content is never written for photo/video viewing.
+     * against the blob hash. tdFileIds are remapped from channel
+     * history first (new-phone restore), with a forced re-remap and
+     * one retry if the download still fails. Serialized so two
+     * viewers/exports never write the same cache file at once.
+     * Plain content is never written for photo/video viewing.
      */
     suspend fun encryptedLocalCopy(record: VaultItemRecord): File? {
+        val session = captureSession() ?: return null
+        return runCatching {
+            downloadMutex.withLock {
+                encryptedLocalCopyLocked(record, session)
+            }
+        }.getOrNull()
+    }
+
+    private suspend fun encryptedLocalCopyLocked(
+        recordIn: VaultItemRecord,
+        session: Session,
+    ): File? {
+        var record = remapRecord(recordIn, session)
         val dir = File(context.cacheDir, "vault-enc").apply { mkdirs() }
         val target = File(
-            dir, "${accountId()}-$activeKind-${record.itemId}.bin",
+            dir,
+            "${session.accountId}-${session.kind}-${record.itemId}.bin",
         )
         runCatching {
             val cutoff = System.currentTimeMillis() - 7L * 24 * 3600 * 1000
@@ -1409,146 +2432,245 @@ class VaultManager(
             if (ok) return target
             target.delete()
         }
-        if (!record.isSplit) {
-            val blob = repository.downloadVaultBlob(
-                record.tdFileId, record.encryptedSha256,
-            ) ?: return null
-            withContext(Dispatchers.IO) {
-                blob.inputStream().use { input ->
-                    target.outputStream().use { out -> input.copyTo(out) }
+        suspend fun downloadOnce(rec: VaultItemRecord): File? {
+            if (!rec.isSplit) {
+                if (rec.tdFileId == 0) return null
+                val blob = repository.downloadVaultBlob(
+                    rec.tdFileId, rec.encryptedSha256,
+                ) ?: return null
+                // Unique temp then rename: a killed copy must not
+                // leave a truncated file at the cache path.
+                val temp = File(dir, ".${target.name}.${UUID.randomUUID()}.tmp")
+                try {
+                    withContext(Dispatchers.IO) {
+                        blob.inputStream().use { input ->
+                            temp.outputStream().use { out ->
+                                input.copyTo(out)
+                            }
+                        }
+                    }
+                    if (!temp.renameTo(target)) {
+                        withContext(Dispatchers.IO) {
+                            temp.copyTo(target, overwrite = true)
+                        }
+                    }
+                } finally {
+                    temp.delete()
                 }
+                return target
+            }
+            val parts = rec.parts.sortedBy { it.partIndex }
+            if (parts.size != (parts.firstOrNull()?.totalParts ?: 0)) {
+                return null
+            }
+            val partFiles = ArrayList<File>()
+            for (part in parts) {
+                if (part.tdFileId == 0) return null
+                val blob = repository.downloadVaultBlob(
+                    part.tdFileId, part.sha256,
+                ) ?: return null
+                partFiles += blob
+            }
+            val temp = File(dir, ".${target.name}.${UUID.randomUUID()}.tmp")
+            try {
+                withContext(Dispatchers.IO) {
+                    temp.outputStream().use { out ->
+                        for (partFile in partFiles) {
+                            partFile.inputStream().use { input ->
+                                input.copyTo(out)
+                            }
+                        }
+                    }
+                }
+                val ok = withContext(Dispatchers.IO) {
+                    temp.length() == rec.encryptedSize &&
+                        Hashing.sha256Hex(temp)
+                            .equals(rec.encryptedSha256, true)
+                }
+                if (!ok) return null
+                if (!temp.renameTo(target)) {
+                    withContext(Dispatchers.IO) {
+                        temp.copyTo(target, overwrite = true)
+                    }
+                }
+            } finally {
+                temp.delete()
             }
             return target
         }
-        val parts = record.parts.sortedBy { it.partIndex }
-        if (parts.size != (parts.firstOrNull()?.totalParts ?: 0)) return null
-        val partFiles = ArrayList<File>()
-        for (part in parts) {
-            val blob = repository.downloadVaultBlob(part.tdFileId, part.sha256)
-                ?: return null
-            partFiles += blob
+        downloadOnce(record)?.let { return it }
+        // Stale tdFileId (other phone / re-upload): force a fresh
+        // history remap and retry once if anything changed.
+        val remapped = remapRecord(record, session, force = true)
+        if (remapped != record) {
+            record = remapped
+            return downloadOnce(record)
         }
-        withContext(Dispatchers.IO) {
-            target.outputStream().use { out ->
-                for (partFile in partFiles) {
-                    partFile.inputStream().use { input -> input.copyTo(out) }
-                }
-            }
-        }
-        val ok = withContext(Dispatchers.IO) {
-            target.length() == record.encryptedSize &&
-                Hashing.sha256Hex(target).equals(record.encryptedSha256, true)
-        }
-        if (!ok) {
-            target.delete()
-            return null
-        }
-        return target
+        return null
     }
 
     /** Decrypted thumbnail bitmap, or null (documents / not ready). */
-    suspend fun thumbnail(record: VaultItemRecord): Bitmap? {
-        val master = masterKey ?: return null
-        if (record.thumbTdFileId == 0) return null
-        val blob = repository.downloadVaultBlob(
-            record.thumbTdFileId, record.thumbSha256,
-        ) ?: return null
+    suspend fun thumbnail(recordIn: VaultItemRecord): Bitmap? {
+        val session = captureSession() ?: return null
         return runCatching {
-            val plain = withContext(Dispatchers.IO) {
-                VaultCrypto.decryptBytes(
-                    blob.readBytes(), master, aad = "thumb:${record.itemId}",
-                )
+            var record = remapRecord(recordIn, session)
+            if (record.thumbTdFileId == 0) return@runCatching null
+            var blob = repository.downloadVaultBlob(
+                record.thumbTdFileId, record.thumbSha256,
+            )
+            if (blob == null) {
+                val remapped = remapRecord(record, session, force = true)
+                if (remapped != record && remapped.thumbTdFileId != 0) {
+                    record = remapped
+                    blob = repository.downloadVaultBlob(
+                        record.thumbTdFileId, record.thumbSha256,
+                    )
+                }
             }
-            BitmapFactory.decodeByteArray(plain, 0, plain.size)
+            val file = blob ?: return@runCatching null
+            if (!sessionValid(session)) return@runCatching null
+            withMasterSuspend { master ->
+                withContext(Dispatchers.IO) {
+                    val plain = VaultCrypto.decryptBytes(
+                        file.readBytes(), master,
+                        aad = "thumb:${record.itemId}",
+                    )
+                    BitmapFactory.decodeByteArray(plain, 0, plain.size)
+                }
+            }
         }.getOrNull()
     }
 
     /**
      * Decrypts to a short-lived cache file for opening a document in
      * another app. Deleted on lock; the other app may keep its own
-     * copy, which the UI warns about.
+     * copy, which the UI warns about. Unique path per open so two
+     * opens never share a plaintext file.
      */
     suspend fun decryptToTemp(record: VaultItemRecord): File? {
-        val master = masterKey ?: return null
-        val encrypted = encryptedLocalCopy(record) ?: return null
-        val dir = File(
-            File(context.cacheDir, "vault-open"), record.itemId,
-        ).apply { mkdirs() }
-        val safeName = record.meta.name.replace(Regex("[/\\\\]"), "_")
-        val target = File(dir, safeName)
+        val session = captureSession() ?: return null
         return runCatching {
-            withContext(Dispatchers.IO) {
-                encrypted.inputStream().use { input ->
-                    target.outputStream().use { out ->
-                        VaultCrypto.decryptStream(input, out, master)
+            val encrypted = encryptedLocalCopy(record)
+                ?: return@runCatching null
+            val dir = File(
+                File(context.cacheDir, "vault-open"), record.itemId,
+            ).apply { mkdirs() }
+            val safeName = record.meta.name.replace(Regex("[/\\\\]"), "_")
+            val target = File(dir, "${UUID.randomUUID()}-$safeName")
+            val result = withMasterSuspend { master ->
+                withContext(Dispatchers.IO) {
+                    encrypted.inputStream().use { input ->
+                        target.outputStream().use { out ->
+                            VaultCrypto.decryptStream(input, out, master)
+                        }
                     }
                 }
+                target
+            }
+            if (result == null || !sessionValid(session)) {
+                target.delete()
+                return@runCatching null
             }
             touch()
-            target
-        }.onFailure { target.delete() }.getOrNull()
+            result
+        }.getOrNull()
     }
 
     /**
      * Moves/copies a file OUT of the Vault. Decrypts to its original
      * path when possible, else Pictures/TeleVault (media) or
      * Download/TeleVault. With [removeFromVault] the encrypted blob
-     * is deleted only after the plain file is safely written and
-     * hash-verified.
+     * is deleted (and tombstoned, so no phone resurrects it) only
+     * after the plain file is safely written and hash-verified.
+     * Exports are serialized with imports/resume.
      */
     fun exportItem(record: VaultItemRecord, removeFromVault: Boolean) {
-        if (masterKey == null) return
-        scope.launch {
-            setBusy(true, "Decrypting…")
-            val result = runCatching {
-                exportItemNow(record, removeFromVault)
-            }
-            setBusy(false)
+        val session = captureSession() ?: return
+        if (VaultSyncLogic.isPending(record)) {
             setMessage(
-                result.getOrElse {
-                    "Export failed: ${it.message ?: "unknown error"}"
-                },
+                "\"${record.meta.name}\" is still uploading — resume " +
+                    "it or delete it from Trash first.",
+                session,
             )
+            return
+        }
+        scope.launch {
+            transferMutex.withLock {
+                touch()
+                setBusy(true, "Decrypting…", session)
+                val result = runCatching {
+                    exportItemNow(record, removeFromVault, session)
+                }
+                setBusy(false, session = session)
+                setMessage(
+                    result.getOrElse {
+                        "Export failed: ${it.message ?: "unknown error"}"
+                    },
+                    session,
+                )
+                touch()
+            }
         }
     }
 
     private suspend fun exportItemNow(
-        record: VaultItemRecord,
+        recordIn: VaultItemRecord,
         removeFromVault: Boolean,
+        session: Session,
     ): String {
-        val master = masterKey ?: throw IllegalStateException("Vault is locked")
+        check(sessionValid(session)) { "Vault is locked" }
+        val record = remapRecord(recordIn, session)
         val encrypted = encryptedLocalCopy(record)
             ?: throw IllegalStateException("download failed")
-        val target = exportTarget(record)
-        withContext(Dispatchers.IO) {
-            target.parentFile?.mkdirs()
-            val temp = File(target.parentFile, ".${target.name}.tmp")
-            try {
-                encrypted.inputStream().use { input ->
-                    temp.outputStream().use { out ->
-                        VaultCrypto.decryptStream(input, out, master)
+        val target = withContext(Dispatchers.IO) { exportTarget(record) }
+        val master = acquireMaster()
+            ?: throw IllegalStateException("Vault is locked")
+        try {
+            withContext(Dispatchers.IO) {
+                target.parentFile?.mkdirs()
+                val temp = File(
+                    target.parentFile,
+                    ".${target.name}.${UUID.randomUUID()}.tmp",
+                )
+                try {
+                    encrypted.inputStream().use { input ->
+                        temp.outputStream().use { out ->
+                            VaultCrypto.decryptStream(input, out, master)
+                        }
                     }
+                    val sha = Hashing.sha256Hex(temp)
+                    check(sha.equals(record.meta.sha256, true)) {
+                        "decrypted file hash mismatch"
+                    }
+                    if (record.meta.createdAtMs > 0) {
+                        temp.setLastModified(record.meta.createdAtMs)
+                    }
+                    check(temp.renameTo(target)) { "could not write file" }
+                } finally {
+                    temp.delete()
                 }
-                val sha = Hashing.sha256Hex(temp)
-                check(sha.equals(record.meta.sha256, true)) {
-                    "decrypted file hash mismatch"
-                }
-                if (record.meta.createdAtMs > 0) {
-                    temp.setLastModified(record.meta.createdAtMs)
-                }
-                check(temp.renameTo(target)) { "could not write file" }
-            } finally {
-                temp.delete()
             }
+        } finally {
+            releaseMaster()
         }
         MediaScannerConnection.scanFile(
             context, arrayOf(target.absolutePath),
             arrayOf(record.meta.mimeType), null,
         )
         if (removeFromVault) {
-            deleteRecordEverywhere(record)
-            runCatching { pushManifest() }
-            return "Moved out to ${target.parentFile?.name}/${target.name}"
+            // Move-out is a deletion as far as every other phone is
+            // concerned: deleteRecordEverywhere tombstones it
+            // (persisted) before the manifest push, so a stale
+            // manifest/local index cannot resurrect a ghost.
+            check(sessionValid(session)) {
+                "Vault locked after export; file is both outside " +
+                    "and in the Vault — delete the Vault copy " +
+                    "manually if wanted"
+            }
+            itemMutex.withLock { deleteRecordEverywhere(record, session) }
+            runCatching { pushManifest(session) }
+            return "Moved out to ${target.parentFile?.name}/${target.name}" +
+                manifestWarning()
         }
         return "Exported a copy to ${target.parentFile?.name}/${target.name}"
     }
@@ -1603,97 +2725,150 @@ class VaultManager(
 
     // ---- trash / delete / rename ----
 
+    /**
+     * Trash/restore, including pending items (a stuck pending item
+     * must be trashable, then deletable from Trash). Pending state
+     * is preserved from the DAO flag, not just the record shape.
+     */
     fun setTrashed(records: List<VaultItemRecord>, trashed: Boolean) {
-        if (masterKey == null) return
+        val session = captureSession() ?: return
         scope.launch {
-          itemMutex.withLock {
-          runCatching {
-            val targets = records.filter { !isPending(it) }
-            val now = System.currentTimeMillis()
-            val updated = currentItems().map { item ->
-                if (targets.any { it.itemId == item.itemId }) {
-                    item.copy(
-                        trashedAtMs = if (trashed) now else 0,
-                        updatedAtMs = now,
+            itemMutex.withLock {
+                touch()
+                runCatching {
+                    check(sessionValid(session)) { "Vault is locked" }
+                    val targetIds = records.map { it.itemId }.toSet()
+                    val pendingIds = dao.vaultItems(
+                        session.accountId, session.kind,
+                    ).filter { it.pending }.map { it.itemId }.toSet()
+                    val now = System.currentTimeMillis()
+                    val updated = currentItems().map { item ->
+                        if (item.itemId in targetIds) {
+                            item.copy(
+                                trashedAtMs = if (trashed) now else 0,
+                                updatedAtMs = now,
+                            )
+                        } else {
+                            item
+                        }
+                    }
+                    val changed = updated.filter { it.itemId in targetIds }
+                    changed.forEach {
+                        persistRecord(
+                            it, it.itemId in pendingIds, session,
+                        )
+                    }
+                    if (changed.isNotEmpty()) markManifestDirty(session)
+                    publishItems(updated, session)
+                    if (changed.isNotEmpty()) {
+                        runCatching { pushManifest(session) }
+                    }
+                    setMessage(
+                        (if (trashed) {
+                            "${changed.size} file(s) moved to Vault Trash."
+                        } else {
+                            "${changed.size} file(s) restored."
+                        }) + manifestWarning(),
+                        session,
                     )
-                } else {
-                    item
+                }.onFailure {
+                    setMessage(
+                        "Trash update failed: ${it.message}", session,
+                    )
                 }
+                touch()
             }
-            updated.filter { item ->
-                targets.any { it.itemId == item.itemId }
-            }.forEach { persistRecord(it, pending = isPending(it)) }
-            publishItems(updated)
-            runCatching { pushManifest() }
-            setMessage(
-                if (trashed) {
-                    "${targets.size} file(s) moved to Vault Trash."
-                } else {
-                    "${targets.size} file(s) restored."
-                },
-            )
-          }
-          }
         }
     }
-
-    private suspend fun isPending(record: VaultItemRecord): Boolean =
-        record.messageId == 0L && record.parts.isEmpty()
 
     /** Permanent delete: blobs, thumbnail, record, pending file. */
     fun deletePermanently(records: List<VaultItemRecord>) {
-        if (masterKey == null) return
+        val session = captureSession() ?: return
         scope.launch {
-          itemMutex.withLock {
-            setBusy(true, "Deleting…")
-            var deleted = 0
-            var failed = 0
-            for (record in records) {
-                if (runCatching { deleteRecordEverywhere(record) }.isSuccess) {
-                    deleted++
-                    tombstones = tombstones +
-                        (record.itemId to System.currentTimeMillis())
-                } else {
-                    failed++
-                }
-            }
-            val manifestOk = runCatching { pushManifest() }.isSuccess
-            setBusy(false)
-            setMessage(
-                buildString {
-                    append("$deleted file(s) deleted permanently.")
-                    if (failed > 0) append(" $failed could not be deleted.")
-                    if (!manifestOk) {
-                        append(" Sync will retry on next unlock.")
+            itemMutex.withLock {
+                touch()
+                setBusy(true, "Deleting…", session)
+                var deleted = 0
+                var failed = 0
+                for (record in records) {
+                    if (!sessionValid(session)) {
+                        failed++
+                        continue
                     }
-                },
-            )
-          }
+                    if (runCatching {
+                            deleteRecordEverywhere(record, session)
+                        }.isSuccess
+                    ) {
+                        deleted++
+                    } else {
+                        failed++
+                    }
+                }
+                val manifestOk = if (deleted > 0) {
+                    runCatching { pushManifest(session) }.isSuccess
+                } else {
+                    true
+                }
+                setBusy(false, session = session)
+                setMessage(
+                    buildString {
+                        append("$deleted file(s) deleted permanently.")
+                        if (failed > 0) {
+                            append(" $failed could not be deleted.")
+                        }
+                        if (!manifestOk) {
+                            append(" Sync will retry on next unlock.")
+                        }
+                        append(manifestWarning())
+                    },
+                    session,
+                )
+                touch()
+            }
         }
     }
 
-    private suspend fun deleteRecordEverywhere(record: VaultItemRecord) {
-        val vault = dao.vaultForAccount(accountId(), activeKind)
+    /**
+     * Deletes one record everywhere and records a persisted
+     * tombstone (scoped to account+kind) BEFORE returning, so the
+     * manifest merge on any phone drops it instead of resurrecting
+     * it — including move-out deletes and pending items that a
+     * legacy manifest may have published.
+     */
+    private suspend fun deleteRecordEverywhere(
+        record: VaultItemRecord,
+        session: Session,
+    ) {
+        check(sessionValid(session)) { "Vault is locked" }
+        val vault = dao.vaultForAccount(session.accountId, session.kind)
         // Pending split uploads keep part message IDs only in DAO rows.
         val partMessageIds = dao.vaultParts(
-            accountId(), activeKind, record.itemId,
+            session.accountId, session.kind, record.itemId,
         ).map { it.messageId }
         val messageIds = (record.allMessageIds + partMessageIds)
             .distinct().filter { it != 0L }
         if (vault != null && messageIds.isNotEmpty()) {
             repository.deleteVaultMessages(vault.chatId, messageIds)
+            historyCacheKey = null
         }
-        dao.deleteVaultItem(accountId(), activeKind, record.itemId)
-        dao.deleteVaultParts(accountId(), activeKind, record.itemId)
+        recordTombstones(
+            session.accountId, session.kind,
+            mapOf(record.itemId to System.currentTimeMillis()),
+        )
+        markManifestDirty(session)
+        dao.deleteVaultItem(session.accountId, session.kind, record.itemId)
+        dao.deleteVaultParts(session.accountId, session.kind, record.itemId)
         File(
             File(context.filesDir, "vault-pending"),
-            "$activeKind-${record.itemId}.bin",
+            "${session.kind}-${record.itemId}.bin",
         ).delete()
         File(
             File(context.cacheDir, "vault-enc"),
-            "${accountId()}-$activeKind-${record.itemId}.bin",
+            "${session.accountId}-${session.kind}-${record.itemId}.bin",
         ).delete()
-        publishItems(currentItems().filter { it.itemId != record.itemId })
+        publishItems(
+            currentItems().filter { it.itemId != record.itemId }, session,
+        )
     }
 
     /** Vault Trash older than 30 days is purged on unlock. */
@@ -1705,30 +2880,42 @@ class VaultManager(
     }
 
     fun rename(record: VaultItemRecord, newName: String, newAlbum: String) {
-        if (masterKey == null) return
+        val session = captureSession() ?: return
         scope.launch {
-          itemMutex.withLock {
-          runCatching {
-            if (currentItems().none { it.itemId == record.itemId }) {
-                return@runCatching
+            itemMutex.withLock {
+                touch()
+                runCatching {
+                    check(sessionValid(session)) { "Vault is locked" }
+                    val current = currentItems()
+                        .firstOrNull { it.itemId == record.itemId }
+                        ?: return@runCatching
+                    val pendingIds = dao.vaultItems(
+                        session.accountId, session.kind,
+                    ).filter { it.pending }.map { it.itemId }.toSet()
+                    val updated = current.copy(
+                        meta = current.meta.copy(
+                            name = newName.ifBlank { current.meta.name },
+                            album = newAlbum,
+                        ),
+                        updatedAtMs = System.currentTimeMillis(),
+                    )
+                    persistRecord(
+                        updated, updated.itemId in pendingIds, session,
+                    )
+                    markManifestDirty(session)
+                    publishItems(
+                        currentItems().map {
+                            if (it.itemId == record.itemId) updated else it
+                        },
+                        session,
+                    )
+                    runCatching { pushManifest(session) }
+                    setMessage("Updated." + manifestWarning(), session)
+                }.onFailure {
+                    setMessage("Update failed: ${it.message}", session)
+                }
+                touch()
             }
-            val updated = record.copy(
-                meta = record.meta.copy(
-                    name = newName.ifBlank { record.meta.name },
-                    album = newAlbum,
-                ),
-                updatedAtMs = System.currentTimeMillis(),
-            )
-            persistRecord(updated, pending = isPending(updated))
-            publishItems(
-                currentItems().map {
-                    if (it.itemId == record.itemId) updated else it
-                },
-            )
-            runCatching { pushManifest() }
-            setMessage("Updated.")
-          }
-          }
         }
     }
 
@@ -1758,9 +2945,10 @@ class VaultManager(
      * [storeBiometricWrap]. Null when unavailable.
      */
     fun biometricEncryptCipher(): Cipher? = runCatching {
+        val session = captureSession() ?: return@runCatching null
         // Generate under a pending alias: cancelling the prompt must
         // not destroy the key of an existing fingerprint wrap.
-        val alias = biometricAlias(activeKind) + "-pending"
+        val alias = biometricAlias(session.kind) + "-pending"
         pendingBiometricAlias = alias
         val keyGenerator = KeyGenerator.getInstance(
             KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore",
@@ -1784,17 +2972,20 @@ class VaultManager(
     }.getOrNull()
 
     fun storeBiometricWrap(cipher: Cipher): Boolean {
-        val master = masterKey ?: return false
+        val session = captureSession() ?: return false
         val alias = pendingBiometricAlias ?: return false
         return runCatching {
-            val wrapped = cipher.iv + cipher.doFinal(master)
-            val oldAlias = storedBiometricAlias(activeKind)
+            val wrapped = withMaster { master ->
+                cipher.iv + cipher.doFinal(master)
+            } ?: return@runCatching false
+            if (!sessionValid(session)) return@runCatching false
+            val oldAlias = storedBiometricAlias(session.kind)
             prefs.edit()
                 .putString(
-                    biometricPref(activeKind),
+                    biometricPref(session.kind),
                     Base64.encodeToString(wrapped, Base64.NO_WRAP),
                 )
-                .putString(biometricAliasPref(activeKind), alias)
+                .putString(biometricAliasPref(session.kind), alias)
                 .apply()
             if (oldAlias != alias) {
                 runCatching {
@@ -1804,30 +2995,35 @@ class VaultManager(
                 }
             }
             pendingBiometricAlias = null
-            setMessage("Fingerprint unlock is on for this Vault.")
+            setMessage("Fingerprint unlock is on for this Vault.", session)
             true
         }.getOrDefault(false)
     }
 
     fun disableBiometric() {
-        val alias = storedBiometricAlias(activeKind)
+        val session = captureSession() ?: return
+        val alias = storedBiometricAlias(session.kind)
         prefs.edit()
-            .remove(biometricPref(activeKind))
-            .remove(biometricAliasPref(activeKind))
+            .remove(biometricPref(session.kind))
+            .remove(biometricAliasPref(session.kind))
             .apply()
         runCatching {
             val keyStore = KeyStore.getInstance("AndroidKeyStore")
             keyStore.load(null)
             keyStore.deleteEntry(alias)
         }
-        setMessage("Fingerprint unlock is off.")
+        setMessage("Fingerprint unlock is off.", session)
     }
 
     /**
-     * Cipher for fingerprint unlock (real Vault first, then decoy).
-     * Returns kind to cipher; UI prompts, then [unlockWithBiometric].
+     * Ciphers for fingerprint unlock, real Vault first then decoy.
+     * Both are returned so the UI can try the decoy when the real
+     * wrap fails — otherwise enabling fingerprint on both made the
+     * decoy fingerprint unreachable. UI prompts per entry, then
+     * calls [unlockWithBiometric].
      */
-    fun biometricDecryptCipher(): Pair<String, Cipher>? {
+    fun biometricDecryptCiphers(): List<Pair<String, Cipher>> {
+        val out = ArrayList<Pair<String, Cipher>>()
         for (kind in listOf(FolderInfo.KIND_VAULT, FolderInfo.KIND_DECOY)) {
             val stored = prefs.getString(biometricPref(kind), null) ?: continue
             val blob = runCatching {
@@ -1846,36 +3042,51 @@ class VaultManager(
                     )
                 }
             }.getOrNull() ?: continue
-            return kind to cipher
+            out += kind to cipher
         }
-        return null
+        return out
     }
+
+    /** First fingerprint cipher (real Vault preferred), if any. */
+    fun biometricDecryptCipher(): Pair<String, Cipher>? =
+        biometricDecryptCiphers().firstOrNull()
 
     suspend fun unlockWithBiometric(
         kind: String,
         cipher: Cipher,
-    ): Boolean = authMutex.withLock {
-        if (_state.value is VaultState.Unlocked) return@withLock true
-        val stored = prefs.getString(biometricPref(kind), null)
-            ?: return@withLock false
-        val blob = runCatching {
-            Base64.decode(stored, Base64.NO_WRAP)
-        }.getOrNull()
-        if (blob == null || blob.size <= 12) {
-            prefs.edit().remove(biometricPref(kind)).apply()
-            return@withLock false
+    ): Boolean {
+        val generation = lockGeneration.get()
+        return authMutex.withLock {
+            if (_state.value is VaultState.Unlocked) return@withLock true
+            if (generation != lockGeneration.get() || backgrounded) {
+                return@withLock false
+            }
+            val account = accountId()
+            adoptPlaceholderVaultRows(account)
+            val stored = prefs.getString(biometricPref(kind), null)
+                ?: return@withLock false
+            val blob = runCatching {
+                Base64.decode(stored, Base64.NO_WRAP)
+            }.getOrNull()
+            if (blob == null || blob.size <= 12) {
+                prefs.edit().remove(biometricPref(kind)).apply()
+                return@withLock false
+            }
+            val master = runCatching {
+                cipher.doFinal(blob.copyOfRange(12, blob.size))
+            }.getOrNull()
+            if (master == null || master.size != 32) {
+                // Enrollment changed / key invalidated / stale wrap:
+                // clear the slot, PIN still works.
+                master?.fill(0)
+                prefs.edit().remove(biometricPref(kind)).apply()
+                return@withLock false
+            }
+            finishUnlock(
+                kind, master, viaRecovery = false,
+                account = account, generation = generation,
+            )
         }
-        val master = runCatching {
-            cipher.doFinal(blob.copyOfRange(12, blob.size))
-        }.getOrNull()
-        if (master == null || master.size != 32) {
-            // Enrollment changed / key invalidated / stale wrap:
-            // clear the slot, PIN still works.
-            master?.fill(0)
-            prefs.edit().remove(biometricPref(kind)).apply()
-            return@withLock false
-        }
-        finishUnlock(kind, master, viaRecovery = false)
     }
 
     // ---- intruder selfie ----
@@ -1935,9 +3146,11 @@ class VaultManager(
 
     /** Intruder photos (newest first) — real Vault only, never decoy. */
     fun intruderPhotos(): List<Pair<Long, Bitmap>> {
+        val session = captureSession() ?: return emptyList()
+        if (session.kind == FolderInfo.KIND_DECOY) return emptyList()
         val unlocked = _state.value as? VaultState.Unlocked ?: return emptyList()
         if (unlocked.isDecoy) return emptyList()
-        return intruderDir().listFiles()
+        return runCatching { intruderDir().listFiles() }.getOrNull()
             ?.sortedByDescending { it.name }
             ?.mapNotNull { file ->
                 runCatching {
@@ -1957,10 +3170,12 @@ class VaultManager(
     }
 
     fun deleteIntruderPhotos() {
+        val session = captureSession() ?: return
+        if (session.kind == FolderInfo.KIND_DECOY) return
         val unlocked = _state.value as? VaultState.Unlocked ?: return
         if (unlocked.isDecoy) return
         intruderDir().listFiles()?.forEach { it.delete() }
-        setMessage("Intruder photos deleted.")
+        setMessage("Intruder photos deleted.", session)
     }
 
     /**
@@ -1969,23 +3184,31 @@ class VaultManager(
      * Caller closes it.
      */
     suspend fun openDecryptor(record: VaultItemRecord): VaultDecryptor? {
-        val master = masterKey ?: return null
-        val encrypted = encryptedLocalCopy(record) ?: return null
-        val decryptor = runCatching {
-            withContext(Dispatchers.IO) { VaultDecryptor(encrypted, master) }
-        }.getOrNull() ?: return null
-        if (masterKey !== master) {
-            runCatching { decryptor.close() }
-            return null
-        }
-        activeDecryptors += decryptor
-        return decryptor
+        val session = captureSession() ?: return null
+        return runCatching {
+            val encrypted = encryptedLocalCopy(record)
+                ?: return@runCatching null
+            val decryptor = withMasterSuspend { master ->
+                withContext(Dispatchers.IO) {
+                    VaultDecryptor(encrypted, master)
+                }
+            } ?: return@runCatching null
+            if (!sessionValid(session)) {
+                runCatching { decryptor.close() }
+                return@runCatching null
+            }
+            activeDecryptors += decryptor
+            touch()
+            decryptor
+        }.getOrNull()
     }
 
     /** Full-size photo decrypted in memory (sampled for huge images). */
     suspend fun decryptPhotoBitmap(record: VaultItemRecord): Bitmap? {
-        val decryptor = openDecryptor(record) ?: return null
         return runCatching {
+            val decryptor = openDecryptor(record)
+                ?: return@runCatching null
+            touch()
             withContext(Dispatchers.IO) {
                 decryptor.use { dec ->
                     // Whole-file in memory: refuse absurd sizes

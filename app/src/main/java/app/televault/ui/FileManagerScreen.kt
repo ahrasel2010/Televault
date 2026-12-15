@@ -12,6 +12,11 @@ import android.os.Build
 import android.os.Environment
 import android.provider.Settings
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
+import android.content.pm.PackageManager
+import android.Manifest
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
@@ -85,6 +90,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 
 /**
  * Local file manager (Phase 3 remainder, ships with the Phase 4 build).
@@ -108,6 +115,17 @@ fun FileManagerScreen(
     onExit: () -> Unit = {},
     externalRefreshSignal: Int = 0,
     operationScope: CoroutineScope? = null,
+    onUploadFolders: (List<File>) -> Unit = { folders ->
+        folders.forEach(onUploadFolder)
+    },
+    // Operation state hoisted to the ViewModel so a tab switch does
+    // not orphan progress/Cancel and a second operation is blocked.
+    fmOperation: AppViewModel.FmOperationState? = null,
+    onTryStartOperation: (String, Int) -> Boolean = { _, _ -> true },
+    onRegisterOperationJob: (Job) -> Unit = {},
+    onUpdateOperation: (AppViewModel.FmOperationState) -> Unit = {},
+    onFinishOperation: (Job?) -> Unit = {},
+    onCancelOperation: () -> Unit = {},
 ) {
     val context = LocalContext.current
     // Operations run in the ViewModel scope when provided, so a tab
@@ -119,7 +137,7 @@ fun FileManagerScreen(
         Environment.getExternalStorageDirectory() ?: File("/storage/emulated/0")
     }
 
-    var hasAccess by remember { mutableStateOf(hasAllFilesAccess()) }
+    var hasAccess by remember { mutableStateOf(hasAllFilesAccess(context)) }
     // The grant happens in system Settings; poll while we are waiting so
     // coming back to the app just works, no manual "recheck" tap needed.
     // Poll both ways: grant in Settings resumes here, and a later
@@ -127,7 +145,7 @@ fun FileManagerScreen(
     LaunchedEffect(Unit) {
         while (true) {
             delay(1_500)
-            hasAccess = hasAllFilesAccess()
+            hasAccess = hasAllFilesAccess(context)
         }
     }
 
@@ -169,8 +187,26 @@ fun FileManagerScreen(
     var propertiesTarget by remember { mutableStateOf<File?>(null) }
     var showNewFolder by remember { mutableStateOf(false) }
     var pendingPaste by remember { mutableStateOf<List<File>?>(null) } // conflicts
-    var progress by remember { mutableStateOf<FmProgress?>(null) }
+    var localProgress by remember { mutableStateOf<FmProgress?>(null) }
     var progressJob by remember { mutableStateOf<Job?>(null) }
+    // ViewModel state wins: it survives tab switches.
+    val progress: FmProgress? = fmOperation?.let {
+        FmProgress(
+            it.title, it.currentName, it.doneBytes, it.totalBytes,
+            it.doneCount, it.totalCount,
+        )
+    } ?: localProgress
+    fun publishProgress(p: FmProgress?) {
+        localProgress = p
+        if (p != null) {
+            onUpdateOperation(
+                AppViewModel.FmOperationState(
+                    p.title, p.currentName, p.doneBytes, p.totalBytes,
+                    p.doneCount, p.totalCount,
+                ),
+            )
+        }
+    }
 
     fun refresh() {
         refreshKey++
@@ -246,6 +282,13 @@ fun FileManagerScreen(
     }
 
     fun openEntry(file: File) {
+        if (FmSafety.isSymlink(file) && !file.exists()) {
+            onNotice(
+                "\"${file.name}\" is a broken link — its target no " +
+                    "longer exists. You can delete the link itself.",
+            )
+            return
+        }
         if (file.isDirectory) {
             navigateTo(file)
             return
@@ -269,11 +312,23 @@ fun FileManagerScreen(
     }
 
     fun uploadSelected() {
+        // Linked files upload their target's content once.
         val files = selection.map { File(it) }.filter { it.isFile }
-        val folders = selection.map { File(it) }.filter { it.isDirectory }
+        val folders = selection.map { File(it) }
+            .filter { it.isDirectory && !FmSafety.isSymlink(it) }
+        val linked = selection.map { File(it) }
+            .filter { FmSafety.isSymlink(it) && it.isDirectory }
+        if (linked.isNotEmpty()) {
+            onNotice(
+                "Linked folders are not uploaded (the link target " +
+                    "could loop). Open the real folder and upload that.",
+            )
+        }
         if (files.isNotEmpty()) onUploadFiles(files)
-        folders.forEach { onUploadFolder(it) }
-        if (files.isEmpty() && folders.isEmpty()) {
+        // All selected folders queue up; none is dropped because an
+        // earlier folder is still preparing.
+        if (folders.isNotEmpty()) onUploadFolders(folders)
+        if (files.isEmpty() && folders.isEmpty() && linked.isEmpty()) {
             onNotice("Nothing selected to upload.")
         }
         // Selection stays: the destination dialog for files can be
@@ -284,21 +339,21 @@ fun FileManagerScreen(
         val clip = clipboard() ?: return
         val destDir = currentDir
         pendingPaste = null
-        progress = FmProgress(
-            title = if (clip.cut) "Moving…" else "Copying…",
-            currentName = "",
-            doneBytes = 0,
-            totalBytes = 0,
-            doneCount = 0,
-            totalCount = 0,
-        )
-        progressJob = scope.launch {
+        val title = if (clip.cut) "Moving…" else "Copying…"
+        if (progress != null || !onTryStartOperation(title, clip.files.size)) {
+            onNotice(
+                "Another file operation is already running. " +
+                    "Wait for it or cancel it first.",
+            )
+            return
+        }
+        publishProgress(FmProgress(title, "", 0, 0, 0, clip.files.size))
+        lateinit var job: Job
+        job = scope.launch {
             try {
                 val result = withContext(Dispatchers.IO) {
                     performPaste(clip.files, clip.cut, destDir, policy) { p ->
-                        progress = p.copy(
-                            title = if (clip.cut) "Moving…" else "Copying…",
-                        )
+                        publishProgress(p.copy(title = title))
                     }
                 }
                 if (result.failed == 0 && result.skipped == 0) {
@@ -310,18 +365,27 @@ fun FileManagerScreen(
             } catch (e: Exception) {
                 onNotice("Paste failed: ${e.message ?: "unknown error"}")
             } finally {
-                progress = null
+                publishProgress(null)
                 progressJob = null
+                onFinishOperation(job)
                 refresh()
             }
         }
+        progressJob = job
+        onRegisterOperationJob(job)
     }
 
     fun requestPaste() {
         val clip = clipboard() ?: return
-        // Refuse recursive paste before doing anything.
+        if (progress != null) {
+            onNotice("Another file operation is already running.")
+            return
+        }
+        // Refuse recursive paste before doing anything. Canonical
+        // paths: a symlinked destination inside the source (or a
+        // symlinked source) is caught too, not just literal paths.
         val blocked = clip.files.firstOrNull {
-            !FileManagerLogic.canPasteInto(it, currentDir)
+            !FmSafety.canPasteInto(it, currentDir)
         }
         if (blocked != null) {
             onNotice(
@@ -330,12 +394,18 @@ fun FileManagerScreen(
             )
             return
         }
-        if (clip.cut && clip.files.all { it.parentFile?.absolutePath == currentDir.absolutePath }) {
+        if (clip.cut && clip.files.all {
+                it.parentFile?.absolutePath == currentDir.absolutePath
+            }
+        ) {
             onNotice("Those items are already in this folder.")
             setClipboard(null)
             return
         }
-        val conflicts = clip.files.filter { File(currentDir, it.name).exists() }
+        // Broken symlinks count as existing conflicts.
+        val conflicts = clip.files.filter {
+            FmSafety.lexists(File(currentDir, it.name))
+        }
         if (conflicts.isEmpty()) {
             startPaste(ConflictPolicy.KEEP_BOTH)
         } else {
@@ -345,13 +415,36 @@ fun FileManagerScreen(
 
     fun startDelete(targets: List<File>) {
         deleteTargets = null
-        progress = FmProgress("Deleting…", "", 0, 0, 0, targets.size)
-        progressJob = scope.launch {
+        if (progress != null ||
+            !onTryStartOperation("Deleting…", targets.size)
+        ) {
+            onNotice(
+                "Another file operation is already running. " +
+                    "Wait for it or cancel it first.",
+            )
+            return
+        }
+        publishProgress(FmProgress("Deleting…", "", 0, 0, 0, targets.size))
+        lateinit var job: Job
+        job = scope.launch {
             try {
                 val result = withContext(Dispatchers.IO) {
-                    performDelete(targets) { p -> progress = p }
+                    performDelete(targets) { p -> publishProgress(p) }
                 }
-                selection = selection.filter { File(it).exists() }
+                // Drop deleted paths (and anything under them) from
+                // selection and clipboard so stale paths never act.
+                val gone = targets.map { it.absolutePath }
+                fun isGone(path: String) = gone.any {
+                    path == it || path.startsWith("$it/")
+                }
+                selection = selection.filterNot { isGone(it) }
+                clipboard()?.let { clip ->
+                    val kept = clip.files.filterNot { isGone(it.absolutePath) }
+                    setClipboard(
+                        if (kept.isEmpty()) null
+                        else FmClipboard(kept, clip.cut),
+                    )
+                }
                 onNotice(
                     buildString {
                         append("Deleted ${result.deleted} item(s).")
@@ -365,21 +458,56 @@ fun FileManagerScreen(
             } catch (e: Exception) {
                 onNotice("Delete failed: ${e.message ?: "unknown error"}")
             } finally {
-                progress = null
+                publishProgress(null)
                 progressJob = null
+                onFinishOperation(job)
                 refresh()
             }
         }
+        progressJob = job
+        onRegisterOperationJob(job)
     }
 
+    val legacyPermission = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions(),
+    ) { hasAccess = hasAllFilesAccess(context) }
+
     if (!hasAccess) {
+        // Back from the permission pane returns to Gallery instead
+        // of leaving the app.
+        BackHandler { onExit() }
         AllFilesAccessPane(
-            onOpenSettings = { openAllFilesSettings(context, onNotice) },
+            legacy = Build.VERSION.SDK_INT < Build.VERSION_CODES.R,
+            onOpenSettings = {
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+                    // Pre-Android 11 there is no All-files-access
+                    // toggle; the runtime storage permission governs.
+                    legacyPermission.launch(
+                        arrayOf(
+                            Manifest.permission.READ_EXTERNAL_STORAGE,
+                            Manifest.permission.WRITE_EXTERNAL_STORAGE,
+                        ),
+                    )
+                } else {
+                    openAllFilesSettings(context, onNotice)
+                }
+            },
+            onBack = onExit,
         )
         return
     }
 
     val listState = rememberLazyListState()
+    // Folder navigation starts at the top, not wherever the previous
+    // folder was scrolled to.
+    LaunchedEffect(currentDirPath) {
+        listState.scrollToItem(0)
+    }
+    val breadcrumbScroll = rememberScrollState()
+    LaunchedEffect(currentDirPath) {
+        // Keep the deepest crumb visible on long paths.
+        breadcrumbScroll.animateScrollTo(breadcrumbScroll.maxValue)
+    }
     var headerExpanded by remember { mutableStateOf(true) }
     LaunchedEffect(listState.firstVisibleItemIndex) {
         val index = listState.firstVisibleItemIndex
@@ -403,7 +531,7 @@ fun FileManagerScreen(
             Row(
                 modifier = Modifier
                     .weight(1f)
-                    .horizontalScroll(rememberScrollState()),
+                    .horizontalScroll(breadcrumbScroll),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 val crumbs = remember(currentDir, root) {
@@ -520,7 +648,7 @@ fun FileManagerScreen(
                 clipboard()?.let { clip ->
                     Button(
                         onClick = { requestPaste() },
-                        enabled = loadError == null,
+                        enabled = loadError == null && progress == null,
                         contentPadding = androidx.compose.foundation.layout
                             .PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                     ) {
@@ -661,8 +789,10 @@ fun FileManagerScreen(
                     !FileManagerLogic.isValidName(name) ->
                         "That name is not allowed."
                     name.trim() != target.name &&
-                        !name.trim().equals(target.name, ignoreCase = true) &&
-                        File(target.parentFile, name.trim()).exists() ->
+                        entries.any {
+                            it.path != target.absolutePath &&
+                                it.name.equals(name.trim(), ignoreCase = true)
+                        } ->
                         "Something with that name already exists here."
                     else -> null
                 }
@@ -685,6 +815,19 @@ fun FileManagerScreen(
                             target.renameTo(dest)
                         }
                     }
+                    if (ok) {
+                        // Keep selection/clipboard pointing at the
+                        // renamed path (and children of a folder).
+                        fun remap(path: String): String = when {
+                            path == target.absolutePath -> dest.absolutePath
+                            path.startsWith(target.absolutePath + "/") ->
+                                dest.absolutePath +
+                                    path.removePrefix(target.absolutePath)
+                            else -> path
+                        }
+                        selection = selection.map { remap(it) }
+                        clipboardPaths = clipboardPaths.map { remap(it) }
+                    }
                     onNotice(
                         if (ok) "Renamed to \"${dest.name}\"."
                         else "Rename failed. The file may be in use or protected.",
@@ -705,8 +848,10 @@ fun FileManagerScreen(
                 when {
                     !FileManagerLogic.isValidName(name) ->
                         "That name is not allowed."
-                    File(currentDir, name.trim()).exists() ->
-                        "Something with that name already exists here."
+                    entries.any {
+                        it.name.equals(name.trim(), ignoreCase = true)
+                    } || FmSafety.lexists(File(currentDir, name.trim())) ->
+                        "A file or folder with that name already exists here."
                     else -> null
                 }
             },
@@ -849,7 +994,10 @@ fun FileManagerScreen(
             },
             confirmButton = {},
             dismissButton = {
-                TextButton(onClick = { progressJob?.cancel() }) {
+                TextButton(onClick = {
+                    progressJob?.cancel()
+                    onCancelOperation()
+                }) {
                     Text("Cancel")
                 }
             },
@@ -862,7 +1010,11 @@ fun FileManagerScreen(
 // ---------------------------------------------------------------------
 
 @Composable
-private fun AllFilesAccessPane(onOpenSettings: () -> Unit) {
+private fun AllFilesAccessPane(
+    legacy: Boolean = false,
+    onOpenSettings: () -> Unit,
+    onBack: () -> Unit = {},
+) {
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -870,25 +1022,37 @@ private fun AllFilesAccessPane(onOpenSettings: () -> Unit) {
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         Text(
-            "File manager needs All files access",
+            "File manager needs storage access",
             style = MaterialTheme.typography.titleMedium,
         )
         Text(
-            "To browse the phone's folders, copy and move files, and " +
-                "upload whole folders to TeleVault, Android needs you to " +
-                "allow \"All files access\" for TeleVault in Settings.",
+            if (legacy) {
+                "This Android version has no \"All files access\" " +
+                    "setting. To browse the phone's folders, copy and " +
+                    "move files, and upload whole folders to " +
+                    "TeleVault, allow the storage permission instead."
+            } else {
+                "To browse the phone's folders, copy and move files, and " +
+                    "upload whole folders to TeleVault, Android needs you to " +
+                    "allow \"All files access\" for TeleVault in Settings."
+            },
         )
         Text(
             "TeleVault only reads or changes files you pick here. " +
                 "Nothing is uploaded until you tap Upload.",
             style = MaterialTheme.typography.bodySmall,
         )
-        Button(onClick = onOpenSettings) { Text("Open settings") }
-        Text(
-            "After allowing it, come back — this screen continues " +
-                "automatically.",
-            style = MaterialTheme.typography.bodySmall,
-        )
+        Button(onClick = onOpenSettings) {
+            Text(if (legacy) "Allow storage permission" else "Open settings")
+        }
+        OutlinedButton(onClick = onBack) { Text("Back to Gallery") }
+        if (!legacy) {
+            Text(
+                "After allowing it, come back — this screen continues " +
+                    "automatically.",
+                style = MaterialTheme.typography.bodySmall,
+            )
+        }
     }
 }
 
@@ -948,7 +1112,11 @@ private fun EntryRow(
                 value = if (entry.isDirectory) {
                     null
                 } else {
-                    withContext(Dispatchers.IO) { fmThumbnail(entry) }
+                    // Cap parallel decodes: a folder full of videos
+                    // must not spawn dozens of retrievers at once.
+                    fmThumbSemaphore.withPermit {
+                        withContext(Dispatchers.IO) { fmThumbnail(entry) }
+                    }
                 }
             }
             if (thumb != null) {
@@ -1142,7 +1310,33 @@ private fun PropertiesDialog(target: File, onDismiss: () -> Unit) {
 // Thumbnails (images + video frames, sampled, small LRU cache)
 // ---------------------------------------------------------------------
 
-private val fmThumbCache = LruCache<String, Bitmap>(64)
+// Byte-sized cache (KB units), ~1/16 of the heap capped at 12 MB:
+// a count-based cache of full-size video frames could hold hundreds
+// of MB and OOM the app.
+private val fmThumbCache: LruCache<String, Bitmap> = object :
+    LruCache<String, Bitmap>(
+        ((Runtime.getRuntime().maxMemory() / 1024 / 16)
+            .coerceIn(2_048L, 12_288L)).toInt(),
+    ) {
+    override fun sizeOf(key: String, value: Bitmap): Int =
+        (value.byteCount / 1024).coerceAtLeast(1)
+}
+
+private val fmThumbSemaphore = Semaphore(2)
+
+private fun scaleDown(bitmap: Bitmap, maxPx: Int): Bitmap {
+    val largest = maxOf(bitmap.width, bitmap.height)
+    if (largest <= maxPx) return bitmap
+    val ratio = maxPx.toFloat() / largest
+    val scaled = Bitmap.createScaledBitmap(
+        bitmap,
+        (bitmap.width * ratio).toInt().coerceAtLeast(1),
+        (bitmap.height * ratio).toInt().coerceAtLeast(1),
+        true,
+    )
+    if (scaled !== bitmap) bitmap.recycle()
+    return scaled
+}
 
 private fun fmThumbnail(entry: FileManagerLogic.Entry): Bitmap? {
     val ext = FileManagerLogic.extensionOf(entry.name).lowercase()
@@ -1151,34 +1345,55 @@ private fun fmThumbnail(entry: FileManagerLogic.Entry): Bitmap? {
     )
     val isVideo = ext in setOf("mp4", "mkv", "webm", "mov", "3gp", "avi")
     if (!isImage && !isVideo) return null
+    if (FmSafety.isSymlink(File(entry.path)) && !File(entry.path).exists()) {
+        return null
+    }
     val key = "${entry.path}|${entry.lastModifiedMillis}|${entry.sizeBytes}"
     fmThumbCache.get(key)?.let { return it }
-    val bitmap = runCatching {
+    val bitmap = try {
         if (isImage) {
             val bounds = BitmapFactory.Options()
                 .apply { inJustDecodeBounds = true }
             BitmapFactory.decodeFile(entry.path, bounds)
-            if (bounds.outWidth <= 0) return@runCatching null
-            var sample = 1
-            while (bounds.outWidth / sample > 160 ||
-                bounds.outHeight / sample > 160
-            ) {
-                sample *= 2
+            if (bounds.outWidth <= 0) {
+                null
+            } else {
+                var sample = 1
+                while (bounds.outWidth / sample > 160 ||
+                    bounds.outHeight / sample > 160
+                ) {
+                    sample *= 2
+                }
+                BitmapFactory.decodeFile(
+                    entry.path,
+                    BitmapFactory.Options().apply { inSampleSize = sample },
+                )?.let { scaleDown(it, 160) }
             }
-            BitmapFactory.decodeFile(
-                entry.path,
-                BitmapFactory.Options().apply { inSampleSize = sample },
-            )
         } else {
             val retriever = MediaMetadataRetriever()
             try {
                 retriever.setDataSource(entry.path)
-                retriever.getFrameAtTime(0)
+                // Scaled frame directly (API 27+): never decode a
+                // full 4K frame just for a 52dp cell.
+                val frame = if (Build.VERSION.SDK_INT >= 27) {
+                    retriever.getScaledFrameAtTime(
+                        0, MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                        160, 160,
+                    )
+                } else {
+                    retriever.getFrameAtTime(0)
+                }
+                frame?.let { scaleDown(it, 160) }
             } finally {
                 retriever.release()
             }
         }
-    }.getOrNull() ?: return null
+    } catch (e: OutOfMemoryError) {
+        fmThumbCache.evictAll()
+        null
+    } catch (e: Exception) {
+        null
+    } ?: return null
     fmThumbCache.put(key, bitmap)
     return bitmap
 }
@@ -1225,13 +1440,19 @@ private fun breadcrumb(root: File, current: File): List<File> {
 private fun formatDate(millis: Long): String =
     SimpleDateFormat("d MMM yyyy, h:mm a", Locale.US).format(Date(millis))
 
-private fun hasAllFilesAccess(): Boolean =
+private fun hasAllFilesAccess(context: Context): Boolean =
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
         Environment.isExternalStorageManager()
     } else {
-        // Pre-Android 11 there is no All-files-access toggle; legacy
-        // storage permissions govern access instead.
-        true
+        // Pre-Android 11 there is no All-files-access toggle; the
+        // runtime storage permissions govern access instead. Report
+        // honestly instead of pretending access is granted.
+        ContextCompat.checkSelfPermission(
+            context, Manifest.permission.READ_EXTERNAL_STORAGE,
+        ) == PackageManager.PERMISSION_GRANTED &&
+            ContextCompat.checkSelfPermission(
+                context, Manifest.permission.WRITE_EXTERNAL_STORAGE,
+            ) == PackageManager.PERMISSION_GRANTED
     }
 
 private fun openAllFilesSettings(context: Context, onNotice: (String) -> Unit) {
@@ -1320,23 +1541,25 @@ private class Counters {
     var lastReportMillis = 0L
 }
 
-private fun isSymlink(file: File): Boolean = runCatching {
-    Files.isSymbolicLink(file.toPath())
-}.getOrDefault(false)
+private fun isSymlink(file: File): Boolean = FmSafety.isSymlink(file)
 
-private fun scanStats(root: File): FmStats {
+private suspend fun scanStats(root: File): FmStats {
     var bytes = 0L
     var files = 0
     var folders = 0
-    // Iterative (no stack overflow on deep nesting) and never
-    // follows a symlinked folder into its target.
+    // Iterative (no stack overflow on deep nesting), never follows a
+    // symlinked folder, each canonical directory visited once, and
+    // cancellable so Properties/delete scans stop with the operation.
+    val visited = HashSet<String>()
     val stack = ArrayDeque<Pair<File, Int>>()
     stack.addLast(root to 0)
     var guard = 0
     while (stack.isNotEmpty() && guard++ < 200_000) {
+        if (guard % 512 == 0) currentCoroutineContext().ensureActive()
         val (file, depth) = stack.removeLast()
         if (depth > 64) continue
         if (file.isDirectory && !isSymlink(file)) {
+            if (!visited.add(FmSafety.canonical(file).path)) continue
             if (file != root) folders++
             file.listFiles()?.forEach { stack.addLast(it to depth + 1) }
         } else {
@@ -1357,6 +1580,7 @@ private suspend fun performPaste(
     val counters = Counters()
     // Pre-scan so the progress bar is honest from the start.
     for (source in sources) {
+        currentCoroutineContext().ensureActive()
         val stats = scanStats(source)
         counters.totalBytes += stats.totalBytes
         counters.totalCount += stats.fileCount
@@ -1390,14 +1614,23 @@ private suspend fun performPaste(
     var failed = 0
     for (source in sources) {
         currentCoroutineContext().ensureActive()
-        if (!source.exists()) {
+        // Broken symlinks are real entries: they can be moved/copied
+        // (as links) and deleted, even though exists() is false.
+        if (!FmSafety.lexists(source)) {
+            failed++
+            continue
+        }
+        // Canonical guard re-checked here (not only in the UI): a
+        // destination inside the source, through symlinks included,
+        // would nest copies forever.
+        if (!FmSafety.canPasteInto(source, destDir)) {
             failed++
             continue
         }
         // Same-volume move fast path: instant rename, no byte copying.
+        // A broken symlink at the destination counts as occupied.
         val directDest = File(destDir, source.name)
-        if (cut && !directDest.exists() &&
-            FileManagerLogic.canPasteInto(source, destDir) &&
+        if (cut && !FmSafety.lexists(directDest) &&
             source.renameTo(directDest)
         ) {
             val stats = scanStats(directDest)
@@ -1409,6 +1642,7 @@ private suspend fun performPaste(
         }
         val outcome = copyItem(
             source, destDir, policy, counters, ::report,
+            depth = 0, ancestry = HashSet(),
         )
         when (outcome) {
             CopyOutcome.COPIED -> {
@@ -1429,9 +1663,13 @@ private suspend fun performPaste(
 private enum class CopyOutcome { COPIED, SKIPPED, FAILED }
 
 /**
- * Copies [source] into [destDir] honouring [policy]. A file is never
- * overwritten with itself: when destination and source are the same
- * file, KEEP_BOTH makes a unique-named copy and the other policies skip.
+ * Copies [source] into [destDir] honouring [policy].
+ *
+ * Symlink rules: a symlinked source is recreated as a link (never
+ * followed into its target, so cycles cannot nest); a symlinked
+ * destination is replaced as a link on overwrite (never written
+ * through to its target). Depth and canonical-ancestry guards stop
+ * pathological nesting even without symlinks.
  */
 private suspend fun copyItem(
     source: File,
@@ -1439,92 +1677,116 @@ private suspend fun copyItem(
     policy: ConflictPolicy,
     counters: Counters,
     report: (String, Boolean) -> Unit,
+    depth: Int,
+    ancestry: MutableSet<String>,
 ): CopyOutcome {
     currentCoroutineContext().ensureActive()
+    if (depth > 64) return CopyOutcome.FAILED
     var dest = File(destDir, source.name)
-    val sameFile = try {
-        dest.canonicalPath == source.canonicalPath
-    } catch (e: IOException) {
-        dest.absolutePath == source.absolutePath
+    val destExists = FmSafety.lexists(dest)
+    val destIsSymlink = isSymlink(dest)
+
+    suspend fun countSkipped(): CopyOutcome {
+        val stats = scanStats(source)
+        counters.doneBytes += stats.totalBytes
+        counters.doneCount += stats.fileCount
+        return CopyOutcome.SKIPPED
     }
-    if (sameFile) {
-        if (policy != ConflictPolicy.KEEP_BOTH) {
-            // Count its bytes as done so the bar still completes.
-            val stats = scanStats(source)
-            counters.doneBytes += stats.totalBytes
-            counters.doneCount += stats.fileCount
-            return CopyOutcome.SKIPPED
-        }
-        dest = File(destDir, uniqueDestName(destDir, source.name))
-    } else if (dest.exists()) {
-        when (policy) {
-            ConflictPolicy.SKIP -> {
-                val stats = scanStats(source)
-                counters.doneBytes += stats.totalBytes
-                counters.doneCount += stats.fileCount
-                return CopyOutcome.SKIPPED
-            }
-            ConflictPolicy.KEEP_BOTH ->
+
+    // Resolve the conflict policy first, before touching anything.
+    if (destExists) {
+        val sameFile = !destIsSymlink &&
+            FmSafety.canonical(dest).path == FmSafety.canonical(source).path
+        when {
+            sameFile && policy != ConflictPolicy.KEEP_BOTH ->
+                return countSkipped()
+            sameFile ->
                 dest = File(destDir, uniqueDestName(destDir, source.name))
-            ConflictPolicy.OVERWRITE -> {
-                if (source.isDirectory && dest.isDirectory &&
-                    !isSymlink(dest)
+            policy == ConflictPolicy.SKIP -> return countSkipped()
+            policy == ConflictPolicy.KEEP_BOTH ->
+                dest = File(destDir, uniqueDestName(destDir, source.name))
+            policy == ConflictPolicy.OVERWRITE -> {
+                if (!isSymlink(source) && source.isDirectory &&
+                    dest.isDirectory && !destIsSymlink
                 ) {
-                    // Merge: children are copied into the existing folder.
-                    return copyChildren(source, dest, policy, counters, report)
-                }
-                if (source.isDirectory && dest.isFile) {
-                    // Folder over a file: build in a temp folder and
-                    // swap only on success, so a failed/cancelled
-                    // copy keeps the old file and never reports an
-                    // empty folder as copied.
-                    val tempDir = File(
-                        destDir, ".tvtmp-${UUID.randomUUID()}",
-                    )
-                    if (!tempDir.mkdirs()) return CopyOutcome.FAILED
-                    val outcome = try {
-                        copyChildren(source, tempDir, policy, counters, report)
-                    } catch (e: CancellationException) {
-                        deleteRecursively(tempDir)
-                        throw e
-                    }
-                    if (outcome != CopyOutcome.COPIED) {
-                        deleteRecursively(tempDir)
-                        return outcome
-                    }
-                    if (!dest.delete() || !tempDir.renameTo(dest)) {
-                        deleteRecursively(tempDir)
+                    // Merge real folder into real folder. The merge
+                    // destination must not be inside the source
+                    // (other than the source itself, handled above
+                    // as sameFile / per-child).
+                    if (FmSafety.isSameOrInside(dest, source) &&
+                        FmSafety.canonical(dest).path !=
+                        FmSafety.canonical(source).path
+                    ) {
                         return CopyOutcome.FAILED
                     }
-                    dest.setLastModified(source.lastModified())
-                    return CopyOutcome.COPIED
+                    return copyChildren(
+                        source, dest, policy, counters, report,
+                        depth, ancestry,
+                    )
                 }
-                if (dest.isDirectory) {
-                    // File over a folder: copyFile writes a temp file
-                    // first; the folder is removed only after the
-                    // copy succeeds (see copyFile swap).
-                    return if (copyFile(source, dest, counters, report)) {
-                        CopyOutcome.COPIED
-                    } else {
-                        CopyOutcome.FAILED
-                    }
-                }
-                // File-over-file: copyFile replaces atomically.
+                // Every other overwrite (file over file/folder/link,
+                // folder over file/link) goes through a temp + swap
+                // below; the old destination survives until the new
+                // content is complete.
             }
         }
     }
 
-    if (source.isDirectory && isSymlink(source)) {
-        // Never recurse through a linked folder (target/cycle risk).
-        return CopyOutcome.FAILED
-    }
-    if (source.isDirectory) {
-        if (!dest.exists() && !dest.mkdirs()) return CopyOutcome.FAILED
-        val outcome = copyChildren(source, dest, policy, counters, report)
-        if (outcome == CopyOutcome.COPIED) {
-            dest.setLastModified(source.lastModified())
+    if (isSymlink(source)) {
+        return if (copySymlink(source, dest, counters, report)) {
+            CopyOutcome.COPIED
+        } else {
+            CopyOutcome.FAILED
         }
-        return outcome
+    }
+
+    if (source.isDirectory) {
+        // Canonical ancestry guard: never descend into a directory
+        // already on the copy stack.
+        val canonicalSource = FmSafety.canonical(source).path
+        if (!ancestry.add(canonicalSource)) return CopyOutcome.FAILED
+        try {
+            if (FmSafety.lexists(dest) &&
+                (!dest.isDirectory || isSymlink(dest))
+            ) {
+                // Folder over a file/link: build in a temp folder and
+                // swap only on success. A symlinked folder destination
+                // is replaced as a link, never merged through.
+                val tempDir = File(destDir, ".tvtmp-${UUID.randomUUID()}")
+                if (!tempDir.mkdirs()) return CopyOutcome.FAILED
+                val outcome = try {
+                    copyChildren(
+                        source, tempDir, policy, counters, report,
+                        depth, ancestry,
+                    )
+                } catch (e: CancellationException) {
+                    deleteRecursively(tempDir)
+                    throw e
+                }
+                if (outcome != CopyOutcome.COPIED) {
+                    deleteRecursively(tempDir)
+                    return outcome
+                }
+                if (!swapIntoPlace(tempDir, dest)) {
+                    deleteRecursively(tempDir)
+                    return CopyOutcome.FAILED
+                }
+                dest.setLastModified(source.lastModified())
+                return CopyOutcome.COPIED
+            }
+            if (!FmSafety.lexists(dest) && !dest.mkdirs()) {
+                return CopyOutcome.FAILED
+            }
+            val outcome = copyChildren(
+                source, dest, policy, counters, report, depth, ancestry,
+            )
+            if (outcome == CopyOutcome.COPIED) {
+                dest.setLastModified(source.lastModified())
+            }
+            return outcome
+        } finally {
+            ancestry.remove(canonicalSource)
+        }
     }
     return if (copyFile(source, dest, counters, report)) {
         CopyOutcome.COPIED
@@ -1539,11 +1801,19 @@ private suspend fun copyChildren(
     policy: ConflictPolicy,
     counters: Counters,
     report: (String, Boolean) -> Unit,
+    depth: Int,
+    ancestry: MutableSet<String>,
 ): CopyOutcome {
     val children = sourceDir.listFiles() ?: return CopyOutcome.FAILED
     var anyFailed = false
     for (child in children) {
-        when (copyItem(child, destDir, policy, counters, report)) {
+        currentCoroutineContext().ensureActive()
+        when (
+            copyItem(
+                child, destDir, policy, counters, report,
+                depth + 1, ancestry,
+            )
+        ) {
             CopyOutcome.COPIED -> Unit
             CopyOutcome.SKIPPED -> Unit
             CopyOutcome.FAILED -> anyFailed = true
@@ -1554,6 +1824,62 @@ private suspend fun copyChildren(
     return if (anyFailed) CopyOutcome.FAILED else CopyOutcome.COPIED
 }
 
+/** Recreates [source] link at [dest], replacing a destination link/file. */
+private suspend fun copySymlink(
+    source: File,
+    dest: File,
+    counters: Counters,
+    report: (String, Boolean) -> Unit,
+): Boolean {
+    report(source.name, true)
+    val target = runCatching {
+        Files.readSymbolicLink(source.toPath())
+    }.getOrNull() ?: return false
+    // Create the new link under a temp name, then swap: an existing
+    // destination is only displaced once the link exists.
+    val temp = File(dest.parentFile, ".${dest.name}.tvtmp-${UUID.randomUUID()}")
+    return try {
+        Files.createSymbolicLink(temp.toPath(), target)
+        if (!swapIntoPlace(temp, dest)) {
+            temp.delete()
+            return false
+        }
+        counters.doneCount++
+        report(source.name, true)
+        true
+    } catch (e: CancellationException) {
+        temp.delete()
+        throw e
+    } catch (e: Exception) {
+        temp.delete()
+        false
+    }
+}
+
+/**
+ * Moves [temp] onto [dest] without a window where the old content is
+ * gone but the new content is not in place: the old destination is
+ * renamed to a backup first, the temp renamed in, and only then is
+ * the backup deleted. If the temp rename fails, the backup is
+ * renamed back (rollback).
+ */
+private suspend fun swapIntoPlace(temp: File, dest: File): Boolean {
+    if (!FmSafety.lexists(dest)) {
+        return temp.renameTo(dest)
+    }
+    val backup = File(
+        dest.parentFile, ".${dest.name}.tvbak-${UUID.randomUUID()}",
+    )
+    if (!dest.renameTo(backup)) return false
+    if (!temp.renameTo(dest)) {
+        // Roll back: restore the original destination.
+        backup.renameTo(dest)
+        return false
+    }
+    deleteRecursively(backup)
+    return true
+}
+
 private suspend fun copyFile(
     source: File,
     dest: File,
@@ -1562,7 +1888,9 @@ private suspend fun copyFile(
 ): Boolean {
     report(source.name, true)
     // Write to a temp sibling and swap at the end: cancel/failure
-    // never truncates or deletes a pre-existing destination file.
+    // never truncates or deletes a pre-existing destination, and a
+    // symlinked destination is replaced as a link, never written
+    // through to its target.
     val temp = File(dest.parentFile, ".${dest.name}.tvtmp-${UUID.randomUUID()}")
     return try {
         FileInputStream(source).use { input ->
@@ -1579,16 +1907,7 @@ private suspend fun copyFile(
             }
         }
         temp.setLastModified(source.lastModified())
-        if (dest.isDirectory && !isSymlink(dest)) {
-            if (!deleteRecursively(dest)) {
-                temp.delete()
-                return false
-            }
-        } else if (dest.exists() && !dest.delete()) {
-            temp.delete()
-            return false
-        }
-        if (!temp.renameTo(dest)) {
+        if (!swapIntoPlace(temp, dest)) {
             temp.delete()
             return false
         }
@@ -1605,8 +1924,8 @@ private suspend fun copyFile(
 }
 
 private fun uniqueDestName(destDir: File, name: String): String {
-    val existing = destDir.list()?.toSet() ?: emptySet()
-    return FileManagerLogic.uniqueName(existing, name)
+    val existing = destDir.list()?.toList() ?: emptyList()
+    return FmSafety.uniqueName(existing, name)
 }
 
 private suspend fun performDelete(
@@ -1633,17 +1952,19 @@ private suspend fun performDelete(
 }
 
 /**
- * Iterative delete; returns false if anything survived. A symlinked
- * folder deletes only the link, never the target's contents.
+ * Iterative, cancellable delete; returns false if anything survived.
+ * A symlinked folder deletes only the link, never the target's
+ * contents. Broken symlinks delete as links.
  */
-private fun deleteRecursively(file: File): Boolean {
-    if (!file.exists() && !isSymlink(file)) return true
+private suspend fun deleteRecursively(file: File): Boolean {
+    if (!FmSafety.lexists(file)) return true
     if (!file.isDirectory || isSymlink(file)) return file.delete()
     val stack = ArrayDeque<File>()
     val order = ArrayList<File>()
     stack.addLast(file)
     var guard = 0
     while (stack.isNotEmpty() && guard++ < 500_000) {
+        if (guard % 512 == 0) currentCoroutineContext().ensureActive()
         val current = stack.removeLast()
         order += current
         if (current.isDirectory && !isSymlink(current)) {
@@ -1651,8 +1972,9 @@ private fun deleteRecursively(file: File): Boolean {
         }
     }
     var ok = true
-    for (item in order.asReversed()) {
-        if (item.exists() && !item.delete()) ok = false
+    for ((index, item) in order.asReversed().withIndex()) {
+        if (index % 512 == 0) currentCoroutineContext().ensureActive()
+        if (FmSafety.lexists(item) && !item.delete()) ok = false
     }
-    return ok && !file.exists()
+    return ok && !FmSafety.lexists(file)
 }

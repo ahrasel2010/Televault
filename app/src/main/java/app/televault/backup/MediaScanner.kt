@@ -46,10 +46,27 @@ data class ScannedMedia(
  */
 object MediaScanner {
 
-    fun scan(context: Context, includeSmallPhotos: Boolean = false): List<ScannedMedia> {
+    /**
+     * Scan outcome. [complete] is false when any MediaStore query
+     * failed: callers must not treat missing items as deleted
+     * (ghost-row cleanup on a failed scan deleted the whole queue).
+     */
+    data class ScanResult(val items: List<ScannedMedia>, val complete: Boolean)
+
+    fun scan(context: Context, includeSmallPhotos: Boolean = false): List<ScannedMedia> =
+        scanResult(context, includeSmallPhotos).items
+
+    fun scanResult(
+        context: Context,
+        includeSmallPhotos: Boolean = false,
+    ): ScanResult {
         val all = ArrayList<ScannedMedia>()
-        all += scanKind(context, MediaKind.Photo)
-        all += scanKind(context, MediaKind.Video)
+        var complete = true
+        for (kind in listOf(MediaKind.Photo, MediaKind.Video)) {
+            val (items, kindComplete) = scanKind(context, kind)
+            all += items
+            if (!kindComplete) complete = false
+        }
         val out = all.filter {
             BackupLogic.shouldBackUp(
                 relativePath = it.relativePath,
@@ -63,9 +80,10 @@ object MediaScanner {
         Diagnostics.log(
             "backup",
             "MediaStore scan: ${out.size} photo(s)/video(s)" +
-                if (skipped > 0) " ($skipped junk/tiny item(s) skipped)" else "",
+                (if (skipped > 0) " ($skipped junk/tiny item(s) skipped)" else "") +
+                if (complete) "" else " (INCOMPLETE: a query failed)",
         )
-        return out
+        return ScanResult(out, complete)
     }
 
     /**
@@ -135,7 +153,10 @@ object MediaScanner {
         else -> MediaStore.Images.Media.EXTERNAL_CONTENT_URI
     }
 
-    private fun scanKind(context: Context, kind: MediaKind): List<ScannedMedia> {
+    private fun scanKind(
+        context: Context,
+        kind: MediaKind,
+    ): Pair<List<ScannedMedia>, Boolean> {
         // Column names are identical strings for Images/Video; use the
         // shared MediaColumns constants via Images (they match Video's).
         val projection = mutableListOf(
@@ -167,14 +188,18 @@ object MediaScanner {
 
         val collection = collectionUri(kind)
         val results = ArrayList<ScannedMedia>()
+        var complete = true
         try {
-            context.contentResolver.query(
+            val cursor = context.contentResolver.query(
                 collection,
                 projection.toTypedArray(),
                 selectionParts.joinToString(" AND "),
                 null,
                 "${MediaStore.Images.Media.DATE_TAKEN} ASC",
-            )?.use { cursor ->
+            )
+            if (cursor == null) {
+                complete = false
+            } else cursor.use { cursor ->
                 val idIdx = cursor.getColumnIndexOrThrow(MediaStore.Images.Media._ID)
                 val nameIdx = cursor.getColumnIndex(MediaStore.Images.Media.DISPLAY_NAME)
                 val mimeIdx = cursor.getColumnIndex(MediaStore.Images.Media.MIME_TYPE)
@@ -243,12 +268,15 @@ object MediaScanner {
                 }
             }
         } catch (e: SecurityException) {
-            // Permission revoked between check and query: treat as no access.
+            // Permission revoked between check and query: incomplete,
+            // not "everything was deleted".
+            complete = false
             Diagnostics.log("backup", "MediaStore scan denied (${kind.name}): ${e.message}")
         } catch (e: Exception) {
+            complete = false
             Diagnostics.log("backup", "MediaStore scan failed (${kind.name}): ${e.message}")
         }
-        return results
+        return results to complete
     }
 
     fun bucketNameFrom(bucketDisplayName: String?, relativePath: String?): String =

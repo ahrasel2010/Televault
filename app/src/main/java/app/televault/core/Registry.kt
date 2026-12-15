@@ -97,6 +97,85 @@ object Registry {
         return folders
     }
 
+    /**
+     * What a registry sync may do, decided purely so it is testable:
+     * [foldersToUpsert] into the local index, [localChatIdsToDelete]
+     * from it, and whether the registry itself must be rewritten
+     * (it still lists a deleted/dead folder, or misses a local one).
+     */
+    data class ReconcileResult(
+        val foldersToUpsert: List<FolderInfo>,
+        val localChatIdsToDelete: List<Long>,
+        val registryNeedsRewrite: Boolean,
+    )
+
+    /**
+     * Reconciles the local folder list with the Registry without
+     * resurrecting deleted folders: registry entries whose chatId is
+     * [tombstonedChatIds] (deleted on this device, registry rewrite
+     * may have failed) or [deadChatIds] (channel no longer exists in
+     * Telegram) are dropped everywhere. Local-only folders (created
+     * here, registry persist failed) are kept and flag a rewrite —
+     * deleting them would orphan a live channel. Vault/decoy entries
+     * are not folders and are ignored here.
+     */
+    fun reconcile(
+        local: List<FolderInfo>,
+        registry: List<FolderInfo>,
+        tombstonedChatIds: Set<Long>,
+        deadChatIds: Set<Long>,
+    ): ReconcileResult {
+        val excluded = tombstonedChatIds + deadChatIds
+        val registryFolders = registry.filter {
+            it.kind == FolderInfo.KIND_FOLDER && it.chatId !in excluded
+        }
+        val localFolders = local.filter {
+            it.kind == FolderInfo.KIND_FOLDER && it.chatId !in excluded
+        }
+        val toDelete = local
+            .filter { it.kind == FolderInfo.KIND_FOLDER && it.chatId in excluded }
+            .map { it.chatId }
+        val registryIds = registryFolders.map { it.chatId }.toSet()
+        val localOnly = localFolders.filter { it.chatId !in registryIds }
+        val registryStale = registry.any {
+            it.kind == FolderInfo.KIND_FOLDER && it.chatId in excluded
+        }
+        return ReconcileResult(
+            foldersToUpsert = registryFolders,
+            localChatIdsToDelete = toDelete,
+            registryNeedsRewrite = registryStale || localOnly.isNotEmpty(),
+        )
+    }
+
+    /**
+     * The folder list a Registry write must contain: local folders
+     * win (freshest names), registry folders the local index does
+     * not know are preserved (a persist before the first sync must
+     * not wipe them) unless tombstoned/dead, and vault/decoy
+     * entries are preserved even when the local vault rows are
+     * missing (fresh login, reset of local rows) — losing them
+     * would make the Vault undiscoverable on a new phone. A local
+     * vault row for a kind replaces the registry entry of that kind.
+     */
+    fun mergeForPersist(
+        localFolders: List<FolderInfo>,
+        localVaults: List<FolderInfo>,
+        existingRegistry: List<FolderInfo>,
+        tombstonedChatIds: Set<Long> = emptySet(),
+    ): List<FolderInfo> {
+        val localIds = localFolders.map { it.chatId }.toSet()
+        val preservedFolders = existingRegistry.filter {
+            it.kind == FolderInfo.KIND_FOLDER &&
+                it.chatId !in localIds &&
+                it.chatId !in tombstonedChatIds
+        }
+        val localVaultKinds = localVaults.map { it.kind }.toSet()
+        val preservedVaults = existingRegistry.filter {
+            it.kind != FolderInfo.KIND_FOLDER && it.kind !in localVaultKinds
+        }
+        return localFolders + preservedFolders + localVaults + preservedVaults
+    }
+
     private fun quote(s: String): String {
         val sb = StringBuilder("\"")
         for (c in s) {

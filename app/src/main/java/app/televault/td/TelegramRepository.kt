@@ -141,9 +141,22 @@ class TelegramRepository(
     private val _channelOpStatus = MutableStateFlow<String?>(null)
     val channelOpStatus: StateFlow<String?> = _channelOpStatus.asStateFlow()
 
-    private data class ChannelOp(val delete: Boolean, val chatId: Long, val name: String)
+    /**
+     * A pending channel create/delete, stamped with the account that
+     * asked for it. Ops must never execute against a different
+     * account after a switch: they stay persisted for their own
+     * slot and resume when that account is active again.
+     */
+    private data class ChannelOp(
+        val delete: Boolean,
+        val chatId: Long,
+        val name: String,
+        val slotId: String,
+        val userId: String,
+    )
     private val channelOpQueue = ArrayDeque<ChannelOp>()
     private var channelOpProcessing = false
+    private var channelOpJob: Job? = null
     private var lastChannelOpAtMs = 0L
 
     // Current upload bookkeeping (single transfer at a time in Phase 0).
@@ -198,7 +211,16 @@ class TelegramRepository(
         currentOnDone = null
         done?.invoke(false)
     }
-    private val uploadQueue = ArrayDeque<Triple<File, FileMeta, Long>>()
+    private data class QueuedUpload(
+        val file: File,
+        val meta: FileMeta,
+        val chatId: Long,
+        val slotId: String,
+        val accountId: String,
+    )
+    private val uploadQueue = ArrayDeque<QueuedUpload>()
+    /** Guards check-and-set of the single transfer slot. */
+    private val transferLock = Any()
     private val uploadQueueLock = Any()
     private var queueProcessing = false
     val dao get() = db.dao()
@@ -402,6 +424,21 @@ class TelegramRepository(
         }
     }
 
+    /**
+     * Stops the channel-op processor and drops its in-memory queue.
+     * Persisted ops survive (they resume for their own account);
+     * only reset deletes persisted ops, and only its own slot's.
+     */
+    private fun cancelChannelOpProcessing() {
+        channelOpJob?.cancel()
+        channelOpJob = null
+        synchronized(channelOpQueue) {
+            channelOpQueue.clear()
+            channelOpProcessing = false
+        }
+        _channelOpStatus.value = null
+    }
+
     private fun onClosed() {
         // Client is dead after Closed; a fresh one is needed for the next login.
         updatesJob?.cancel()
@@ -409,6 +446,7 @@ class TelegramRepository(
         client = null
         watchdogJob?.cancel()
         retryJob?.cancel()
+        cancelChannelOpProcessing()
         uploadGeneration++
         synchronized(uploadQueueLock) {
             uploadQueue.clear()
@@ -515,26 +553,39 @@ class TelegramRepository(
 
     /** Close client and wipe session + credentials so setup can start over. */
     fun resetEverything(onDone: () -> Unit) {
+        // Capture EVERYTHING account-scoped synchronously, before the
+        // client closes: onClosed() nulls _me, so reading
+        // accountStamp() afterwards yields the placeholder and the
+        // account's rows were never deleted. The backup settings
+        // touched must be the active slot's, not the backup
+        // target's (they differ when resetting a non-target account).
+        val slotId = _activeSlot.value
+        val accountId = accountStamp()
+        val storeToClear = secretStore
+        val isBackupTarget = AccountStore.backupTargetSlot(context) == slotId
         scope.launch {
             // Stop every piece of old-session work first: a flood
             // retry or pending channel op must never execute against
             // the next account/session.
             watchdogJob?.cancel()
             retryJob?.cancel()
+            cancelChannelOpProcessing()
             uploadGeneration++
             synchronized(uploadQueueLock) {
                 uploadQueue.clear()
                 queueProcessing = false
             }
-            synchronized(channelOpQueue) { channelOpQueue.clear() }
-            runCatching {
-                channelOpPrefs.edit().clear().commit()
-            }
-            runCatching {
-                val store = app.televault.data.BackupSettingsStore.get(context)
-                store.update { it.copy(enabled = false, paused = false) }
-                app.televault.backup.BackupScheduler.cancelAll(context)
-                app.televault.backup.BackupProgress.cancelRequested.set(true)
+            // Only this slot's persisted channel ops go; other
+            // accounts keep theirs.
+            runCatching { clearPersistedChannelOpsForSlot(slotId) }
+            if (isBackupTarget) {
+                runCatching {
+                    val store = app.televault.data.BackupSettingsStore
+                        .get(context, slotId)
+                    store.update { it.copy(enabled = false, paused = false) }
+                    app.televault.backup.BackupScheduler.cancelAll(context)
+                    app.televault.backup.BackupProgress.cancelRequested.set(true)
+                }
             }
             val c = client
             if (c != null) {
@@ -550,10 +601,8 @@ class TelegramRepository(
                 updatesJob = null
                 client = null
             }
-            // Only the active slot is wiped; other accounts keep their
-            // sessions, credentials and local rows.
-            val slotId = _activeSlot.value
-            val accountId = accountStamp()
+            // Only the captured slot is wiped; other accounts keep
+            // their sessions, credentials and local rows.
             withContext(Dispatchers.IO) {
                 File(context.filesDir, Phase3Logic.accountDirName(slotId))
                     .deleteRecursively()
@@ -567,19 +616,25 @@ class TelegramRepository(
                 File(context.cacheDir, "backup").deleteRecursively()
             }
             runCatching {
-                if (accountId != AccountLogic.PLACEHOLDER) {
-                    dao.deleteFilesForAccount(accountId)
-                    dao.deleteFoldersForAccount(accountId)
-                    dao.deleteFilePartsForAccount(accountId)
-                    dao.deleteBackupItemsForAccount(accountId)
-                    dao.deleteBackupFoldersForAccount(accountId)
-                    dao.deleteBackupPartsForAccount(accountId)
+                // Placeholder rows are pre-login rows of this slot's
+                // setup; they go too. Vault rows included: a reset
+                // must not leave wrapped keys behind.
+                for (id in setOf(accountId, AccountLogic.PLACEHOLDER)) {
+                    dao.deleteFilesForAccount(id)
+                    dao.deleteFoldersForAccount(id)
+                    dao.deleteFilePartsForAccount(id)
+                    dao.deleteBackupItemsForAccount(id)
+                    dao.deleteBackupFoldersForAccount(id)
+                    dao.deleteBackupPartsForAccount(id)
+                    dao.deleteVaultsForAccount(id)
+                    dao.deleteVaultItemsForAccount(id)
+                    dao.deleteVaultPartsForAccount(id)
                 }
                 dao.deleteAccount(slotId)
             }
             foldersLoaded = false
             foldersScanned = false
-            secretStore.clearAll()
+            storeToClear.clearAll()
             _me.value = null
             credentials = null
             _authState.value = AuthState.Starting
@@ -681,12 +736,12 @@ class TelegramRepository(
     suspend fun closeClient() {
         watchdogJob?.cancel()
         retryJob?.cancel()
+        cancelChannelOpProcessing()
         uploadGeneration++
         synchronized(uploadQueueLock) {
             uploadQueue.clear()
             queueProcessing = false
         }
-        synchronized(channelOpQueue) { channelOpQueue.clear() }
         val c = client ?: return
         runCatching { c.send(TdApi.Close()) }
         withTimeoutOrNull(5_000) { _authState.first { it == AuthState.Closed } }
@@ -785,55 +840,71 @@ class TelegramRepository(
         durationSeconds: Int = 0,
         owner: TransferOwner = TransferOwner.Manual,
     ): Boolean {
-        if (isTransferBusy()) {
-            // One transfer at a time (manual queue vs Auto Backup): never
-            // hijack the running upload's state. Caller may retry later.
-            Diagnostics.log("upload", "startUpload rejected: another transfer is active")
-            onDone?.invoke(false)
-            return false
-        }
-        if (targetChatId == 0L) {
+        // Check-and-set under one lock: two callers racing for the
+        // single transfer slot must not both pass the busy check.
+        val generation = synchronized(transferLock) {
+            if (isTransferBusy()) {
+                // One transfer at a time (manual queue vs Auto
+                // Backup): never hijack the running upload's state.
+                // onDone is NOT invoked for a busy rejection: the
+                // caller distinguishes Busy from Failed by the
+                // false return (invoking it marked backup items
+                // failed instead of busy).
+                Diagnostics.log(
+                    "upload", "startUpload rejected: another transfer is active",
+                )
+                return false
+            }
+            if (targetChatId == 0L) {
+                _transfer.value = TransferState(
+                    phase = TransferPhase.Failed,
+                    message = "Folder not ready yet.",
+                )
+                onDone?.invoke(false)
+                return false
+            }
+            if (meta.sizeBytes <= 0) {
+                _transfer.value = TransferState(
+                    phase = TransferPhase.Failed,
+                    fileName = meta.name,
+                    message = "Empty (0-byte) files cannot be uploaded.",
+                )
+                onDone?.invoke(false)
+                return false
+            }
+            uploadChatId = targetChatId
+            currentTransferOwner = owner
+            currentOnDone = onDone
+            currentCaptionOverride = captionOverride
+            currentIndexOnSent = indexOnSent
+            currentAwaited = awaited
+            currentThumbnailFile = thumbnailFile
+            currentDurationSeconds = durationSeconds
+            uploadLocalFile = localFile
+            uploadMeta = meta
+            // No stale ids from the previous transfer: pause/cancel
+            // before PreliminaryUploadFile returns must not cancel
+            // the previous file.
+            uploadFileId = 0
+            sendingMessageId = 0
+            earlySentMessage = null
+            earlySentOldId = 0
+            uploadGeneration++
+            sendTriggered = false
+            floodAttempts = 0
+            lastProgressBytes = -1
+            lastProgressAtMs = System.currentTimeMillis()
+            watchdogJob?.cancel()
+            retryJob?.cancel()
+            speedMeter.reset()
             _transfer.value = TransferState(
-                phase = TransferPhase.Failed,
-                message = "Folder not ready yet.",
-            )
-            onDone?.invoke(false)
-            return false
-        }
-        if (meta.sizeBytes <= 0) {
-            _transfer.value = TransferState(
-                phase = TransferPhase.Failed,
+                phase = TransferPhase.Uploading,
                 fileName = meta.name,
-                message = "Empty (0-byte) files cannot be uploaded.",
+                totalBytes = meta.sizeBytes,
+                message = "Uploading… keep the app open. You can pause and resume to test.",
             )
-            onDone?.invoke(false)
-            return false
+            uploadGeneration
         }
-        uploadChatId = targetChatId
-        currentTransferOwner = owner
-        currentOnDone = onDone
-        currentCaptionOverride = captionOverride
-        currentIndexOnSent = indexOnSent
-        currentAwaited = awaited
-        currentThumbnailFile = thumbnailFile
-        currentDurationSeconds = durationSeconds
-        uploadLocalFile = localFile
-        uploadMeta = meta
-        uploadGeneration++
-        sendTriggered = false
-        floodAttempts = 0
-        lastProgressBytes = -1
-        lastProgressAtMs = System.currentTimeMillis()
-        watchdogJob?.cancel()
-        retryJob?.cancel()
-        speedMeter.reset()
-        _transfer.value = TransferState(
-            phase = TransferPhase.Uploading,
-            fileName = meta.name,
-            totalBytes = meta.sizeBytes,
-            message = "Uploading… keep the app open. You can pause and resume to test.",
-        )
-        val generation = uploadGeneration
         scope.launch { preliminaryUpload(targetChatId, generation) }
         return true
     }
@@ -889,7 +960,19 @@ class TelegramRepository(
                 durationSeconds = durationSeconds,
                 owner = owner,
             )
-            if (!accepted && cont.isActive) cont.resume(UploadOutcome.Busy)
+            if (!accepted && cont.isActive) {
+                // Busy rejection leaves the running transfer's state
+                // untouched; a validation failure set Failed above.
+                cont.resume(
+                    if (_transfer.value.phase == TransferPhase.Failed &&
+                        !isTransferBusy()
+                    ) {
+                        UploadOutcome.Failed
+                    } else {
+                        UploadOutcome.Busy
+                    },
+                )
+            }
         }
     }
 
@@ -914,34 +997,66 @@ class TelegramRepository(
             delay(2_000)
         }
         return suspendCancellableCoroutine { cont ->
-            currentTransferOwner = owner
-            uploadChatId = chatId
-            uploadLocalFile = null
-            uploadMeta = meta
-            uploadFileId = tdFileId
-            currentCaptionOverride = captionOverride
-            currentIndexOnSent = indexOnSent
-            currentThumbnailFile = thumbnailFile
-            currentDurationSeconds = meta.durationSeconds
-            currentAwaited = true
-            uploadGeneration++
-            sendTriggered = true
-            floodAttempts = 0
-            val generation = uploadGeneration
-            currentOnDone = { success ->
-                if (cont.isActive) {
-                    cont.resume(
-                        if (success) UploadOutcome.Success else UploadOutcome.Failed,
+            // Recheck busy atomically with claiming the slot: the
+            // wait loop above races other callers, and claiming
+            // without rechecking hijacked their transfer (and the
+            // retry then hung waiting for a callback that belonged
+            // to someone else).
+            val generation = synchronized(transferLock) {
+                if (isTransferBusy()) {
+                    if (cont.isActive) cont.resume(UploadOutcome.Busy)
+                    return@suspendCancellableCoroutine
+                }
+                currentTransferOwner = owner
+                uploadChatId = chatId
+                uploadLocalFile = null
+                uploadMeta = meta
+                uploadFileId = tdFileId
+                sendingMessageId = 0
+                earlySentMessage = null
+                earlySentOldId = 0
+                currentCaptionOverride = captionOverride
+                currentIndexOnSent = indexOnSent
+                currentThumbnailFile = thumbnailFile
+                currentDurationSeconds = meta.durationSeconds
+                currentAwaited = true
+                uploadGeneration++
+                sendTriggered = true
+                floodAttempts = 0
+                currentOnDone = { success ->
+                    if (cont.isActive) {
+                        cont.resume(
+                            if (success) UploadOutcome.Success
+                            else UploadOutcome.Failed,
+                        )
+                    }
+                }
+                _transfer.value = TransferState(
+                    phase = TransferPhase.Sending,
+                    fileName = meta.name,
+                    totalBytes = meta.sizeBytes,
+                    doneBytes = meta.sizeBytes,
+                    message = "Already on Telegram; adding to this folder…",
+                )
+                uploadGeneration
+            }
+            cont.invokeOnCancellation {
+                // Caller gone (worker stopped): free the slot instead
+                // of leaving a Sending transfer nobody awaits.
+                if (generation == uploadGeneration) {
+                    uploadGeneration++
+                    watchdogJob?.cancel()
+                    retryJob?.cancel()
+                    currentOnDone = null
+                    currentAwaited = false
+                    sendingMessageId = 0
+                    _transfer.value = TransferState(
+                        phase = TransferPhase.Cancelled,
+                        fileName = meta.name,
+                        message = "Cancelled.",
                     )
                 }
             }
-            _transfer.value = TransferState(
-                phase = TransferPhase.Sending,
-                fileName = meta.name,
-                totalBytes = meta.sizeBytes,
-                doneBytes = meta.sizeBytes,
-                message = "Already on Telegram; adding to this folder…",
-            )
             scope.launch { sendUploadedMessage(chatId, tdFileId, meta, generation) }
         }
     }
@@ -1029,9 +1144,11 @@ class TelegramRepository(
         runCatching { scanFolder(chatId) }
             .onFailure { Diagnostics.log("upload", "post-split scan failed: ${it.message}") }
         val indexedParts = runCatching {
-            dao.fileParts(chatId, meta.sha256).map { it.partIndex }.toSet()
+            dao.fileParts(accountStamp(), chatId, meta.sha256)
+                .filter { it.totalParts == plan.size }
+                .map { it.partIndex }.toSet()
         }.getOrDefault(emptySet())
-        return if (indexedParts.size >= plan.size) {
+        return if (SplitLogic.isExactPartSet(indexedParts, plan.size)) {
             UploadOutcome.Success
         } else {
             Diagnostics.log(
@@ -1048,9 +1165,11 @@ class TelegramRepository(
         plan: SplitLogic.PartPlan,
         dest: File,
     ): Pair<File, String>? {
-        if (dest.exists() && dest.length() == plan.length) {
-            return dest to Hashing.sha256Hex(dest)
-        }
+        // Never reuse a cached part file on size alone: same-size
+        // stale/corrupt bytes would upload under a caption hash
+        // computed from the cache itself. Recreate from the source
+        // (hashing as we go) so the part always matches the original.
+        if (dest.exists()) dest.delete()
         return try {
             dest.parentFile?.mkdirs()
             val digest = java.security.MessageDigest.getInstance("SHA-256")
@@ -1353,13 +1472,15 @@ class TelegramRepository(
     }
 
     fun pauseUpload() {
-        val fileId = uploadFileId
-        if (fileId == 0) return
         // Only an in-flight upload can pause; pausing between files (or a
-        // finished transfer) would corrupt the visible state.
+        // finished transfer) would corrupt the visible state. A
+        // fileId of 0 (PreliminaryUploadFile not back yet) still
+        // pauses: the generation bump stops the pending upload from
+        // proceeding, instead of the pause being silently ignored.
         if (_transfer.value.phase != TransferPhase.Uploading &&
             _transfer.value.phase != TransferPhase.RateLimited
         ) return
+        val fileId = uploadFileId
         uploadGeneration++
         watchdogJob?.cancel()
         retryJob?.cancel()
@@ -1371,9 +1492,13 @@ class TelegramRepository(
                 message = "Paused at ${it.doneBytes} bytes. Resume re-checks server progress.",
             )
         }
-        scope.launch {
-            runCatching { requireClient().send(TdApi.CancelPreliminaryUploadFile(fileId)) }
-            Diagnostics.log("upload", "paused fileId=$fileId")
+        if (fileId != 0) {
+            scope.launch {
+                runCatching {
+                    requireClient().send(TdApi.CancelPreliminaryUploadFile(fileId))
+                }
+                Diagnostics.log("upload", "paused fileId=$fileId")
+            }
         }
     }
 
@@ -1391,10 +1516,29 @@ class TelegramRepository(
         watchdogJob?.cancel()
         retryJob?.cancel()
         speedMeter.reset()
+        val generation = uploadGeneration
+        val localFile = uploadLocalFile
+        val meta = uploadMeta
+        if (localFile == null && uploadFileId != 0 && meta != null) {
+            // Copy-existing transfer (no local file): resuming must
+            // re-send the existing Telegram file. preliminaryUpload
+            // would return immediately and hang in "Uploading…".
+            sendTriggered = true
+            _transfer.update {
+                it.copy(
+                    phase = TransferPhase.Sending,
+                    message = "Resuming…",
+                    retryableUpload = false,
+                )
+            }
+            scope.launch {
+                sendUploadedMessage(chatId, uploadFileId, meta, generation)
+            }
+            return
+        }
         _transfer.update {
             it.copy(phase = TransferPhase.Uploading, message = "Resuming…", retryableUpload = false)
         }
-        val generation = uploadGeneration
         scope.launch { preliminaryUpload(chatId, generation) }
     }
 
@@ -1753,7 +1897,7 @@ class TelegramRepository(
                 // may anyone call this upload a success.
                 runCatching { scanFolder(message.chatId) }
                 indexed = runCatching {
-                    dao.filesInFolder(message.chatId)
+                    dao.filesInFolder(accountStamp(), message.chatId)
                         .any { it.messageId == message.id }
                 }.getOrDefault(false)
             }
@@ -1829,10 +1973,16 @@ class TelegramRepository(
     fun enqueueUploads(files: List<Pair<File, FileMeta>>, chatId: Long) {
         // Locked with processNextInQueue: enqueueing from the UI while
         // the queue drains on another thread must never strand files
-        // in a queue nobody is processing.
+        // in a queue nobody is processing. Stamped with the current
+        // account: queued files must never upload into another
+        // account after a switch.
+        val slotId = _activeSlot.value
+        val accountId = accountStamp()
         val shouldStart = synchronized(uploadQueueLock) {
             files.forEach { (file, meta) ->
-                uploadQueue.addLast(Triple(file, meta, chatId))
+                uploadQueue.addLast(
+                    QueuedUpload(file, meta, chatId, slotId, accountId),
+                )
             }
             Diagnostics.log(
                 "upload",
@@ -1854,53 +2004,88 @@ class TelegramRepository(
             if (first == null) queueProcessing = false
             first
         } ?: return
-        val (file, meta, chatId) = next
+        val (file, meta, chatId) = Triple(next.file, next.meta, next.chatId)
         scope.launch {
-            val outcome = if (SplitLogic.needsSplit(meta.sizeBytes, splitThresholdBytes)) {
-                // Resume an interrupted manual split: parts already in the
-                // channel (found by rescan) are not uploaded again.
-                runCatching { scanFolder(chatId) }
-                val alreadyDone = dao.fileParts(chatId, meta.sha256)
-                    .map { it.partIndex }.toSet()
-                // Thumbnail/duration come from the whole original: part
-                // files are byte ranges and cannot be decoded as video.
-                val thumb = withTimeoutOrNull(20_000) {
-                    withContext(Dispatchers.IO) {
-                        Thumbnails.generate(
-                            context, file, meta.sha256, meta.mimeType, meta.name,
-                        )
-                    }
-                }
-                val duration = if (meta.mimeType.startsWith("video/")) {
-                    withTimeoutOrNull(10_000) {
+            // Broad guard: ANY failure (DAO, thumbnail, scan, split
+            // planning) must reset queueProcessing and surface,
+            // never strand the queue with processing stuck true.
+            val outcome = try {
+                if (next.slotId != _activeSlot.value ||
+                    next.accountId != accountStamp()
+                ) {
+                    Diagnostics.log(
+                        "upload",
+                        "queued upload dropped: account switched",
+                    )
+                    UploadOutcome.Cancelled
+                } else if (SplitLogic.needsSplit(meta.sizeBytes, splitThresholdBytes)) {
+                    // Resume an interrupted manual split: parts already in the
+                    // channel (found by rescan) are not uploaded again.
+                    runCatching { scanFolder(chatId) }
+                    val alreadyDone = dao.fileParts(
+                        next.accountId, chatId, meta.sha256,
+                    ).filter {
+                        it.totalParts ==
+                            SplitLogic.plan(meta.sizeBytes, splitThresholdBytes).size
+                    }.map { it.partIndex }.toSet()
+                    // Thumbnail/duration come from the whole original: part
+                    // files are byte ranges and cannot be decoded as video.
+                    val thumb = withTimeoutOrNull(20_000) {
                         withContext(Dispatchers.IO) {
-                            Thumbnails.durationSeconds(file)
-                        }
-                    } ?: 0
-                } else {
-                    0
-                }
-                uploadSplitParts(
-                    meta = meta.copy(
-                        durationSeconds = duration.takeIf { it > 0 }
-                            ?: meta.durationSeconds,
-                    ),
-                    chatId = chatId,
-                    alreadyDoneParts = alreadyDone,
-                    createPartFile = { part ->
-                        withContext(Dispatchers.IO) {
-                            val dir = File(context.cacheDir, "uploads").apply { mkdirs() }
-                            createPartFileFrom(
-                                file, part,
-                                File(dir, "${meta.sha256.take(12)}-part${part.index}"),
+                            Thumbnails.generate(
+                                context, file, meta.sha256, meta.mimeType, meta.name,
                             )
                         }
-                    },
-                    onPartDone = { _, _, _ -> },
-                    thumbnailFile = thumb?.file,
-                )
-            } else {
-                uploadAndAwait(file, meta, chatId)
+                    }
+                    val duration = if (meta.mimeType.startsWith("video/")) {
+                        withTimeoutOrNull(10_000) {
+                            withContext(Dispatchers.IO) {
+                                Thumbnails.durationSeconds(file)
+                            }
+                        } ?: 0
+                    } else {
+                        0
+                    }
+                    uploadSplitParts(
+                        meta = meta.copy(
+                            durationSeconds = duration.takeIf { it > 0 }
+                                ?: meta.durationSeconds,
+                        ),
+                        chatId = chatId,
+                        alreadyDoneParts = alreadyDone,
+                        createPartFile = { part ->
+                            withContext(Dispatchers.IO) {
+                                val dir = File(context.cacheDir, "uploads")
+                                    .apply { mkdirs() }
+                                createPartFileFrom(
+                                    file, part,
+                                    File(dir, "${meta.sha256.take(12)}-part${part.index}"),
+                                )
+                            }
+                        },
+                        onPartDone = { _, _, _ -> },
+                        thumbnailFile = thumb?.file,
+                    )
+                } else {
+                    uploadAndAwait(file, meta, chatId)
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                synchronized(uploadQueueLock) {
+                    uploadQueue.clear()
+                    queueProcessing = false
+                }
+                throw e
+            } catch (e: Exception) {
+                Diagnostics.log("upload", "queue item failed: ${e.message}")
+                _transfer.update {
+                    it.copy(
+                        phase = TransferPhase.Failed,
+                        speedBps = 0,
+                        message = "Upload failed: ${e.message}",
+                        retryableUpload = true,
+                    )
+                }
+                UploadOutcome.Failed
             }
             if (outcome == UploadOutcome.Success) {
                 processNextInQueue()
@@ -1990,46 +2175,147 @@ class TelegramRepository(
      * never create duplicate channels for the same name. A folder whose
      * channel was deleted in Telegram is recreated under the same name.
      */
+    /**
+     * True only when the channel is really gone. GetChat alone can
+     * say "Chat not found" for a valid channel TDLib has not loaded
+     * yet (fresh login), so confirm via GetSupergroup, which
+     * fetches from the server, before tombstoning anything.
+     */
+    private suspend fun isChatDead(chatId: Long): Boolean {
+        val chatResult = runCatching { requireClient().send(TdApi.GetChat(chatId)) }
+        if (chatResult.isSuccess) return false
+        val message = chatResult.exceptionOrNull()?.message ?: return false
+        if (!message.contains("Chat not found", ignoreCase = true)) return false
+        val supergroupId = -chatId - 1_000_000_000_000L
+        if (supergroupId <= 0) return true
+        val groupResult = runCatching {
+            requireClient().send(TdApi.GetSupergroup(supergroupId))
+        }
+        if (groupResult.isSuccess) return false
+        val groupMessage = groupResult.exceptionOrNull()?.message ?: return false
+        return groupMessage.contains("not found", ignoreCase = true) ||
+            groupMessage.contains("CHANNEL_INVALID", ignoreCase = true) ||
+            groupMessage.contains("supergroup not found", ignoreCase = true)
+    }
+
     suspend fun ensureFolder(name: String): FolderEntity {
         ensureFoldersLoaded()
+        val accountId = accountStamp()
+        val slotId = _activeSlot.value
         return folderCreateMutex.withLock {
-            val existing = dao.foldersForAccount(accountStamp()).firstOrNull { it.name.equals(name, ignoreCase = true) }
+            val existing = dao.foldersForAccount(accountId)
+                .firstOrNull { it.name.equals(name, ignoreCase = true) }
             if (existing != null) {
-                val chat = runCatching { requireClient().send(TdApi.GetChat(existing.chatId)) }
-                val missing = chat.exceptionOrNull()?.message
-                    ?.contains("Chat not found", ignoreCase = true) == true
-                if (!missing) return@withLock existing
+                if (!isChatDead(existing.chatId)) return@withLock existing
                 Diagnostics.log("folders", "folder '$name' channel gone; recreating")
-                dao.deleteFilesInFolder(existing.chatId)
-                dao.deleteFilePartsInFolder(existing.chatId)
-                dao.deleteBackupPartsInFolder(existing.chatId)
-                dao.deleteBackupItemsInFolder(existing.chatId)
-                dao.deleteBackupFolderMapping(existing.chatId)
-                dao.deleteFolder(existing.chatId)
+                // Tombstone the dead channel so a later registry
+                // sync cannot resurrect it.
+                recordFolderTombstone(existing.chatId, slotId, accountId)
+                dao.deleteFilesInFolder(accountId, existing.chatId)
+                dao.deleteFilePartsInFolder(accountId, existing.chatId)
+                dao.deleteBackupPartsInFolder(accountId, existing.chatId)
+                dao.deleteBackupItemsInFolder(accountId, existing.chatId)
+                dao.deleteBackupFolderMapping(accountId, existing.chatId)
+                dao.deleteFolder(accountId, existing.chatId)
             }
             createFolderInternal(name)
         }
+    }
+
+    // ---- Deleted-folder tombstones (registry resurrection guard) ----
+
+    private val deletedFolderPrefs
+        get() = context.getSharedPreferences(
+            "televault_deleted_folders", Context.MODE_PRIVATE,
+        )
+
+    private fun tombstoneKey(slotId: String, userId: String) =
+        "deleted_${slotId}_$userId"
+
+    private fun tombstonedFolderChatIds(
+        slotId: String = _activeSlot.value,
+        userId: String = accountStamp(),
+    ): Set<Long> =
+        deletedFolderPrefs.getStringSet(tombstoneKey(slotId, userId), emptySet())
+            ?.mapNotNull { it.toLongOrNull() }?.toSet() ?: emptySet()
+
+    private fun recordFolderTombstone(
+        chatId: Long,
+        slotId: String = _activeSlot.value,
+        userId: String = accountStamp(),
+    ) {
+        if (chatId == 0L) return
+        val key = tombstoneKey(slotId, userId)
+        val current = deletedFolderPrefs.getStringSet(key, emptySet())
+            ?.toMutableSet() ?: mutableSetOf()
+        if (current.add(chatId.toString())) {
+            deletedFolderPrefs.edit().putStringSet(key, current).apply()
+        }
+    }
+
+    /** Outcome of reading the Registry message. */
+    private sealed class RegistryLoad {
+        data class Found(val folders: List<FolderInfo>) : RegistryLoad()
+        /** Registry channel exists but holds no messages at all. */
+        object Empty : RegistryLoad()
+        /**
+         * A registry message exists but cannot be decoded (or is
+         * beyond the history we read). The registry must NOT be
+         * overwritten in this state: it may hold the only copy of
+         * the folder list.
+         */
+        object Undecodable : RegistryLoad()
     }
 
     /**
      * Discovers folders from the Registry channel (creating it on first use),
      * mirrors them into Room, then scans each folder into the local index.
      * This is what makes a fresh login on a new phone restore everything.
+     *
+     * Reconcile rules (Registry.reconcile): deleted folders
+     * (tombstoned on this device, or channel gone from Telegram)
+     * are never resurrected from a stale registry; local-only
+     * folders are kept and pushed back into the registry. An
+     * undecodable registry aborts the sync instead of being
+     * overwritten with an empty/"My Files" list.
      */
     private suspend fun syncFolders(scan: Boolean) {
+        val accountId = accountStamp()
+        val slotId = _activeSlot.value
         val registryChatId = ensureRegistryChat()
-        val fromRegistry = loadRegistryFolders(registryChatId)
+        val load = loadRegistry(registryChatId)
+        if (load is RegistryLoad.Undecodable) {
+            throw IllegalStateException(
+                "Your TeleVault Registry could not be read, so folder " +
+                    "sync stopped instead of overwriting it. Check " +
+                    "connection and tap Refresh / rescan.",
+            )
+        }
+        val fromRegistry = (load as? RegistryLoad.Found)?.folders
         if (fromRegistry != null) {
+            val tombstoned = tombstonedFolderChatIds(slotId, accountId)
+            // Channels deleted in Telegram (here or on another
+            // phone) must not come back as dead folder rows. Only
+            // an explicit "Chat not found" counts as dead; a
+            // transient error keeps the folder.
+            val dead = HashSet<Long>()
+            for (f in fromRegistry.filter { it.kind == FolderInfo.KIND_FOLDER }) {
+                if (f.chatId in tombstoned) continue
+                if (isChatDead(f.chatId)) {
+                    dead += f.chatId
+                    recordFolderTombstone(f.chatId, slotId, accountId)
+                }
+            }
             // Phase 4: Vault/decoy channels are in the Registry so a
             // new phone finds them, but they are NOT folders: keep
             // them out of the folder table (Gallery/Search/Folders
             // must never see Vault blobs) and record them as vaults.
             fromRegistry.filter { it.kind != FolderInfo.KIND_FOLDER }
                 .forEach { f ->
-                    val prev = dao.vaultForAccount(accountStamp(), f.kind)
+                    val prev = dao.vaultForAccount(accountId, f.kind)
                     dao.upsertVault(
                         app.televault.data.VaultEntity(
-                            accountId = accountStamp(),
+                            accountId = accountId,
                             kind = f.kind,
                             chatId = f.chatId,
                             keyMessageId = prev?.keyMessageId ?: 0,
@@ -2041,18 +2327,31 @@ class TelegramRepository(
                         ),
                     )
                     // In case an older build adopted it as a folder.
-                    dao.deleteFolder(f.chatId)
+                    dao.deleteFolder(accountId, f.chatId)
                 }
-            val existingByChat = dao.foldersForAccount(accountStamp())
+            val localFolders = dao.foldersForAccount(accountId).map {
+                FolderInfo(it.chatId, it.name, it.createdAtEpochSeconds)
+            }
+            val reconciled = Registry.reconcile(
+                local = localFolders,
+                registry = fromRegistry,
+                tombstonedChatIds = tombstoned,
+                deadChatIds = dead,
+            )
+            for (chatId in reconciled.localChatIdsToDelete) {
+                dao.deleteFilesInFolder(accountId, chatId)
+                dao.deleteFilePartsInFolder(accountId, chatId)
+                dao.deleteFolder(accountId, chatId)
+            }
+            val existingByChat = dao.foldersForAccount(accountId)
                 .associateBy { it.chatId }
-            fromRegistry.filter { it.kind == FolderInfo.KIND_FOLDER }
-                .forEach { f ->
+            reconciled.foldersToUpsert.forEach { f ->
                 // Preserve local-only folder state (cover/offline/shared)
                 // across registry syncs.
                 val prev = existingByChat[f.chatId]
                 dao.upsertFolder(
                     FolderEntity(
-                        f.chatId, f.name, f.createdAtEpochSeconds, accountStamp(),
+                        f.chatId, f.name, f.createdAtEpochSeconds, accountId,
                         coverMessageId = prev?.coverMessageId ?: 0,
                         coverThumbPath = prev?.coverThumbPath,
                         offline = prev?.offline ?: false,
@@ -2060,16 +2359,45 @@ class TelegramRepository(
                     ),
                 )
             }
-            Diagnostics.log("folders", "registry loaded: ${fromRegistry.size} folder(s)")
+            Diagnostics.log(
+                "folders",
+                "registry loaded: ${fromRegistry.size} folder(s), " +
+                    "${dead.size} dead, ${tombstoned.size} tombstoned",
+            )
+            if (reconciled.registryNeedsRewrite) {
+                runCatching { persistRegistryFromDb() }
+                    .onFailure {
+                        Diagnostics.log(
+                            "folders", "registry rewrite failed: ${it.message}",
+                        )
+                    }
+            }
         }
         // Adopt the Phase 0 test channel as a folder so its files show up.
         val testChatId = secretStore.testChatId
-        if (testChatId != 0L && dao.foldersForAccount(accountStamp()).none { it.chatId == testChatId }) {
-            dao.upsertFolder(FolderEntity(testChatId, "Phase0 Test", 0, accountStamp()))
+        if (testChatId != 0L &&
+            dao.foldersForAccount(accountId).none { it.chatId == testChatId } &&
+            testChatId !in tombstonedFolderChatIds(slotId, accountId)
+        ) {
+            dao.upsertFolder(FolderEntity(testChatId, "Phase0 Test", 0, accountId))
             persistRegistryFromDb()
         }
-        var folders = dao.foldersForAccount(accountStamp())
+        var folders = dao.foldersForAccount(accountId)
         if (folders.isEmpty()) {
+            // Only a genuinely empty registry (fresh account) gets a
+            // starter folder. Undecodable already aborted above, and
+            // a registry that lists folders reconciled to non-empty
+            // local rows — creating "My Files" here and persisting
+            // it would overwrite the real registry.
+            val registryHasFolders = fromRegistry?.any {
+                it.kind == FolderInfo.KIND_FOLDER
+            } == true
+            if (registryHasFolders) {
+                throw IllegalStateException(
+                    "Folder sync found folders in your Registry but " +
+                        "could not load them. Tap Refresh / rescan.",
+                )
+            }
             val created = createFolderInternal("My Files")
             folders = listOf(created)
         }
@@ -2149,9 +2477,10 @@ class TelegramRepository(
         return created.id
     }
 
-    private suspend fun loadRegistryFolders(registryChatId: Long): List<FolderInfo>? {
+    private suspend fun loadRegistry(registryChatId: Long): RegistryLoad {
         val c = requireClient()
         var fromMessageId = 0L
+        var sawAnyMessage = false
         repeat(5) {
             // History failure must abort the sync, not look like an
             // empty registry: proceeding would persist the (possibly
@@ -2159,26 +2488,45 @@ class TelegramRepository(
             val history = c.send(
                 TdApi.GetChatHistory(registryChatId, fromMessageId, 0, 50, false),
             )
-            if (history.messages.isEmpty()) return null
+            if (history.messages.isEmpty()) {
+                return if (sawAnyMessage) {
+                    RegistryLoad.Undecodable
+                } else {
+                    RegistryLoad.Empty
+                }
+            }
+            sawAnyMessage = true
             for (message in history.messages) {
                 val text = (message.content as? TdApi.MessageText)?.text?.text
-                val decoded = Registry.decode(text)
-                if (decoded != null) {
+                // The NEWEST registry message is authoritative. If
+                // it is corrupt, falling back to an older copy would
+                // resurrect folders deleted since.
+                if (text != null && text.startsWith(Registry.PREFIX)) {
+                    val decoded = Registry.decode(text)
+                        ?: return RegistryLoad.Undecodable
                     secretStore.registryMessageId = message.id
-                    return decoded
+                    return RegistryLoad.Found(decoded)
                 }
             }
             fromMessageId = history.messages.last().id
         }
-        return null
+        // Messages exist but no registry message in the last 250:
+        // treat as unreadable rather than empty.
+        return RegistryLoad.Undecodable
     }
 
     private suspend fun saveRegistry(folders: List<FolderInfo>, registryChatId: Long) {
         val c = requireClient()
         val text = Registry.encode(folders)
-        require(text.length <= 4096) {
-            "Too many folders to store in the Registry message " +
-                "(${folders.size} folders). Delete some folders."
+        if (text.length > 4096) {
+            // Surfaced, never silent: the folder list no longer fits
+            // one Telegram message, and pretending it saved would
+            // lose folders on a new phone.
+            val message = "Too many folders to store in the Registry " +
+                "message (${folders.size} folders). Delete some " +
+                "folders, then tap Refresh / rescan."
+            _fatalError.value = message
+            throw IllegalStateException(message)
         }
         val content = TdApi.InputMessageText(
             TdApi.FormattedText(text, emptyArray()), null, true,
@@ -2202,13 +2550,21 @@ class TelegramRepository(
         // Serialized: concurrent create/rename/delete must not write
         // stale snapshots over each other.
         registryMutex.withLock {
+            val accountId = accountStamp()
             val registryChatId = ensureRegistryChat()
-            val folders = dao.foldersForAccount(accountStamp()).map {
+            val existing = when (val load = loadRegistry(registryChatId)) {
+                is RegistryLoad.Found -> load.folders
+                RegistryLoad.Empty -> emptyList()
+                RegistryLoad.Undecodable -> throw IllegalStateException(
+                    "Registry could not be read; not overwriting it.",
+                )
+            }
+            val folders = dao.foldersForAccount(accountId).map {
                 FolderInfo(it.chatId, it.name, it.createdAtEpochSeconds)
             }
             // Vault channels ride along (innocuous name, kind marker)
             // so a new phone can find and unlock the Vault.
-            val vaults = dao.vaultsForAccount(accountStamp()).map {
+            val vaults = dao.vaultsForAccount(accountId).map {
                 FolderInfo(
                     chatId = it.chatId,
                     name = vaultChannelTitle(it.chatId),
@@ -2216,7 +2572,19 @@ class TelegramRepository(
                     kind = it.kind,
                 )
             }
-            saveRegistry(folders + vaults, registryChatId)
+            // Merge with the existing registry: vault/decoy entries
+            // survive even when local vault rows are missing, and
+            // folders the local index has not loaded yet are not
+            // wiped. Tombstoned (deleted) folders stay deleted.
+            val merged = Registry.mergeForPersist(
+                localFolders = folders,
+                localVaults = vaults,
+                existingRegistry = existing,
+                tombstonedChatIds = tombstonedFolderChatIds(
+                    _activeSlot.value, accountId,
+                ),
+            )
+            saveRegistry(merged, registryChatId)
         }
     }
 
@@ -2224,10 +2592,14 @@ class TelegramRepository(
         name: String,
         retryOnFlood: Boolean = true,
     ): FolderEntity {
+        // Capture the account: a switch mid-create must not stamp
+        // the new channel into the other account's index/registry.
+        val accountId = accountStamp()
+        val slotId = _activeSlot.value
         // Idempotent: a retry after a partial failure (channel made,
         // registry persist failed, app killed) must reuse the folder,
         // never create a second channel with the same name.
-        dao.foldersForAccount(accountStamp()).firstOrNull { it.name.equals(name, ignoreCase = true) }
+        dao.foldersForAccount(accountId).firstOrNull { it.name.equals(name, ignoreCase = true) }
             ?.let { existing ->
                 runCatching { persistRegistryFromDb() }
                 return existing
@@ -2254,18 +2626,31 @@ class TelegramRepository(
             }
         }
         val chat = createdChat
+        if (slotId != _activeSlot.value || accountId != accountStamp()) {
+            // Channel was created in the previous account; do not
+            // index or register it under the new one. It will be
+            // rediscovered (or tombstoned as dead) on that account.
+            throw IllegalStateException(
+                "Account switched while creating folder '$name'; " +
+                    "switch back and tap Refresh / rescan.",
+            )
+        }
         val entity = FolderEntity(
             chatId = chat.id,
             name = name,
             createdAtEpochSeconds = System.currentTimeMillis() / 1000,
-            accountId = accountStamp(),
+            accountId = accountId,
         )
         dao.upsertFolder(entity)
         // Registry persist failure must not fail the create (the
-        // folder exists); it retries on next sync/persist.
+        // folder exists); it retries on next sync/persist. Size
+        // failures are already surfaced via _fatalError.
         runCatching { persistRegistryFromDb() }
             .onFailure {
                 Diagnostics.log("folders", "registry persist failed: ${it.message}")
+                if (it.message?.contains("Too many folders") == true) {
+                    _fatalError.value = it.message
+                }
             }
         Diagnostics.log("folders", "created folder '$name' id=${chat.id}")
         return entity
@@ -2289,67 +2674,143 @@ class TelegramRepository(
     private val channelOpPrefs
         get() = context.getSharedPreferences("televault_channel_ops", Context.MODE_PRIVATE)
 
+    /**
+     * Persisted form: "slotId|userId|chatId" for deletes,
+     * "slotId|userId|name" for creates (name may contain '|').
+     * Legacy entries without the account stamp are dropped on
+     * resume: executing an unattributed create/delete against
+     * whichever account happens to be active is exactly the bug
+     * this prevents.
+     */
+    private fun encodeChannelOp(op: ChannelOp): String =
+        if (op.delete) {
+            "${op.slotId}|${op.userId}|${op.chatId}"
+        } else {
+            "${op.slotId}|${op.userId}|${op.name}"
+        }
+
+    private fun decodeChannelOp(raw: String, delete: Boolean): ChannelOp? {
+        val parts = raw.split("|", limit = 3)
+        if (parts.size < 3 || parts[0].isBlank()) return null
+        return if (delete) {
+            val chatId = parts[2].toLongOrNull() ?: return null
+            ChannelOp(true, chatId, "", parts[0], parts[1])
+        } else {
+            if (parts[2].isBlank()) return null
+            ChannelOp(false, 0, parts[2], parts[0], parts[1])
+        }
+    }
+
     private fun persistChannelOp(op: ChannelOp) {
         val prefs = channelOpPrefs
-        if (op.delete) {
-            val current = prefs.getStringSet("pending_deletes", emptySet())
-                ?.toMutableSet() ?: mutableSetOf()
-            current += op.chatId.toString()
-            prefs.edit().putStringSet("pending_deletes", current).apply()
-        } else {
-            val current = prefs.getStringSet("pending_creates", emptySet())
-                ?.toMutableSet() ?: mutableSetOf()
-            current += op.name
-            prefs.edit().putStringSet("pending_creates", current).apply()
-        }
+        val key = if (op.delete) "pending_deletes" else "pending_creates"
+        val current = prefs.getStringSet(key, emptySet())
+            ?.toMutableSet() ?: mutableSetOf()
+        current += encodeChannelOp(op)
+        prefs.edit().putStringSet(key, current).apply()
     }
 
     private fun unpersistChannelOp(op: ChannelOp) {
         val prefs = channelOpPrefs
-        if (op.delete) {
-            val current = prefs.getStringSet("pending_deletes", emptySet())
-                ?.toMutableSet() ?: mutableSetOf()
-            current -= op.chatId.toString()
-            prefs.edit().putStringSet("pending_deletes", current).apply()
-        } else {
-            val current = prefs.getStringSet("pending_creates", emptySet())
-                ?.toMutableSet() ?: mutableSetOf()
-            current -= op.name
-            prefs.edit().putStringSet("pending_creates", current).apply()
-        }
+        val key = if (op.delete) "pending_deletes" else "pending_creates"
+        val current = prefs.getStringSet(key, emptySet())
+            ?.toMutableSet() ?: mutableSetOf()
+        current -= encodeChannelOp(op)
+        prefs.edit().putStringSet(key, current).apply()
     }
 
-    /** Re-queues channel ops persisted before an app kill/restart. */
-    fun resumePendingChannelOps() {
+    /** Drops persisted ops belonging to [slotId] only (account reset). */
+    private fun clearPersistedChannelOpsForSlot(slotId: String) {
         val prefs = channelOpPrefs
-        val deletes = prefs.getStringSet("pending_deletes", emptySet()) ?: emptySet()
-        val creates = prefs.getStringSet("pending_creates", emptySet()) ?: emptySet()
-        if (deletes.isEmpty() && creates.isEmpty()) return
-        synchronized(channelOpQueue) {
-            deletes.forEach { id ->
-                id.toLongOrNull()?.let { chatId ->
-                    if (channelOpQueue.none { it.delete && it.chatId == chatId }) {
-                        channelOpQueue.addLast(ChannelOp(true, chatId, ""))
-                    }
-                }
+        val editor = prefs.edit()
+        for (key in listOf("pending_deletes", "pending_creates")) {
+            val kept = (prefs.getStringSet(key, emptySet()) ?: emptySet())
+                .filter { raw ->
+                    decodeChannelOp(raw, key == "pending_deletes")
+                        ?.slotId != slotId
+                }.toSet()
+            editor.putStringSet(key, kept)
+        }
+        editor.commit()
+    }
+
+    private fun readPersistedChannelOps(): List<ChannelOp> {
+        val prefs = channelOpPrefs
+        val ops = ArrayList<ChannelOp>()
+        var droppedLegacy = 0
+        for ((key, delete) in listOf("pending_deletes" to true, "pending_creates" to false)) {
+            for (raw in prefs.getStringSet(key, emptySet()) ?: emptySet()) {
+                val op = decodeChannelOp(raw, delete)
+                if (op == null) droppedLegacy++ else ops += op
             }
-            creates.forEach { name ->
-                if (channelOpQueue.none { !it.delete && it.name == name }) {
-                    channelOpQueue.addLast(ChannelOp(false, 0, name))
+        }
+        if (droppedLegacy > 0) {
+            Diagnostics.log(
+                "folders",
+                "dropped $droppedLegacy legacy pending channel op(s) " +
+                    "without an account stamp",
+            )
+            // Remove them so they are not reconsidered every login.
+            val editor = prefs.edit()
+            for ((key, delete) in listOf("pending_deletes" to true, "pending_creates" to false)) {
+                val kept = (prefs.getStringSet(key, emptySet()) ?: emptySet())
+                    .filter { decodeChannelOp(it, delete) != null }.toSet()
+                editor.putStringSet(key, kept)
+            }
+            editor.apply()
+        }
+        return ops
+    }
+
+    /**
+     * Re-queues persisted channel ops for the ACTIVE account only.
+     * Other accounts' ops stay persisted until that account is
+     * active again; ops whose slot now holds a different user are
+     * dropped (that account is gone from the slot).
+     */
+    fun resumePendingChannelOps() {
+        val slotId = _activeSlot.value
+        val userId = accountStamp()
+        val mine = ArrayList<ChannelOp>()
+        for (op in readPersistedChannelOps()) {
+            when {
+                op.slotId != slotId -> Unit // another account's op: keep waiting
+                op.userId.isNotBlank() &&
+                    op.userId != AccountLogic.PLACEHOLDER &&
+                    userId != AccountLogic.PLACEHOLDER &&
+                    op.userId != userId -> {
+                    Diagnostics.log(
+                        "folders",
+                        "dropping pending channel op from a previous " +
+                            "user of slot $slotId",
+                    )
+                    unpersistChannelOp(op)
+                }
+                else -> mine += op
+            }
+        }
+        if (mine.isEmpty()) return
+        synchronized(channelOpQueue) {
+            for (op in mine) {
+                if (channelOpQueue.none {
+                        it.delete == op.delete && it.chatId == op.chatId &&
+                            it.name == op.name && it.slotId == op.slotId
+                    }
+                ) {
+                    channelOpQueue.addLast(op)
                 }
             }
         }
-        Diagnostics.log(
-            "folders",
-            "resuming ${deletes.size} pending delete(s), ${creates.size} pending create(s)",
-        )
+        Diagnostics.log("folders", "resuming ${mine.size} pending channel op(s)")
         processChannelOps()
     }
 
     private fun enqueueChannelOp(op: ChannelOp) {
         synchronized(channelOpQueue) {
             if (channelOpQueue.any {
-                    it.delete == op.delete && it.chatId == op.chatId && it.name == op.name
+                    it.delete == op.delete && it.chatId == op.chatId &&
+                        it.name == op.name && it.slotId == op.slotId &&
+                        it.userId == op.userId
                 }
             ) {
                 return
@@ -2364,18 +2825,36 @@ class TelegramRepository(
      * Sequential channel create/delete queue: one at a time, throttled,
      * flood-wait retried automatically with a countdown. The user taps
      * Delete once — even a 14-minute Telegram limit resolves itself.
+     * The processing coroutine is cancelled on client close/account
+     * switch, and every op is re-checked against the active account
+     * before it runs.
      */
     private fun processChannelOps() {
         synchronized(channelOpQueue) {
             if (channelOpProcessing) return
             channelOpProcessing = true
         }
-        scope.launch {
+        channelOpJob = scope.launch {
             try {
                 while (true) {
                     val op = synchronized(channelOpQueue) {
                         channelOpQueue.firstOrNull()
                     } ?: break
+                    if (op.slotId != _activeSlot.value) {
+                        // Another account's op: leave it persisted,
+                        // drop it from this session's queue.
+                        synchronized(channelOpQueue) { channelOpQueue.remove(op) }
+                        continue
+                    }
+                    if (op.userId.isNotBlank() &&
+                        op.userId != AccountLogic.PLACEHOLDER &&
+                        accountStamp() != AccountLogic.PLACEHOLDER &&
+                        op.userId != accountStamp()
+                    ) {
+                        synchronized(channelOpQueue) { channelOpQueue.remove(op) }
+                        unpersistChannelOp(op)
+                        continue
+                    }
                     val label = if (op.delete) {
                         val name = dao.foldersForAccount(accountStamp())
                             .firstOrNull { it.chatId == op.chatId }?.name
@@ -2387,6 +2866,11 @@ class TelegramRepository(
                     var done = false
                     while (!done) {
                         try {
+                            if (op.slotId != _activeSlot.value) {
+                                // Switched mid-wait: keep persisted.
+                                done = true
+                                break
+                            }
                             _channelOpStatus.value = "$label…"
                             if (op.delete) {
                                 deleteFolderNow(op.chatId)
@@ -2394,6 +2878,9 @@ class TelegramRepository(
                                 createFolderInternal(op.name, retryOnFlood = false)
                             }
                             done = true
+                            unpersistChannelOp(op)
+                        } catch (e: kotlinx.coroutines.CancellationException) {
+                            throw e
                         } catch (e: TdException) {
                             val flood = e.floodWaitSeconds
                             attempt++
@@ -2409,6 +2896,7 @@ class TelegramRepository(
                                     "$label failed: ${e.message}"
                                 }
                                 done = true
+                                unpersistChannelOp(op)
                             } else {
                                 waitWithCountdown(label, flood)
                             }
@@ -2425,7 +2913,6 @@ class TelegramRepository(
                         }
                     }
                     synchronized(channelOpQueue) { channelOpQueue.remove(op) }
-                    unpersistChannelOp(op)
                 }
                 _channelOpStatus.value = null
             } finally {
@@ -2437,16 +2924,32 @@ class TelegramRepository(
     fun createFolder(name: String) {
         val clean = name.trim().take(80)
         if (clean.isEmpty()) return
-        enqueueChannelOp(ChannelOp(delete = false, chatId = 0, name = clean))
+        enqueueChannelOp(
+            ChannelOp(
+                delete = false, chatId = 0, name = clean,
+                slotId = _activeSlot.value, userId = accountStamp(),
+            ),
+        )
     }
 
     fun renameFolder(chatId: Long, newName: String) {
         val clean = newName.trim().take(80)
         if (clean.isEmpty()) return
+        // Capture the account now: a switch during the flood-wait
+        // retry must not rename/index under the other account.
+        val slotId = _activeSlot.value
+        val accountId = accountStamp()
+        fun stillMine(): Boolean =
+            slotId == _activeSlot.value && accountId == accountStamp()
         scope.launch {
             runCatching {
                 var attempt = 0
                 while (true) {
+                    if (!stillMine()) {
+                        throw IllegalStateException(
+                            "Account switched; rename cancelled.",
+                        )
+                    }
                     try {
                         throttleChannelOp()
                         requireClient().send(TdApi.SetChatTitle(chatId, clean))
@@ -2458,11 +2961,17 @@ class TelegramRepository(
                         waitWithCountdown("Renaming folder to '$clean'", flood)
                     }
                 }
-                val existing = dao.foldersForAccount(accountStamp()).firstOrNull { it.chatId == chatId }
+                if (!stillMine()) {
+                    throw IllegalStateException(
+                        "Account switched; rename not indexed.",
+                    )
+                }
+                val existing = dao.foldersForAccount(accountId)
+                    .firstOrNull { it.chatId == chatId }
                 dao.upsertFolder(
                     FolderEntity(
                         chatId, clean, existing?.createdAtEpochSeconds ?: 0,
-                        accountStamp(),
+                        accountId,
                         coverMessageId = existing?.coverMessageId ?: 0,
                         coverThumbPath = existing?.coverThumbPath,
                         offline = existing?.offline ?: false,
@@ -2471,8 +2980,8 @@ class TelegramRepository(
                 )
                 // Auto Backup mapping must follow, or the next run would
                 // recreate a folder under the old name.
-                dao.updateBackupFolderName(chatId, clean)
-                dao.updateBackupItemFolderName(chatId, clean)
+                dao.updateBackupFolderName(accountId, chatId, clean)
+                dao.updateBackupItemFolderName(accountId, chatId, clean)
                 persistRegistryFromDb()
             }.onFailure {
                 Diagnostics.log("folders", "rename failed: ${it.message}")
@@ -2494,22 +3003,32 @@ class TelegramRepository(
      * the queue waits it out with a countdown instead of failing.
      */
     fun deleteFolder(chatId: Long) {
-        enqueueChannelOp(ChannelOp(delete = true, chatId = chatId, name = ""))
+        enqueueChannelOp(
+            ChannelOp(
+                delete = true, chatId = chatId, name = "",
+                slotId = _activeSlot.value, userId = accountStamp(),
+            ),
+        )
     }
 
     private suspend fun deleteFolderNow(chatId: Long) {
+        val accountId = accountStamp()
+        val slotId = _activeSlot.value
         throttleChannelOp()
         requireClient().send(TdApi.DeleteChat(chatId))
-        dao.deleteFilesInFolder(chatId)
-        dao.deleteFilePartsInFolder(chatId)
+        // Tombstone before persisting the registry: even if the
+        // registry rewrite fails, sync must not resurrect this folder.
+        recordFolderTombstone(chatId, slotId, accountId)
+        dao.deleteFilesInFolder(accountId, chatId)
+        dao.deleteFilePartsInFolder(accountId, chatId)
         // Backup queue/mapping for this folder go too: counts stay
         // true, and if the source folder is still ticked the next
         // backup recreates the folder and re-uploads. To remove a
         // backup folder for good, untick its source folder first.
-        dao.deleteBackupPartsInFolder(chatId)
-        dao.deleteBackupItemsInFolder(chatId)
-        dao.deleteBackupFolderMapping(chatId)
-        dao.deleteFolder(chatId)
+        dao.deleteBackupPartsInFolder(accountId, chatId)
+        dao.deleteBackupItemsInFolder(accountId, chatId)
+        dao.deleteBackupFolderMapping(accountId, chatId)
+        dao.deleteFolder(accountId, chatId)
         persistRegistryFromDb()
         Diagnostics.log("folders", "deleted folder id=$chatId")
     }
@@ -2529,15 +3048,20 @@ class TelegramRepository(
 
     private suspend fun scanFolderLocked(chatId: Long) {
         val c = requireClient()
-        val existing = dao.filesInFolder(chatId)
+        // Capture the account for the whole scan: rows are stamped
+        // with it, and if the account switches mid-scan the result
+        // is discarded instead of written under the new account.
+        val accountId = accountStamp()
+        val existing = dao.filesInFolder(accountId, chatId)
         val existingByMessage = existing.associateBy { it.messageId }
-        val existingByHash = existing.filter { it.sha256.isNotBlank() }
+        // Split-group identity is the group hash, so a split item's
+        // previous row is found by hash — but only among split rows.
+        // Regular files match by messageId ONLY: trash/offline state
+        // is message-specific, and a same-hash duplicate message
+        // must not inherit another copy's Trash state.
+        val existingSplitByHash = existing
+            .filter { it.partCount > 1 && it.sha256.isNotBlank() }
             .associateBy { it.sha256 }
-        // A trashed file must stay trashed across rescans — including a
-        // duplicate message with the same hash, which would otherwise
-        // resurrect it in the Gallery.
-        val trashedByHash = existing.filter { it.trashedAtMs > 0 && it.sha256.isNotBlank() }
-            .associate { it.sha256 to it.trashedAtMs }
         val found = mutableListOf<FileEntity>()
         // Part messages: caption metadata + message + its media file id
         // and thumbnail id (parts are documents, but stay type-agnostic).
@@ -2586,9 +3110,10 @@ class TelegramRepository(
                             .takeIf { it > 0 } ?: prev?.durationSeconds ?: 0,
                         relativePath = captionMeta?.relativePath
                             ?: prev?.relativePath ?: "",
-                        accountId = accountStamp(),
-                        trashedAtMs = prev?.trashedAtMs?.takeIf { it > 0 }
-                            ?: trashedByHash[captionMeta?.sha256 ?: ""] ?: 0,
+                        accountId = accountId,
+                        // Message-specific: only this message's own
+                        // previous row carries Trash state over.
+                        trashedAtMs = prev?.trashedAtMs ?: 0,
                         offline = prev?.offline ?: false,
                     ),
                 )
@@ -2598,18 +3123,35 @@ class TelegramRepository(
             fromMessageId = lastId
             if (history.messages.size < 2) break
         }
-        // Split groups: many part messages, ONE gallery item. Duplicate
-        // part messages (kill between send and Room update) collapse to
-        // the earliest message per part index.
+        // Split groups: many part messages, ONE gallery item. One
+        // consistent generation is selected (same hash uploaded with
+        // two thresholds must not merge); duplicate part messages
+        // collapse to the earliest message per part index.
         val fileParts = mutableListOf<FilePartEntity>()
         for ((groupSha, group) in partMessages.groupBy { it.meta.groupSha256 }) {
-            val totalParts = group.maxOf { it.meta.totalParts }
-            val byIndex = group.groupBy { it.meta.partIndex }
-                .mapValues { (_, dupes) -> dupes.minByOrNull { it.message.id }!! }
-            val representative = byIndex[1] ?: byIndex.values.minByOrNull { it.meta.partIndex }!!
+            val chosen = SplitLogic.selectGeneration(
+                group.map {
+                    SplitLogic.PartCandidate(
+                        partIndex = it.meta.partIndex,
+                        totalParts = it.meta.totalParts,
+                        totalSizeBytes = it.meta.totalSizeBytes,
+                        partSizeBytes = it.meta.partSizeBytes,
+                        messageId = it.message.id,
+                    )
+                },
+            )
+            if (chosen.isEmpty()) continue
+            val chosenIds = chosen.map { it.messageId }.toSet()
+            val byIndex = group.filter { it.message.id in chosenIds }
+                .associateBy { it.meta.partIndex }
+            val totalParts = chosen.first().totalParts
+            val representative = byIndex[1]
+                ?: byIndex.values.minByOrNull { it.meta.partIndex }!!
             val meta = representative.meta
-            val prev = existingByHash[groupSha]
+            val prev = existingSplitByHash[groupSha]
+                ?.takeIf { it.partCount == totalParts }
                 ?: existingByMessage[representative.message.id]
+                    ?.takeIf { it.partCount > 1 }
             found.add(
                 FileEntity(
                     chatId = chatId,
@@ -2632,9 +3174,8 @@ class TelegramRepository(
                     },
                     partCount = totalParts,
                     partsPresent = byIndex.size,
-                    accountId = accountStamp(),
-                    trashedAtMs = prev?.trashedAtMs?.takeIf { it > 0 }
-                        ?: trashedByHash[groupSha] ?: 0,
+                    accountId = accountId,
+                    trashedAtMs = prev?.trashedAtMs ?: 0,
                     offline = prev?.offline ?: false,
                 ),
             )
@@ -2648,14 +3189,23 @@ class TelegramRepository(
                     tdFileId = part.tdFileId,
                     partSizeBytes = part.meta.partSizeBytes,
                     partSha256 = part.meta.partSha256,
+                    accountId = accountId,
                 )
             }
-            if (byIndex.size < totalParts) {
+            if (!SplitLogic.isExactPartSet(byIndex.keys, totalParts)) {
                 Diagnostics.log(
                     "folders",
-                    "split group '${meta.name}' incomplete: ${byIndex.size}/$totalParts parts",
+                    "split group '${meta.name}' incomplete: " +
+                        "${byIndex.size}/$totalParts parts",
                 )
             }
+        }
+        if (accountId != accountStamp()) {
+            Diagnostics.log(
+                "folders",
+                "scan of folder $chatId discarded: account switched",
+            )
+            return
         }
         // A scan that suddenly finds nothing while the index has files
         // is a transient failure, not an empty folder: keep the old
@@ -2670,7 +3220,7 @@ class TelegramRepository(
         }
         // One transaction: observers see the old set or the new set,
         // never the empty gap between delete and insert.
-        dao.replaceFolderIndex(chatId, found, fileParts)
+        dao.replaceFolderIndex(accountId, chatId, found, fileParts)
         Diagnostics.log("folders", "scanned folder $chatId: ${found.size} file(s)")
     }
 
@@ -2687,13 +3237,27 @@ class TelegramRepository(
         if (entities.isEmpty()) return 0
         val client = requireClient()
         var deleted = 0
-        for ((chatId, group) in entities.groupBy { it.chatId }) {
+        // Group by account+folder: entities from another account
+        // must never be deleted through this account's client/index.
+        for ((key, group) in entities.groupBy { it.accountId to it.chatId }) {
+            val (accountId, chatId) = key
+            if (accountId != accountStamp()) {
+                Diagnostics.log(
+                    "gallery",
+                    "skipping ${group.size} file(s) from another account",
+                )
+                continue
+            }
             val messageIds = ArrayList<Long>()
+            // Part rows to remove for split files (message-specific).
+            val partRows = ArrayList<Pair<String, Long>>()
             for (entity in group) {
                 if (entity.partCount > 1) {
-                    val parts = dao.fileParts(chatId, entity.sha256)
+                    val parts = dao.fileParts(accountId, chatId, entity.sha256)
+                        .filter { it.totalParts == entity.partCount }
                     if (parts.isNotEmpty()) {
                         messageIds += parts.map { it.messageId }
+                        partRows += parts.map { entity.sha256 to it.messageId }
                     } else {
                         messageIds += entity.messageId
                     }
@@ -2701,35 +3265,10 @@ class TelegramRepository(
                     messageIds += entity.messageId
                 }
             }
-            // Duplicate messages (kill/retry leftovers) with the same
-            // content hash must die too, or the file resurrects on
-            // the next rescan after "permanent" delete.
-            val hashes = group.map { it.sha256 }.filter { it.isNotBlank() }.toSet()
-            if (hashes.isNotEmpty()) {
-                runCatching {
-                    var fromId = 0L
-                    while (true) {
-                        val history = client.send(
-                            TdApi.GetChatHistory(chatId, fromId, 0, 100, false),
-                        )
-                        if (history.messages.isEmpty()) break
-                        for (message in history.messages) {
-                            val caption = mediaOf(message.content)?.caption
-                            val fileHash = FileMeta.decodeCaption(caption)?.sha256
-                            val groupHash = PartMeta.decodeCaption(caption)?.groupSha256
-                            if (fileHash in hashes || groupHash in hashes) {
-                                messageIds += message.id
-                            }
-                        }
-                        val lastId = history.messages.last().id
-                        if (lastId == fromId) break
-                        fromId = lastId
-                        if (history.messages.size < 2) break
-                    }
-                }.onFailure {
-                    Diagnostics.log("gallery", "duplicate scan failed: ${it.message}")
-                }
-            }
+            // ONLY the selected messages die. Same-hash duplicates
+            // the user did not select stay (they are separate
+            // copies); deleting them here made "delete this copy"
+            // destroy every copy.
             try {
                 for (chunk in messageIds.distinct().chunked(100)) {
                     client.send(
@@ -2743,14 +3282,15 @@ class TelegramRepository(
                 )
             }
             for (entity in group) {
-                dao.deleteFile(chatId, entity.messageId)
-                if (entity.partCount > 1) {
-                    dao.deleteFilePartsForGroup(chatId, entity.sha256)
-                }
+                dao.deleteFile(accountId, chatId, entity.messageId)
                 if (entity.sha256.isNotBlank()) {
-                    dao.markBackupDeletedByHash(entity.sha256, chatId)
+                    dao.markBackupDeletedByHash(accountId, entity.sha256, chatId)
                 }
+                dao.markBackupDeletedByMessage(accountId, entity.messageId, chatId)
                 deleted++
+            }
+            for ((groupSha, messageId) in partRows) {
+                dao.deleteFilePart(accountId, chatId, groupSha, messageId)
             }
             Diagnostics.log(
                 "gallery",
@@ -2769,7 +3309,7 @@ class TelegramRepository(
         require(clean.isNotEmpty()) { "Name must not be empty" }
         val client = requireClient()
         if (entity.partCount > 1) {
-            val parts = dao.fileParts(entity.chatId, entity.sha256)
+            val parts = dao.fileParts(entity.accountId, entity.chatId, entity.sha256)
                 .distinctBy { it.partIndex }
             require(parts.isNotEmpty()) { "Split parts not found in index" }
             for (part in parts) {
@@ -2817,7 +3357,7 @@ class TelegramRepository(
                 ),
             )
         }
-        dao.renameFile(entity.chatId, entity.messageId, clean)
+        dao.renameFile(entity.accountId, entity.chatId, entity.messageId, clean)
         Diagnostics.log("gallery", "renamed '${entity.name}' to '$clean'")
     }
 
@@ -2879,13 +3419,20 @@ class TelegramRepository(
         entity.localPath?.let {
             if (File(it).exists() && File(it).length() == entity.sizeBytes) return it
         }
-        val parts = dao.fileParts(entity.chatId, entity.sha256)
+        val parts = dao.fileParts(entity.accountId, entity.chatId, entity.sha256)
+            .filter { it.totalParts == entity.partCount }
             .distinctBy { it.partIndex }
             .sortedBy { it.partIndex }
-        if (parts.size < entity.partCount) {
+        // Exact indices 1..N before downloading anything: {1,2,4}
+        // for a 3-part file is incomplete, not "3 parts present".
+        if (!SplitLogic.isExactPartSet(parts.map { it.partIndex }, entity.partCount) ||
+            (entity.sizeBytes > 0 &&
+                parts.sumOf { it.partSizeBytes } != entity.sizeBytes)
+        ) {
             Diagnostics.log(
                 "download",
-                "split file '${entity.name}' incomplete: ${parts.size}/${entity.partCount} parts",
+                "split file '${entity.name}' incomplete: " +
+                    "indices ${parts.map { it.partIndex }} of ${entity.partCount}",
             )
             return null
         }
@@ -2910,12 +3457,11 @@ class TelegramRepository(
             }
             partFiles += File(path)
         }
-        val safeName = entity.name.replace(Regex("[^A-Za-z0-9._-]"), "_").take(100)
-            .ifBlank { "file" }
-        val output = File(
-            File(context.filesDir, "downloads").apply { mkdirs() },
-            "${entity.sha256.take(12)}-$safeName",
-        )
+        val safeName = Phase3Logic.sanitizeDownloadName(entity.name)
+        val downloadsDir = File(context.filesDir, "downloads").apply { mkdirs() }
+        val output = Phase3Logic.safeChildFile(
+            downloadsDir, "${entity.sha256.take(12)}-$safeName",
+        ) ?: return null
         val ok = withContext(Dispatchers.IO) {
             SplitLogic.joinAndVerify(partFiles, output, entity.sha256)
         }
@@ -2933,7 +3479,7 @@ class TelegramRepository(
             )
             return null
         }
-        dao.setLocalPath(entity.chatId, entity.messageId, output.absolutePath)
+        dao.setLocalPath(entity.accountId, entity.chatId, entity.messageId, output.absolutePath)
         Diagnostics.log("download", "split file restored and verified: '${entity.name}'")
         return output.absolutePath
     }
@@ -3021,9 +3567,9 @@ class TelegramRepository(
                 runCatching { client.send(TdApi.DeleteFile(fileId)) }
                 return null
             }
-            dao.setLocalPath(entity.chatId, entity.messageId, path)
+            dao.setLocalPath(entity.accountId, entity.chatId, entity.messageId, path)
         } else {
-            dao.setThumbPath(entity.chatId, entity.messageId, path)
+            dao.setThumbPath(entity.accountId, entity.chatId, entity.messageId, path)
         }
         return path
     }
@@ -3093,7 +3639,7 @@ class TelegramRepository(
      * record the local copy so later opens play instantly.
      */
     suspend fun onStreamCompleted(entity: FileEntity, path: String) {
-        runCatching { dao.setLocalPath(entity.chatId, entity.messageId, path) }
+        runCatching { dao.setLocalPath(entity.accountId, entity.chatId, entity.messageId, path) }
     }
 
 
@@ -3105,11 +3651,15 @@ class TelegramRepository(
         for (entity in entities) {
             dao.setTrashedAt(entity.accountId, entity.chatId, entity.messageId, now)
             // Tombstone now, so Auto Backup does not re-upload a file
-            // sitting in Trash; restoring does not clear the tombstone
-            // (the file is back in the index, dedup covers it).
+            // sitting in Trash. Restoring clears the tombstone.
             if (entity.sha256.isNotBlank()) {
-                dao.markBackupDeletedByHash(entity.sha256, entity.chatId)
+                dao.markBackupDeletedByHash(
+                    entity.accountId, entity.sha256, entity.chatId,
+                )
             }
+            dao.markBackupDeletedByMessage(
+                entity.accountId, entity.messageId, entity.chatId,
+            )
         }
         Diagnostics.log("trash", "moved ${entities.size} file(s) to Trash")
     }
@@ -3117,6 +3667,14 @@ class TelegramRepository(
     suspend fun restoreFromTrash(entities: List<FileEntity>) {
         for (entity in entities) {
             dao.setTrashedAt(entity.accountId, entity.chatId, entity.messageId, 0)
+            // The file is back: its backup row is DONE again, so a
+            // later permanent delete / re-backup behaves correctly
+            // instead of the tombstone blocking it forever.
+            if (entity.sha256.isNotBlank()) {
+                dao.clearBackupTombstone(
+                    entity.accountId, entity.sha256, entity.chatId,
+                )
+            }
         }
         Diagnostics.log("trash", "restored ${entities.size} file(s) from Trash")
     }
@@ -3127,47 +3685,106 @@ class TelegramRepository(
         val expired = dao.trashFilesForAccount(accountStamp())
             .filter { Phase3Logic.trashExpired(it.trashedAtMs, now) }
         if (expired.isEmpty()) return 0
+        // deleteFiles is selected-message-specific, so expiring one
+        // copy never destroys a same-hash duplicate that is live.
         val deleted = runCatching { deleteFiles(expired) }.getOrDefault(0)
         Diagnostics.log("trash", "purged $deleted expired Trash file(s)")
         return deleted
     }
 
-    suspend fun setFileOffline(entity: FileEntity, offline: Boolean) {
+    /**
+     * Marks one file offline (downloads it) or online-only (deletes
+     * the local copy). Returns false when the download failed; the
+     * offline flag stays set so syncOfflineFiles retries, and the
+     * failure is surfaced instead of pretending success.
+     */
+    suspend fun setFileOffline(entity: FileEntity, offline: Boolean): Boolean {
         dao.setFileOffline(entity.accountId, entity.chatId, entity.messageId, offline)
-        if (offline) {
-            downloadToLocal(entity)
+        return if (offline) {
+            val path = downloadToLocal(entity)
+            if (path == null) {
+                _fatalError.value =
+                    "Could not download '${entity.name}' for offline use. " +
+                        "Check connection; it will retry automatically."
+                false
+            } else {
+                true
+            }
         } else {
             // Free the local copy; the Telegram copy stays.
-            entity.localPath?.let { path ->
+            entity.localPath?.takeIf { it.isNotBlank() }?.let { path ->
                 withContext(Dispatchers.IO) { runCatching { File(path).delete() } }
             }
-            dao.setLocalPath(entity.chatId, entity.messageId, "")
+            dao.setLocalPath(entity.accountId, entity.chatId, entity.messageId, "")
+            true
         }
     }
 
-    suspend fun setFolderOffline(folder: FolderEntity, offline: Boolean) {
+    /**
+     * Folder offline on: download every live file, reporting how
+     * many failed. Folder offline off: clear the flag AND delete
+     * the local copies (previously copies stayed forever). Returns
+     * the number of files that failed.
+     */
+    suspend fun setFolderOffline(folder: FolderEntity, offline: Boolean): Int {
         dao.setFolderOffline(folder.accountId, folder.chatId, offline)
-        val files = dao.filesInFolder(folder.chatId).filter { it.trashedAtMs == 0L }
+        val files = dao.filesInFolder(folder.accountId, folder.chatId)
+            .filter { it.trashedAtMs == 0L }
+        var failures = 0
         for (file in files) {
             dao.setFileOffline(file.accountId, file.chatId, file.messageId, offline)
             if (offline) {
                 _restoreProgress.value =
                     "Making '${folder.name}' available offline: ${file.name}"
-                runCatching { downloadToLocal(file) }
+                val path = runCatching { downloadToLocal(file) }.getOrNull()
+                if (path == null) failures++
+            } else {
+                file.localPath?.takeIf { it.isNotBlank() }?.let { path ->
+                    val deleted = withContext(Dispatchers.IO) {
+                        runCatching { File(path).delete() }.getOrDefault(false)
+                    }
+                    if (!deleted && File(path).exists()) failures++
+                }
+                dao.setLocalPath(file.accountId, file.chatId, file.messageId, "")
             }
         }
-        _restoreProgress.value = null
+        _restoreProgress.value = when {
+            failures == 0 -> null
+            offline -> "'${folder.name}': $failures file(s) could not be " +
+                "downloaded for offline use; they will retry automatically."
+            else -> "'${folder.name}': $failures local cop(ies) could not be deleted."
+        }
+        if (failures > 0) {
+            Diagnostics.log(
+                "offline",
+                "folder '${folder.name}' offline=$offline failures=$failures",
+            )
+            delay(3_000)
+            _restoreProgress.value = null
+        }
+        return failures
     }
 
-    /** Downloads every offline-marked file that has no local copy yet. */
+    /**
+     * Downloads every offline-marked file whose local copy is
+     * missing or the wrong size. Size is verified here;
+     * downloadToLocal additionally SHA-256-verifies before calling
+     * a copy good, so a same-size corrupt copy is caught on open
+     * and re-downloaded then.
+     */
     suspend fun syncOfflineFiles() {
-        val folders = dao.foldersForAccount(accountStamp())
+        val accountId = accountStamp()
+        val folders = dao.foldersForAccount(accountId)
         for (folder in folders) {
-            val files = dao.filesInFolder(folder.chatId)
+            val files = dao.filesInFolder(accountId, folder.chatId)
                 .filter { it.trashedAtMs == 0L && (it.offline || folder.offline) }
             for (file in files) {
-                val local = file.localPath?.let { File(it) }
-                if (local == null || !local.exists() || local.length() == 0L) {
+                val local = file.localPath?.takeIf { it.isNotBlank() }
+                    ?.let { File(it) }
+                val sizeOk = local != null && local.exists() &&
+                    local.length() > 0 &&
+                    (file.sizeBytes <= 0 || local.length() == file.sizeBytes)
+                if (!sizeOk) {
                     runCatching { downloadToLocal(file) }
                 }
             }
@@ -3178,7 +3795,8 @@ class TelegramRepository(
      * Restore All: rebuild the folder list from the Registry and rescan
      * every folder into the index, reporting progress. With
      * [downloadAll], also download every file to this phone (caller
-     * warns about space first).
+     * warns about space first). Failures are counted and reported
+     * honestly: "Restore complete" only when everything succeeded.
      */
     suspend fun restoreAll(downloadAll: Boolean) {
         try {
@@ -3186,28 +3804,56 @@ class TelegramRepository(
             foldersLoaded = false
             foldersScanned = false
             ensureFoldersLoaded()
-            val folders = dao.foldersForAccount(accountStamp())
+            val accountId = accountStamp()
+            val folders = dao.foldersForAccount(accountId)
+            var scanFailures = 0
             folders.forEachIndexed { index, folder ->
                 _restoreProgress.value =
                     "Restoring ${folder.name} (${index + 1}/${folders.size})…"
                 runCatching { scanFolder(folder.chatId) }
                     .onFailure {
+                        scanFailures++
                         Diagnostics.log(
                             "restore", "scan ${folder.name} failed: ${it.message}",
                         )
                     }
             }
-            foldersScanned = true
+            foldersScanned = scanFailures == 0
+            var downloadFailures = 0
+            var downloadTotal = 0
             if (downloadAll) {
-                val all = folders.flatMap { dao.filesInFolder(it.chatId) }
-                    .filter { it.trashedAtMs == 0L }
+                val all = folders.flatMap {
+                    dao.filesInFolder(accountId, it.chatId)
+                }.filter { it.trashedAtMs == 0L }
+                downloadTotal = all.size
                 all.forEachIndexed { index, file ->
                     _restoreProgress.value =
                         "Downloading ${file.name} (${index + 1}/${all.size})…"
-                    runCatching { downloadToLocal(file) }
+                    val path = runCatching { downloadToLocal(file) }.getOrNull()
+                    if (path == null) downloadFailures++
                 }
             }
-            _restoreProgress.value = "Restore complete."
+            _restoreProgress.value = when {
+                folders.isEmpty() ->
+                    "Restore finished: no folders found in your Registry."
+                scanFailures == 0 && downloadFailures == 0 ->
+                    "Restore complete."
+                else -> buildString {
+                    append("Restore finished with problems: ")
+                    if (scanFailures > 0) {
+                        append("$scanFailures of ${folders.size} folder(s) " +
+                            "could not be scanned. ")
+                    }
+                    if (downloadFailures > 0) {
+                        append("$downloadFailures of $downloadTotal file(s) " +
+                            "could not be downloaded. ")
+                    }
+                    append("Check connection and run Restore again.")
+                }
+            }
+            if (scanFailures > 0 || downloadFailures > 0) {
+                _fatalError.value = _restoreProgress.value
+            }
             delay(3_000)
         } catch (e: Exception) {
             _restoreProgress.value = "Restore failed: ${e.message}"
@@ -3241,38 +3887,60 @@ class TelegramRepository(
     /**
      * Shares files into a friend's Telegram chat as copies (caption
      * metadata kept, so their TeleVault indexes them correctly).
-     * Split files send every part in order.
+     * Split files send every part in order; an incomplete split
+     * file is a FAILURE (not counted, not partially sent as if it
+     * were the whole file). Returns how many files were sent.
      */
     suspend fun shareFilesToUser(entities: List<FileEntity>, userId: Long): Int {
         val client = requireClient()
         val targetChatId = privateChatIdForUser(userId)
         var sent = 0
-        for ((chatId, group) in entities.groupBy { it.chatId }) {
-            val messageIds = ArrayList<Long>()
-            for (entity in group) {
-                if (entity.partCount > 1) {
-                    val parts = dao.fileParts(chatId, entity.sha256)
-                        .sortedBy { it.partIndex }
-                    if (parts.isNotEmpty()) {
-                        messageIds += parts.map { it.messageId }
-                    } else {
-                        messageIds += entity.messageId
-                    }
-                } else {
-                    messageIds += entity.messageId
+        var failed = 0
+        for (entity in entities) {
+            if (entity.accountId != accountStamp()) {
+                failed++
+                continue
+            }
+            val messageIds: List<Long> = if (entity.partCount > 1) {
+                val parts = dao.fileParts(
+                    entity.accountId, entity.chatId, entity.sha256,
+                ).filter { it.totalParts == entity.partCount }
+                    .distinctBy { it.partIndex }
+                    .sortedBy { it.partIndex }
+                if (!SplitLogic.isExactPartSet(
+                        parts.map { it.partIndex }, entity.partCount,
+                    )
+                ) {
+                    Diagnostics.log(
+                        "share",
+                        "split file '${entity.name}' incomplete " +
+                            "(${parts.size}/${entity.partCount}); not shared",
+                    )
+                    failed++
+                    continue
                 }
+                parts.map { it.messageId }
+            } else {
+                listOf(entity.messageId)
             }
-            for (chunk in messageIds.distinct().chunked(100)) {
-                client.send(
-                    TdApi.ForwardMessages(
-                        targetChatId, null, chatId, chunk.toLongArray(),
-                        null, true, false,
-                    ),
-                )
-            }
-            sent += group.size
+            val ok = runCatching {
+                for (chunk in messageIds.distinct().chunked(100)) {
+                    client.send(
+                        TdApi.ForwardMessages(
+                            targetChatId, null, entity.chatId,
+                            chunk.toLongArray(), null, true, false,
+                        ),
+                    )
+                }
+            }.isSuccess
+            if (ok) sent++ else failed++
         }
-        Diagnostics.log("share", "shared $sent file(s) to user $userId")
+        Diagnostics.log("share", "shared $sent file(s) to user $userId, $failed failed")
+        if (failed > 0) {
+            _fatalError.value =
+                "$failed file(s) could not be shared (incomplete split " +
+                    "file or Telegram error). $sent file(s) were sent."
+        }
         return sent
     }
 
@@ -3559,7 +4227,7 @@ class TelegramRepository(
 
     companion object {
         const val TEST_CHANNEL_TITLE = "TeleVault: Phase0 Test"
-        const val APP_VERSION = "0.4.0-phase4"
+        const val APP_VERSION = "0.4.2-phase4"
         const val SEND_TIMEOUT_MS = 300_000L
         const val BUSY_WAIT_TIMEOUT_MS = 30 * 60_000L
         const val DOWNLOAD_STALL_MS = 90_000L

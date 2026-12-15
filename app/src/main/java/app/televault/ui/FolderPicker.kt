@@ -40,7 +40,10 @@ object FolderPicker {
         val rootUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, rootId)
         val rootName = queryDisplayName(context, rootUri) ?: "Uploaded folder"
         val files = ArrayList<PickedFolderFile>()
-        walkChildren(context, treeUri, rootId, "", files, depth = 0)
+        walkChildren(
+            context, treeUri, rootId, "", files, depth = 0,
+            visited = HashSet(),
+        )
         Diagnostics.log(
             "folder-upload",
             "picked folder '$rootName': ${files.size} file(s) including subfolders",
@@ -68,8 +71,12 @@ object FolderPicker {
         relativePath: String,
         out: MutableList<PickedFolderFile>,
         depth: Int,
+        visited: MutableSet<String>,
     ) {
         if (depth > 32) return // symlink/loop guard; real folders are shallower
+        // A provider can expose the same document id again below
+        // itself (link-like entries); visit each folder once.
+        if (!visited.add(parentDocumentId)) return
         val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(
             treeUri, parentDocumentId,
         )
@@ -94,7 +101,8 @@ object FolderPicker {
                                 "$relativePath/$name"
                             }
                             walkChildren(
-                                context, treeUri, documentId, childPath, out, depth + 1,
+                                context, treeUri, documentId, childPath,
+                                out, depth + 1, visited,
                             )
                         } else {
                             out += PickedFolderFile(

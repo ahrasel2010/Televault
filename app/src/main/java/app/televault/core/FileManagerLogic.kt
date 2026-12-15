@@ -264,6 +264,59 @@ object FileManagerLogic {
         canPasteInto(source.absolutePath, destDir.absolutePath)
 
     // -----------------------------------------------------------------
+    // Folder-upload walk (symlink-cycle safe)
+    // -----------------------------------------------------------------
+
+    /** One file found by [walkFilesNoCycles], with its path under the root. */
+    data class WalkedFile(val file: File, val relativePath: String)
+
+    /**
+     * Every regular file under [root], recursively, without ever
+     * following a symlink cycle: directories are visited once by
+     * canonical path, and symlinked directories are not descended
+     * into at all (a link back to a parent made walkTopDown loop /
+     * re-upload the same tree forever). Symlinked files are included
+     * once, by their link path. Unreadable directories are skipped.
+     * Folder-upload UI code must use this instead of walkTopDown.
+     */
+    fun walkFilesNoCycles(root: File, maxFiles: Int = 100_000): List<WalkedFile> {
+        if (!root.isDirectory) return emptyList()
+        val rootCanonical = runCatching { root.canonicalFile }.getOrNull()
+            ?: return emptyList()
+        val visitedDirs = HashSet<String>()
+        val out = ArrayList<WalkedFile>()
+        val stack = ArrayDeque<File>()
+        stack.addLast(root)
+        visitedDirs += rootCanonical.path
+        while (stack.isNotEmpty() && out.size < maxFiles) {
+            val dir = stack.removeLast()
+            val children = runCatching { dir.listFiles() }.getOrNull() ?: continue
+            for (child in children.sortedBy { it.name.lowercase() }) {
+                if (out.size >= maxFiles) break
+                val isSymlink = runCatching {
+                    java.nio.file.Files.isSymbolicLink(child.toPath())
+                }.getOrDefault(false)
+                when {
+                    child.isDirectory -> {
+                        if (isSymlink) continue
+                        val canonical = runCatching { child.canonicalFile.path }
+                            .getOrNull() ?: continue
+                        if (visitedDirs.add(canonical)) stack.addLast(child)
+                    }
+                    child.isFile -> {
+                        val relative = runCatching {
+                            child.absoluteFile.relativeTo(root.absoluteFile).path
+                                .replace('\\', '/')
+                        }.getOrDefault(child.name)
+                        out += WalkedFile(child, relative)
+                    }
+                }
+            }
+        }
+        return out.sortedBy { it.relativePath.lowercase() }
+    }
+
+    // -----------------------------------------------------------------
     // Formatting
     // -----------------------------------------------------------------
 

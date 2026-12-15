@@ -1,5 +1,6 @@
 package app.televault.ui
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -17,6 +18,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
@@ -158,6 +160,7 @@ internal fun SearchScreen(viewModel: AppViewModel) {
     var marked by remember { mutableStateOf<Set<String>>(emptySet()) }
     var selected by remember { mutableStateOf<FileEntity?>(null) }
     var showShare by remember { mutableStateOf(false) }
+    var confirmTrash by remember { mutableStateOf(false) }
 
     fun toggleMarked(file: FileEntity) {
         val key = phase3FileKey(file)
@@ -212,11 +215,38 @@ internal fun SearchScreen(viewModel: AppViewModel) {
         }
         searching = false
     }
-    val markedFiles = remember(files, marked) {
-        files.filter { phase3FileKey(it) in marked }
+    // Actions act only on visible (matching) marked files.
+    val markedFiles = remember(results, marked) {
+        results.filter { phase3FileKey(it) in marked }
+    }
+    val filtersActive = folderFilter != null || kindFilter != null ||
+        dateRange != SearchDateRange.AnyTime ||
+        sizeRange != SearchSizeRange.AnySize
+    // Back layers: selection, then query, then filters.
+    BackHandler(
+        enabled = marked.isNotEmpty() || queryText.isNotBlank() ||
+            filtersActive,
+    ) {
+        when {
+            marked.isNotEmpty() -> marked = emptySet()
+            queryText.isNotBlank() -> queryText = ""
+            else -> {
+                folderFilter = null
+                kindFilter = null
+                dateRange = SearchDateRange.AnyTime
+                sizeRange = SearchSizeRange.AnySize
+            }
+        }
+    }
+    val searchGridState = rememberLazyGridState()
+    LaunchedEffect(queryText, folderFilter, kindFilter, dateRange, sizeRange) {
+        searchGridState.scrollToItem(0)
     }
 
-    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+    Column(
+        Modifier.fillMaxSize(),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
         OutlinedTextField(
             value = queryText,
             onValueChange = { queryText = it },
@@ -325,10 +355,7 @@ internal fun SearchScreen(viewModel: AppViewModel) {
                             Text("Share to Telegram")
                         }
                         Button(
-                            onClick = {
-                                viewModel.trashFiles(markedFiles)
-                                marked = emptySet()
-                            },
+                            onClick = { confirmTrash = true },
                         ) { Text("Trash") }
                         OutlinedButton(onClick = { marked = emptySet() }) {
                             Text("Clear")
@@ -363,9 +390,12 @@ internal fun SearchScreen(viewModel: AppViewModel) {
                 }
                 LazyVerticalGrid(
                     columns = GridCells.Fixed(3),
+                    state = searchGridState,
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                     verticalArrangement = Arrangement.spacedBy(4.dp),
-                    modifier = Modifier.fillMaxSize(),
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth(),
                 ) {
                     items(results, key = { phase3FileKey(it) }) { file ->
                         GalleryCell(
@@ -405,6 +435,22 @@ internal fun SearchScreen(viewModel: AppViewModel) {
             viewModel = viewModel,
             files = markedFiles,
             onDismiss = { showShare = false },
+        )
+    }
+
+    if (confirmTrash && markedFiles.isNotEmpty()) {
+        Phase3ConfirmDialog(
+            title = "Move to Trash?",
+            text = "${markedFiles.size} file(s) will move to Trash " +
+                "and be deleted permanently after 30 days. You can " +
+                "restore them from Settings > Trash until then.",
+            confirmLabel = "Move to Trash",
+            onDismiss = { confirmTrash = false },
+            onConfirm = {
+                confirmTrash = false
+                viewModel.trashFiles(markedFiles)
+                marked = emptySet()
+            },
         )
     }
 }
@@ -605,9 +651,10 @@ private fun TrashDialog(viewModel: AppViewModel, onDismiss: () -> Unit) {
             sorted.filter { mediaKindOf(it.mimeType, it.name) == kindFilter }
         }
     }
-    // Drop marks for files that left Trash (restored/deleted elsewhere).
-    val markedFiles = remember(sorted, marked) {
-        sorted.filter { phase3FileKey(it) in marked }
+    // Actions act only on visible marked files (kind filter applied);
+    // marks for files that left Trash drop out naturally.
+    val markedFiles = remember(visible, marked) {
+        visible.filter { phase3FileKey(it) in marked }
     }
 
     fun toggleMarked(file: FileEntity) {
@@ -1209,11 +1256,20 @@ internal fun FolderShareDialog(
                                         )
                                     }
                                 }
-                                TextButton(onClick = { removeTarget = member }) {
-                                    Text(
-                                        "Remove",
-                                        color = MaterialTheme.colorScheme.error,
+                                // The folder owner cannot be removed.
+                                if (!member.role.equals(
+                                        "Owner", ignoreCase = true,
                                     )
+                                ) {
+                                    TextButton(
+                                        onClick = { removeTarget = member },
+                                    ) {
+                                        Text(
+                                            "Remove",
+                                            color = MaterialTheme
+                                                .colorScheme.error,
+                                        )
+                                    }
                                 }
                             }
                         }

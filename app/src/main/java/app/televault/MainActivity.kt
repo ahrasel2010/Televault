@@ -35,7 +35,12 @@ class MainActivity : FragmentActivity() {
             }
         }
 
-        // Vault screens block screenshots and recents thumbnails.
+        // Screenshot/recents blocking follows the Vault tab:
+        // VaultScreen drives secureScreen so the window is secure
+        // whenever the Vault tab is visible, except while a Vault
+        // is unlocked with its own "Allow screenshots" setting on
+        // (setup/unlock/recovery stay secure regardless). Leaving
+        // the Vault tab clears it for the other screens.
         lifecycleScope.launch {
             viewModel.secureScreen.collectLatest { secure ->
                 if (secure) {

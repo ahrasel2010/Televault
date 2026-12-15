@@ -83,13 +83,26 @@ class SecretStore(context: Context, val slotId: String = AccountStore.MAIN_SLOT)
             Context.MODE_PRIVATE,
         )
 
-    private fun keystoreKey(): SecretKey {
+    /**
+     * This slot's own Keystore key. Every account slot gets a
+     * separate alias, so clearing one account can never destroy
+     * another account's credentials/database key. Builds before
+     * per-slot aliases encrypted every slot with one shared alias
+     * ([LEGACY_KEY_ALIAS]); [getSecret] migrates such values to the
+     * slot key on first read. The legacy alias itself is never
+     * deleted here: another slot may still hold unmigrated values.
+     */
+    private fun keystoreKey(): SecretKey = keystoreKey(keyAlias, create = true)!!
+
+    private fun keystoreKey(alias: String, create: Boolean): SecretKey? {
         val keyStore = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-        (keyStore.getEntry(KEY_ALIAS, null) as? KeyStore.SecretKeyEntry)?.let { return it.secretKey }
+        (keyStore.getEntry(alias, null) as? KeyStore.SecretKeyEntry)
+            ?.let { return it.secretKey }
+        if (!create) return null
         val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
         generator.init(
             KeyGenParameterSpec.Builder(
-                KEY_ALIAS,
+                alias,
                 KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
             )
                 .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
@@ -100,6 +113,8 @@ class SecretStore(context: Context, val slotId: String = AccountStore.MAIN_SLOT)
         return generator.generateKey()
     }
 
+    private val keyAlias: String get() = keyAliasForSlot(slotId)
+
     private fun putSecret(name: String, value: ByteArray) {
         val blob = SecretCrypto.encrypt(keystoreKey(), value)
         prefs.edit().putString(name, Base64.encodeToString(blob, Base64.NO_WRAP)).apply()
@@ -107,9 +122,20 @@ class SecretStore(context: Context, val slotId: String = AccountStore.MAIN_SLOT)
 
     private fun getSecret(name: String): ByteArray? {
         val encoded = prefs.getString(name, null) ?: return null
-        return runCatching {
-            SecretCrypto.decrypt(keystoreKey(), Base64.decode(encoded, Base64.NO_WRAP))
-        }.getOrNull()
+        val blob = runCatching { Base64.decode(encoded, Base64.NO_WRAP) }
+            .getOrNull() ?: return null
+        runCatching { SecretCrypto.decrypt(keystoreKey(), blob) }
+            .getOrNull()?.let { return it }
+        // Pre-per-slot-alias value: decrypt with the old shared key
+        // and re-encrypt under this slot's key, so the shared key is
+        // needed only until every slot has been read once.
+        val legacyKey = runCatching {
+            keystoreKey(LEGACY_KEY_ALIAS, create = false)
+        }.getOrNull() ?: return null
+        val migrated = runCatching { SecretCrypto.decrypt(legacyKey, blob) }
+            .getOrNull() ?: return null
+        runCatching { putSecret(name, migrated) }
+        return migrated
     }
 
     fun saveCredentials(credentials: ApiCredentials) {
@@ -162,18 +188,34 @@ class SecretStore(context: Context, val slotId: String = AccountStore.MAIN_SLOT)
             .apply()
     }
 
-    /** Wipes credentials and keys. Caller must also delete the TDLib database directory. */
+    /**
+     * Wipes this slot's credentials and its own Keystore key. Other
+     * slots' keys (and the legacy shared alias, which another slot
+     * may still need for migration) are never touched. Caller must
+     * also delete the TDLib database directory.
+     */
     fun clearAll() {
-        prefs.edit().clear().apply()
+        prefs.edit().clear().commit()
         runCatching {
             val keyStore = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-            if (keyStore.containsAlias(KEY_ALIAS)) keyStore.deleteEntry(KEY_ALIAS)
+            if (keyStore.containsAlias(keyAlias)) keyStore.deleteEntry(keyAlias)
         }
     }
 
     companion object {
         private const val PREFS = "televault_secrets"
-        private const val KEY_ALIAS = "televault_master_key"
+
+        /** Shared alias used by builds before per-slot keys. */
+        private const val LEGACY_KEY_ALIAS = "televault_master_key"
+
+        /** Keystore alias for one account slot (pure, unit-tested). */
+        fun keyAliasForSlot(slotId: String): String {
+            val clean = slotId.lowercase()
+                .filter { it.isLetterOrDigit() || it == '-' || it == '_' }
+                .take(40)
+                .ifBlank { "main" }
+            return "televault_master_key_$clean"
+        }
         private const val KEY_API_ID = "api_id"
         private const val KEY_API_HASH = "api_hash"
         private const val KEY_DB_KEY = "tdlib_db_key"

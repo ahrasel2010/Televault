@@ -56,6 +56,19 @@ class BackupWorker(
     /** Telegram user id Auto Backup uploads into (the backup-target account). */
     @Volatile private var accountId: String = "default"
 
+    /** Slot Auto Backup uploads into, captured at run start. */
+    @Volatile private var targetSlot: String = ""
+
+    /**
+     * True when the running client no longer belongs to the backup
+     * target account (user switched account mid-run). Checked
+     * before every item and every folder creation: backup must
+     * never upload into whichever account is now active.
+     */
+    private fun accountSwitched(repository: TelegramRepository): Boolean =
+        (targetSlot.isNotEmpty() && repository.activeSlot.value != targetSlot) ||
+            repository.accountStamp() != accountId
+
     private val manual: Boolean
         get() = inputData.getBoolean(BackupScheduler.INPUT_MANUAL, false)
 
@@ -77,8 +90,10 @@ class BackupWorker(
 
     override suspend fun doWork(): Result {
         if (!BackupProgress.tryAcquireRun()) {
-            Diagnostics.log("backup", "another backup run is active; skipping this one")
-            return Result.success()
+            // Retry, not success: a manual run that raced a finishing
+            // worker must not be silently dropped.
+            Diagnostics.log("backup", "another backup run is active; retrying later")
+            return Result.retry()
         }
         // Guard released in finally below, whatever happens: a leaked
         // guard would silently skip every later backup in this process.
@@ -166,6 +181,7 @@ class BackupWorker(
         // app UI is currently using a different account, wait instead
         // of switching the client under the user.
         val targetSlot = AccountStore.backupTargetSlot(context)
+        this.targetSlot = targetSlot
         val repository0 = RepositoryProvider.get(context)
         if (repository0.isStarted && repository0.activeSlot.value != targetSlot) {
             val summary = "Backup waiting: switch to the backup account in " +
@@ -234,13 +250,17 @@ class BackupWorker(
         // and the counts stop including them. The Telegram folder itself
         // is the user's to delete from Folders (see PHASE2_TEST cleanup).
         purgeJunkRows(dao, runSettings.includeSmallPhotos)
-        val scannedAll = withContext(Dispatchers.IO) {
-            MediaScanner.scan(context, runSettings.includeSmallPhotos)
+        val mediaScan = withContext(Dispatchers.IO) {
+            MediaScanner.scanResult(context, runSettings.includeSmallPhotos)
         }
+        val scannedAll = mediaScan.items
         // First run after this update: every current folder counts as
         // known. Afterwards, brand-new folders stay off until ticked.
         var effectiveSettings = runSettings
-        if (effectiveSettings.knownSourceFolders == null) {
+        // Only a complete scan may initialise the known-folder set:
+        // a partial scan would mark unseen folders as brand-new
+        // (and therefore excluded) forever after.
+        if (effectiveSettings.knownSourceFolders == null && mediaScan.complete) {
             effectiveSettings = settingsStore.update {
                 it.copy(
                     knownSourceFolders =
@@ -258,8 +278,11 @@ class BackupWorker(
         }
         // Ghost rows: files deleted/moved off the phone must not sit
         // in the queue failing forever. Only reconcile on full access
-        // (a partial scan legitimately misses unselected items).
-        if (BackupPermissions.mediaAccess(context) == MediaAccess.Full) {
+        // AND a complete scan: a failed MediaStore query returns
+        // few/no items and must never delete the queued rows.
+        if (mediaScan.complete &&
+            BackupPermissions.mediaAccess(context) == MediaAccess.Full
+        ) {
             val scannedKeys = scannedAll.map { it.mediaKey }.toSet()
             val ghosts = dao.backupQueueForAccount(accountId).filter { it.mediaKey !in scannedKeys }
             ghosts.forEach { dao.deleteBackupItemForAccount(accountId, it.mediaKey) }
@@ -277,6 +300,7 @@ class BackupWorker(
             )
         }
         mergeScan(dao, scanned)
+        reverifyDoneItems(repository, dao, scannedAll.map { it.mediaKey }.toSet())
 
         val queue = dao.backupQueueForAccount(accountId).filter { item ->
             item.attempts < MAX_AUTO_ATTEMPTS &&
@@ -339,11 +363,20 @@ class BackupWorker(
         var stoppedForNetwork = false
         var cancelled = false
         var busyStopped = false
+        var accountSwitchedStop = false
 
         coroutineScope {
             val progressJob = launch { collectTransferProgress(repository) }
             try {
                 for (item in queue) {
+                    if (accountSwitched(repository)) {
+                        Diagnostics.log(
+                            "backup",
+                            "account switched mid-run; stopping backup",
+                        )
+                        accountSwitchedStop = true
+                        break
+                    }
                     if (BackupProgress.cancelRequested.get()) {
                         cancelled = true
                         break
@@ -407,6 +440,10 @@ class BackupWorker(
                             cancelled = true
                             break
                         }
+                        ItemOutcome.AccountSwitched -> {
+                            accountSwitchedStop = true
+                            break
+                        }
                     }
                     BackupProgress.update {
                         it.copy(finishedThisRun = it.finishedThisRun + 1)
@@ -438,9 +475,14 @@ class BackupWorker(
                 append(" Another upload is running; backup will continue after it.")
             }
             if (stoppedForNetwork) append(" Waiting for ${settings.network.label.lowercase()}.")
+            if (accountSwitchedStop) {
+                append(" Stopped: account switched; backup will run " +
+                    "for the backup account later.")
+            }
         }
         Diagnostics.log("backup", "run finished: $summary")
         val fullyDone = !cancelled && !stoppedForNetwork && !busyStopped &&
+            !accountSwitchedStop &&
             failed == 0 && exhaustedCount == 0 && !partialAccess
         if (fullyDone) {
             settingsStore.recordRunFinished(summary)
@@ -451,7 +493,11 @@ class BackupWorker(
         if (manual || uploaded > 0 || failed > 0) {
             BackupNotifications.showDone(context, summary)
         }
-        return if (retryableFailure || stoppedForNetwork) Result.retry() else Result.success()
+        return if (retryableFailure || stoppedForNetwork || accountSwitchedStop) {
+            Result.retry()
+        } else {
+            Result.success()
+        }
     }
 
     /** Mirrors repository transfer bytes into backup progress + notification. */
@@ -513,6 +559,75 @@ class BackupWorker(
         }
         if (purged > 0) {
             Diagnostics.log("backup", "purged $purged junk backup row(s)/mapping(s)")
+        }
+    }
+
+    /**
+     * DONE rows are re-verified against the freshly scanned index:
+     * if the folder or the Telegram message is gone, the item is
+     * requeued instead of the backup silently believing a copy
+     * exists. Only items still on the phone are requeued (nothing
+     * to upload otherwise). Tombstoned ('deleted') rows are left
+     * alone — the user deleted those on purpose.
+     */
+    private suspend fun reverifyDoneItems(
+        repository: TelegramRepository,
+        dao: app.televault.data.IndexDao,
+        scannedKeys: Set<String>,
+    ) {
+        if (accountSwitched(repository)) return
+        val knownFolders = dao.foldersForAccount(accountId)
+            .map { it.chatId }.toSet()
+        val indexedByFolder = dao.filesForAccount(accountId)
+            .filter {
+                it.trashedAtMs == 0L && it.sha256.isNotBlank() &&
+                    it.partsPresent >= it.partCount
+            }
+            .groupBy({ it.chatId }, { it.sha256 })
+            .mapValues { it.value.toSet() }
+        val indexedHashes = indexedByFolder.values.flatten().toSet()
+        var requeued = 0
+        for (item in dao.backupItemsForAccount(accountId)) {
+            if (item.state != BackupItemState.DONE) continue
+            if (item.mediaKey !in scannedKeys) continue
+            val hash = item.sha256
+            // The copy must exist in the item's own folder, not
+            // merely somewhere: a duplicate elsewhere does not make
+            // this folder's backup true (requeue copies it over).
+            val hashInPlace = hash != null && if (item.folderChatId != 0L) {
+                hash in (indexedByFolder[item.folderChatId] ?: emptySet())
+            } else {
+                hash in indexedHashes
+            }
+            val valid = hash != null && BackupLogic.doneStillValid(
+                itemFolderChatId = item.folderChatId,
+                knownFolderChatIds = knownFolders,
+                hashInIndex = hashInPlace,
+            )
+            if (!valid) {
+                dao.upsertBackupItem(
+                    item.copy(
+                        state = BackupItemState.PENDING,
+                        folderChatId = if (item.folderChatId in knownFolders) {
+                            item.folderChatId
+                        } else {
+                            0
+                        },
+                        messageId = 0,
+                        attempts = 0,
+                        lastError = "Previous backup copy not found on " +
+                            "Telegram; backing up again",
+                        updatedAtMs = System.currentTimeMillis(),
+                    ),
+                )
+                requeued++
+            }
+        }
+        if (requeued > 0) {
+            Diagnostics.log(
+                "backup",
+                "requeued $requeued DONE item(s) whose Telegram copy is gone",
+            )
         }
     }
 
@@ -614,7 +729,21 @@ class BackupWorker(
     }
 
     private enum class ItemOutcome {
-        Uploaded, Duplicate, FailedRetryable, FailedPermanent, Busy, Cancelled,
+        Uploaded, Duplicate, FailedRetryable, FailedPermanent, Busy,
+        Cancelled, AccountSwitched,
+    }
+
+    /** Puts an item back to PENDING (busy / cancelled / switched). */
+    private suspend fun resetItemPending(
+        dao: app.televault.data.IndexDao,
+        item: BackupItemEntity,
+    ) {
+        dao.upsertBackupItem(
+            item.copy(
+                state = BackupItemState.PENDING,
+                updatedAtMs = System.currentTimeMillis(),
+            ),
+        )
     }
 
     private suspend fun processItem(
@@ -681,7 +810,18 @@ class BackupWorker(
             // re-reading a multi-GB video.
             dao.upsertBackupItem(current)
 
+            // Re-check the target account immediately before any
+            // folder creation: creating the folder channel in the
+            // wrong account is the exact failure to prevent.
+            if (accountSwitched(repository)) {
+                resetItemPending(dao, current)
+                return ItemOutcome.AccountSwitched
+            }
             val folder = repository.ensureFolder(item.folderName)
+            if (accountSwitched(repository)) {
+                resetItemPending(dao, current)
+                return ItemOutcome.AccountSwitched
+            }
             if (folder.chatId != current.folderChatId) {
                 current = current.copy(folderChatId = folder.chatId)
                 dao.upsertBackupItem(current)
@@ -722,7 +862,12 @@ class BackupWorker(
                     )
                     return ItemOutcome.Cancelled
                 }
-                if (busyWaitedMs > BUSY_WAIT_MS) return ItemOutcome.Busy
+                if (busyWaitedMs > BUSY_WAIT_MS) {
+                    // Never leave the item UPLOADING: counts and the
+                    // next run would treat it as in-flight forever.
+                    resetItemPending(dao, current)
+                    return ItemOutcome.Busy
+                }
                 delay(2_000)
                 busyWaitedMs += 2_000
             }
@@ -734,6 +879,40 @@ class BackupWorker(
                     ),
                 )
                 return ItemOutcome.Cancelled
+            }
+            if (accountSwitched(repository)) {
+                resetItemPending(dao, current)
+                return ItemOutcome.AccountSwitched
+            }
+            // Tombstone gate: content the user trashed/deleted from
+            // the Gallery must not be resurrected by backup — not
+            // by a fresh upload, and not by copying a live duplicate
+            // back into the folder it was deleted from.
+            val tombstones = dao.backupItemsByHash(accountId, hash)
+                .filter {
+                    it.state == BackupItemState.DELETED &&
+                        it.mediaKey != item.mediaKey
+                }
+            val liveCopy = dao.countByHashForAccount(accountId, hash) > 0
+            if (BackupLogic.tombstoneBlocks(
+                    tombstoneFolderChatIds = tombstones.map { it.folderChatId },
+                    targetChatId = folder.chatId,
+                    liveCopyExists = liveCopy,
+                )
+            ) {
+                dao.upsertBackupItem(
+                    current.copy(
+                        state = BackupItemState.DELETED,
+                        folderChatId = folder.chatId,
+                        updatedAtMs = System.currentTimeMillis(),
+                    ),
+                )
+                cacheFile.delete()
+                Diagnostics.log(
+                    "backup",
+                    "tombstoned, not resurrecting: '${item.displayName}'",
+                )
+                return ItemOutcome.Duplicate
             }
             // DONE only when a complete indexed Telegram file exists.
             // A DONE backup row alone proves nothing: the Telegram
@@ -846,6 +1025,11 @@ class BackupWorker(
                 }
             }
         } catch (e: CancellationException) {
+            // Worker stopped mid-item: the row must not stay
+            // UPLOADING. NonCancellable so the write still lands.
+            withContext(kotlinx.coroutines.NonCancellable) {
+                runCatching { resetItemPending(dao, current) }
+            }
             throw e
         } catch (e: Exception) {
             Diagnostics.log("backup", "item '${item.displayName}' failed: ${e.message}")
@@ -882,7 +1066,12 @@ class BackupWorker(
         targetChatId: Long,
         needsSplit: Boolean,
     ): Boolean {
-        if (!needsSplit || existing.partCount <= 1) {
+        if (accountSwitched(repository)) return false
+        // Branch on how the EXISTING copy is stored, not on today's
+        // split threshold: a split file copied when needsSplit is
+        // now false (threshold/premium changed) previously sent
+        // only the representative part as if it were the whole file.
+        if (existing.partCount <= 1) {
             if (existing.tdFileId == 0) return false
             return repository.sendExistingFileAndAwait(
                 existing.tdFileId, meta, targetChatId,
@@ -890,17 +1079,25 @@ class BackupWorker(
                 owner = TelegramRepository.TransferOwner.Backup,
             ) == TelegramRepository.UploadOutcome.Success
         }
-        val parts = dao.fileParts(existing.chatId, existing.sha256)
+        val parts = dao.fileParts(accountId, existing.chatId, existing.sha256)
+            .filter { it.totalParts == existing.partCount }
             .distinctBy { it.partIndex }
             .sortedBy { it.partIndex }
-        if (parts.size < existing.partCount) return false
+        if (!SplitLogic.isExactPartSet(
+                parts.map { it.partIndex }, existing.partCount,
+            )
+        ) {
+            return false
+        }
         // Skip parts already copied by an interrupted earlier attempt.
         runCatching { repository.scanFolder(targetChatId) }
-        val alreadyThere = dao.fileParts(targetChatId, existing.sha256)
+        val alreadyThere = dao.fileParts(accountId, targetChatId, existing.sha256)
+            .filter { it.totalParts == existing.partCount }
             .map { it.partIndex }.toSet()
         for (part in parts) {
             if (part.partIndex in alreadyThere) continue
             if (BackupProgress.cancelRequested.get()) return false
+            if (accountSwitched(repository)) return false
             val partMeta = app.televault.core.PartMeta(
                 groupSha256 = meta.sha256,
                 partIndex = part.partIndex,
@@ -936,7 +1133,13 @@ class BackupWorker(
         }
         currentPartName = ""
         runCatching { repository.scanFolder(targetChatId) }
-        return true
+        // Verify the target index now holds the complete group;
+        // reporting success for a partial copy marked the item DONE
+        // with parts missing.
+        val copied = dao.fileParts(accountId, targetChatId, existing.sha256)
+            .filter { it.totalParts == existing.partCount }
+            .map { it.partIndex }.toSet()
+        return SplitLogic.isExactPartSet(copied, existing.partCount)
     }
 
     private suspend fun uploadSplitItem(
@@ -950,7 +1153,7 @@ class BackupWorker(
         val plan = SplitLogic.plan(meta.sizeBytes, repository.splitThresholdBytes)
         runCatching { repository.scanFolder(chatId) }
             .onFailure { Diagnostics.log("backup", "pre-split scan failed: ${it.message}") }
-        val present = dao.fileParts(chatId, meta.sha256)
+        val present = dao.fileParts(accountId, chatId, meta.sha256)
         present.forEach { part ->
             dao.upsertBackupPart(
                 BackupPartEntity(
@@ -971,7 +1174,8 @@ class BackupWorker(
         val planByIndex = plan.associateBy { it.index }
         val alreadyDone = present
             .filter { part ->
-                planByIndex[part.partIndex]?.length == part.partSizeBytes
+                part.totalParts == plan.size &&
+                    planByIndex[part.partIndex]?.length == part.partSizeBytes
             }
             .map { it.partIndex }
             .toSet()
@@ -1038,7 +1242,10 @@ class BackupWorker(
                 )
                 currentBaseBytes += part.length
             },
-            shouldStop = { BackupProgress.cancelRequested.get() },
+            shouldStop = {
+                BackupProgress.cancelRequested.get() ||
+                    accountSwitched(repository)
+            },
             onPartStarted = { part, total ->
                 currentPartName = SplitLogic.partFileName(item.displayName, part.index, total)
                 BackupProgress.update {
@@ -1080,7 +1287,11 @@ class BackupWorker(
                         updatedAtMs = System.currentTimeMillis(),
                     ),
                 )
-                ItemOutcome.Cancelled
+                if (accountSwitched(repository)) {
+                    ItemOutcome.AccountSwitched
+                } else {
+                    ItemOutcome.Cancelled
+                }
             }
             TelegramRepository.UploadOutcome.Failed -> {
                 if (BackupProgress.cancelRequested.get()) {
@@ -1148,9 +1359,10 @@ class BackupWorker(
             dir,
             "$safeKey-${item.dateModifiedSeconds}-${item.sizeBytes}-part${plan.index}",
         )
-        if (dest.exists() && dest.length() == plan.length) {
-            return dest to hashFile(dest)
-        }
+        // No blind cache reuse: a same-length stale/corrupt part
+        // would upload under a hash computed from itself. Recreate
+        // from the original, hashing as we copy.
+        if (dest.exists()) dest.delete()
         // Seekable descriptor when possible: skipping gigabytes through a
         // plain stream would re-read the whole file for every part.
         val input = try {
@@ -1237,8 +1449,10 @@ class BackupWorker(
      * Makes sure a local copy exists for TDLib (MediaStore items cannot be
      * handed to TDLib by path reliably under scoped storage) and returns
      * its SHA-256. Copy and hash are a single streaming pass, so a big
-     * video is read once. An existing correct-size copy is only hashed;
-     * a known hash with a correct-size copy is not re-read at all.
+     * video is read once. An existing cache copy is reused only
+     * after its hash verifies against the known hash (or, when no
+     * hash is known, against the original's hash): same-size stale
+     * bytes must never upload as the current file.
      */
     private fun ensureCacheAndHash(
         context: Context,
@@ -1246,8 +1460,17 @@ class BackupWorker(
         cacheFile: File,
     ): String? {
         if (cacheFile.exists() && cacheFile.length() == item.sizeBytes) {
-            item.sha256?.let { return it }
-            return hashFile(cacheFile)
+            val cacheHash = hashFile(cacheFile)
+            val expected = item.sha256 ?: hashUri(context, item)
+            if (expected != null && cacheHash.equals(expected, ignoreCase = true)) {
+                return cacheHash
+            }
+            Diagnostics.log(
+                "backup",
+                "cache copy of '${item.displayName}' failed hash " +
+                    "verification; recopying from the original",
+            )
+            cacheFile.delete()
         }
         val input = try {
             context.contentResolver.openInputStream(Uri.parse(item.uri))

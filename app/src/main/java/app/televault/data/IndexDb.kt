@@ -230,20 +230,11 @@ data class BackupCounts(
 
 @Dao
 abstract class IndexDao {
-    @Query("SELECT * FROM folders ORDER BY name COLLATE NOCASE")
-    abstract fun foldersFlow(): Flow<List<FolderEntity>>
-
-    @Query("SELECT * FROM folders")
-    abstract suspend fun folders(): List<FolderEntity>
-
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     abstract suspend fun upsertFolder(folder: FolderEntity)
 
-    @Query("DELETE FROM folders WHERE chatId = :chatId")
-    abstract suspend fun deleteFolder(chatId: Long)
-
-    @Query("SELECT * FROM files ORDER BY epochSeconds DESC, messageId DESC")
-    abstract fun filesFlow(): Flow<List<FileEntity>>
+    @Query("DELETE FROM folders WHERE accountId = :accountId AND chatId = :chatId")
+    abstract suspend fun deleteFolder(accountId: String, chatId: Long)
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     abstract suspend fun upsertFiles(files: List<FileEntity>)
@@ -251,75 +242,57 @@ abstract class IndexDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     abstract suspend fun upsertFile(file: FileEntity)
 
-    @Query("SELECT * FROM files WHERE chatId = :chatId")
-    abstract suspend fun filesInFolder(chatId: Long): List<FileEntity>
+    @Query("SELECT * FROM files WHERE accountId = :accountId AND chatId = :chatId")
+    abstract suspend fun filesInFolder(accountId: String, chatId: Long): List<FileEntity>
 
-    @Query("DELETE FROM files WHERE chatId = :chatId")
-    abstract suspend fun deleteFilesInFolder(chatId: Long)
+    @Query("SELECT * FROM files WHERE accountId = :accountId")
+    abstract suspend fun filesForAccount(accountId: String): List<FileEntity>
 
-    @Query("UPDATE files SET localPath = :path WHERE chatId = :chatId AND messageId = :messageId")
-    abstract suspend fun setLocalPath(chatId: Long, messageId: Long, path: String)
+    @Query("DELETE FROM files WHERE accountId = :accountId AND chatId = :chatId")
+    abstract suspend fun deleteFilesInFolder(accountId: String, chatId: Long)
 
-    @Query("UPDATE files SET thumbPath = :path WHERE chatId = :chatId AND messageId = :messageId")
-    abstract suspend fun setThumbPath(chatId: Long, messageId: Long, path: String)
-
-    @Query("UPDATE files SET durationSeconds = :seconds WHERE chatId = :chatId AND messageId = :messageId")
-    abstract suspend fun setDuration(chatId: Long, messageId: Long, seconds: Int)
-
-    @Query("DELETE FROM files")
-    abstract suspend fun clearFiles()
-
-    @Query("DELETE FROM folders")
-    abstract suspend fun clearFolders()
-
-    @Query("SELECT COUNT(*) FROM files")
-    abstract suspend fun fileCount(): Int
-
-    /**
-     * Complete files only: an incomplete split group (some parts still
-     * missing) must not make dedup skip the remaining parts.
-     */
     @Query(
-        "SELECT COUNT(*) FROM files WHERE sha256 = :sha256 AND sha256 != '' " +
-            "AND partsPresent >= partCount",
+        "UPDATE files SET localPath = :path WHERE accountId = :accountId " +
+            "AND chatId = :chatId AND messageId = :messageId",
     )
-    abstract suspend fun countByHash(sha256: String): Int
+    abstract suspend fun setLocalPath(
+        accountId: String, chatId: Long, messageId: Long, path: String,
+    )
 
-    /** One complete file with this hash, if the index knows it. */
     @Query(
-        "SELECT * FROM files WHERE sha256 = :sha256 AND sha256 != '' " +
-            "AND partsPresent >= partCount LIMIT 1",
+        "UPDATE files SET thumbPath = :path WHERE accountId = :accountId " +
+            "AND chatId = :chatId AND messageId = :messageId",
     )
-    abstract suspend fun fileByHash(sha256: String): FileEntity?
+    abstract suspend fun setThumbPath(
+        accountId: String, chatId: Long, messageId: Long, path: String,
+    )
 
-    @Query("SELECT * FROM file_parts WHERE chatId = :chatId AND groupSha256 = :groupSha256 ORDER BY partIndex ASC")
-    abstract suspend fun fileParts(chatId: Long, groupSha256: String): List<FilePartEntity>
+    @Query(
+        "UPDATE files SET durationSeconds = :seconds WHERE accountId = :accountId " +
+            "AND chatId = :chatId AND messageId = :messageId",
+    )
+    abstract suspend fun setDuration(
+        accountId: String, chatId: Long, messageId: Long, seconds: Int,
+    )
+
+    @Query(
+        "SELECT * FROM file_parts WHERE accountId = :accountId AND chatId = :chatId " +
+            "AND groupSha256 = :groupSha256 ORDER BY partIndex ASC",
+    )
+    abstract suspend fun fileParts(
+        accountId: String, chatId: Long, groupSha256: String,
+    ): List<FilePartEntity>
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     abstract suspend fun upsertFileParts(parts: List<FilePartEntity>)
 
-    @Query("DELETE FROM file_parts WHERE chatId = :chatId")
-    abstract suspend fun deleteFilePartsInFolder(chatId: Long)
-
-    @Query("SELECT * FROM backup_parts WHERE mediaKey = :mediaKey ORDER BY partIndex ASC")
-    abstract suspend fun backupParts(mediaKey: String): List<BackupPartEntity>
+    @Query("DELETE FROM file_parts WHERE accountId = :accountId AND chatId = :chatId")
+    abstract suspend fun deleteFilePartsInFolder(accountId: String, chatId: Long)
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     abstract suspend fun upsertBackupPart(part: BackupPartEntity)
 
-    @Query("DELETE FROM backup_parts")
-    abstract suspend fun clearBackupParts()
-
-    @Query("DELETE FROM backup_parts WHERE mediaKey = :mediaKey")
-    abstract suspend fun deleteBackupParts(mediaKey: String)
-
     // ---- Auto Backup (Phase 2) ----
-
-    @Query("SELECT * FROM backup_items WHERE mediaKey = :mediaKey")
-    abstract suspend fun backupItem(mediaKey: String): BackupItemEntity?
-
-    @Query("SELECT * FROM backup_items")
-    abstract suspend fun backupItems(): List<BackupItemEntity>
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     abstract suspend fun upsertBackupItems(items: List<BackupItemEntity>)
@@ -327,98 +300,124 @@ abstract class IndexDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     abstract suspend fun upsertBackupItem(item: BackupItemEntity)
 
-    @Query(
-        "SELECT * FROM backup_items WHERE state IN ('pending', 'failed') " +
-            "ORDER BY dateTakenMs ASC, mediaKey ASC",
-    )
-    abstract suspend fun backupQueue(): List<BackupItemEntity>
-
-    @Query("UPDATE backup_items SET state = 'pending' WHERE state = 'uploading'")
-    abstract suspend fun resetUploadingBackupItems()
-
-    @Query(
-        "SELECT " +
-            "COALESCE(SUM(CASE WHEN state = 'done' THEN 1 ELSE 0 END), 0) AS done, " +
-            "COALESCE(SUM(CASE WHEN state IN ('pending', 'uploading') THEN 1 ELSE 0 END), 0) AS pending, " +
-            "COALESCE(SUM(CASE WHEN state = 'failed' THEN 1 ELSE 0 END), 0) AS failed " +
-            "FROM backup_items",
-    )
-    abstract fun backupCountsFlow(): Flow<BackupCounts>
-
-    @Query(
-        "SELECT COUNT(*) FROM backup_items WHERE sha256 = :sha256 " +
-            "AND sha256 IS NOT NULL AND state = 'done'",
-    )
-    abstract suspend fun backupDoneCountByHash(sha256: String): Int
-
-    @Query("SELECT * FROM backup_folders")
-    abstract suspend fun backupFolders(): List<BackupFolderEntity>
-
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     abstract suspend fun upsertBackupFolder(folder: BackupFolderEntity)
 
-    @Query("DELETE FROM backup_items")
-    abstract suspend fun clearBackupItems()
-
-    @Query("DELETE FROM backup_items WHERE mediaKey = :mediaKey")
-    abstract suspend fun deleteBackupItem(mediaKey: String)
-
-    @Query("DELETE FROM backup_folders WHERE folderKey = :folderKey")
-    abstract suspend fun deleteBackupFolderByKey(folderKey: String)
-
     /** Folder deleted: drop its backup queue rows so counts stay true and
      *  a still-selected source folder can be backed up afresh. */
-    @Query("DELETE FROM backup_items WHERE folderChatId = :chatId")
-    abstract suspend fun deleteBackupItemsInFolder(chatId: Long)
+    @Query(
+        "DELETE FROM backup_items WHERE accountId = :accountId AND folderChatId = :chatId",
+    )
+    abstract suspend fun deleteBackupItemsInFolder(accountId: String, chatId: Long)
 
     @Query(
-        "DELETE FROM backup_parts WHERE mediaKey IN " +
-            "(SELECT mediaKey FROM backup_items WHERE folderChatId = :chatId)",
+        "DELETE FROM backup_parts WHERE accountId = :accountId AND mediaKey IN " +
+            "(SELECT mediaKey FROM backup_items " +
+            "WHERE accountId = :accountId AND folderChatId = :chatId)",
     )
-    abstract suspend fun deleteBackupPartsInFolder(chatId: Long)
+    abstract suspend fun deleteBackupPartsInFolder(accountId: String, chatId: Long)
 
-    @Query("DELETE FROM backup_folders WHERE chatId = :chatId")
-    abstract suspend fun deleteBackupFolderMapping(chatId: Long)
+    @Query(
+        "DELETE FROM backup_folders WHERE accountId = :accountId AND chatId = :chatId",
+    )
+    abstract suspend fun deleteBackupFolderMapping(accountId: String, chatId: Long)
 
     /** Folder renamed: keep the source-folder mapping pointing at it, or
      *  the next backup would recreate a folder under the old name. */
-    @Query("UPDATE backup_folders SET folderName = :name WHERE chatId = :chatId")
-    abstract suspend fun updateBackupFolderName(chatId: Long, name: String)
+    @Query(
+        "UPDATE backup_folders SET folderName = :name " +
+            "WHERE accountId = :accountId AND chatId = :chatId",
+    )
+    abstract suspend fun updateBackupFolderName(
+        accountId: String, chatId: Long, name: String,
+    )
 
     @Query(
-        "UPDATE backup_items SET folderName = :name WHERE folderChatId = :chatId",
+        "UPDATE backup_items SET folderName = :name " +
+            "WHERE accountId = :accountId AND folderChatId = :chatId",
     )
-    abstract suspend fun updateBackupItemFolderName(chatId: Long, name: String)
+    abstract suspend fun updateBackupItemFolderName(
+        accountId: String, chatId: Long, name: String,
+    )
 
     // ---- Gallery delete / rename ----
 
-    @Query("DELETE FROM files WHERE chatId = :chatId AND messageId = :messageId")
-    abstract suspend fun deleteFile(chatId: Long, messageId: Long)
+    @Query(
+        "DELETE FROM files WHERE accountId = :accountId " +
+            "AND chatId = :chatId AND messageId = :messageId",
+    )
+    abstract suspend fun deleteFile(accountId: String, chatId: Long, messageId: Long)
 
     @Query(
-        "DELETE FROM file_parts WHERE chatId = :chatId AND groupSha256 = :groupSha256",
+        "DELETE FROM file_parts WHERE accountId = :accountId AND chatId = :chatId " +
+            "AND groupSha256 = :groupSha256",
     )
-    abstract suspend fun deleteFilePartsForGroup(chatId: Long, groupSha256: String)
+    abstract suspend fun deleteFilePartsForGroup(
+        accountId: String, chatId: Long, groupSha256: String,
+    )
+
+    /** Deletes ONE part row (permanent delete must stay message-specific). */
+    @Query(
+        "DELETE FROM file_parts WHERE accountId = :accountId AND chatId = :chatId " +
+            "AND groupSha256 = :groupSha256 AND messageId = :messageId",
+    )
+    abstract suspend fun deleteFilePart(
+        accountId: String, chatId: Long, groupSha256: String, messageId: Long,
+    )
 
     @Query(
-        "UPDATE files SET name = :name WHERE chatId = :chatId AND messageId = :messageId",
+        "UPDATE files SET name = :name WHERE accountId = :accountId " +
+            "AND chatId = :chatId AND messageId = :messageId",
     )
-    abstract suspend fun renameFile(chatId: Long, messageId: Long, name: String)
+    abstract suspend fun renameFile(
+        accountId: String, chatId: Long, messageId: Long, name: String,
+    )
 
     /**
      * Tombstone for a Gallery-deleted backup file: the row stays (state
      * 'deleted') so Auto Backup does not resurrect a file the user
-     * deliberately deleted. Only the copy in that folder is tombstoned.
+     * deliberately deleted. Matches broadly: the copy in that folder,
+     * plus rows whose folder was never recorded (folderChatId = 0).
      */
     @Query(
         "UPDATE backup_items SET state = 'deleted' " +
-            "WHERE sha256 = :sha256 AND folderChatId = :chatId",
+            "WHERE accountId = :accountId AND sha256 = :sha256 " +
+            "AND (folderChatId = :chatId OR folderChatId = 0)",
     )
-    abstract suspend fun markBackupDeletedByHash(sha256: String, chatId: Long)
+    abstract suspend fun markBackupDeletedByHash(
+        accountId: String, sha256: String, chatId: Long,
+    )
 
-    @Query("DELETE FROM backup_folders")
-    abstract suspend fun clearBackupFolders()
+    /** Tombstone by message, for rows whose hash was never recorded. */
+    @Query(
+        "UPDATE backup_items SET state = 'deleted' " +
+            "WHERE accountId = :accountId AND messageId = :messageId " +
+            "AND messageId != 0 AND (folderChatId = :chatId OR folderChatId = 0)",
+    )
+    abstract suspend fun markBackupDeletedByMessage(
+        accountId: String, messageId: Long, chatId: Long,
+    )
 
+    /** All backup rows with this hash (tombstone checks in the worker). */
+    @Query(
+        "SELECT * FROM backup_items WHERE accountId = :accountId AND sha256 = :sha256",
+    )
+    abstract suspend fun backupItemsByHash(
+        accountId: String, sha256: String,
+    ): List<BackupItemEntity>
+
+    /**
+     * Restoring from Trash clears the tombstone: the file is back in
+     * the Gallery, so its backup row is DONE again, not 'deleted'.
+     */
+    @Query(
+        "UPDATE backup_items SET state = 'done' " +
+            "WHERE accountId = :accountId AND sha256 = :sha256 " +
+            "AND state = 'deleted' AND (folderChatId = :chatId OR folderChatId = 0)",
+    )
+    abstract suspend fun clearBackupTombstone(
+        accountId: String, sha256: String, chatId: Long,
+    )
 
     // ---- Phase 3: accounts, Trash, offline, covers, account scope ----
 
@@ -660,14 +659,23 @@ abstract class IndexDao {
      */
     @Transaction
     open suspend fun replaceFolderIndex(
+        accountId: String,
         chatId: Long,
         files: List<FileEntity>,
         parts: List<FilePartEntity>,
     ) {
-        deleteFilesInFolder(chatId)
-        if (files.isNotEmpty()) upsertFiles(files)
-        deleteFilePartsInFolder(chatId)
-        if (parts.isNotEmpty()) upsertFileParts(parts)
+        // Defensive filter: a rescan that raced an account switch
+        // must never write another account's rows into this folder.
+        val scopedFiles = files.filter {
+            it.accountId == accountId && it.chatId == chatId
+        }
+        val scopedParts = parts.filter {
+            it.accountId == accountId && it.chatId == chatId
+        }
+        deleteFilesInFolder(accountId, chatId)
+        if (scopedFiles.isNotEmpty()) upsertFiles(scopedFiles)
+        deleteFilePartsInFolder(accountId, chatId)
+        if (scopedParts.isNotEmpty()) upsertFileParts(scopedParts)
     }
 }
 
@@ -935,9 +943,12 @@ abstract class IndexDb : RoomDatabase() {
                 MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5,
                 MIGRATION_5_6,
             )
-                // Only unknown future/older schemas fall back; 1 -> 2 keeps
-                // the index and adds the backup tables.
-                .fallbackToDestructiveMigration()
+                // No destructive fallback: migrations cover v1 -> v6,
+                // and an unknown schema must fail loudly instead of
+                // silently wiping the index, backup state and Vault
+                // rows. (Indices are deliberately not added: that
+                // needs a v7 migration + entity @Index change, which
+                // must be device-tested before it ships.)
                 .build().also { instance = it }
         }
     }

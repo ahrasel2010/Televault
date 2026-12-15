@@ -49,6 +49,54 @@ object SplitLogic {
         return parts
     }
 
+    /** True only for the exact index set 1..[totalParts] (no gaps/extras). */
+    fun isExactPartSet(indices: Collection<Int>, totalParts: Int): Boolean =
+        totalParts >= 1 && indices.toSet() == (1..totalParts).toSet()
+
+    /** One part message as seen by a rescan, for generation selection. */
+    data class PartCandidate(
+        val partIndex: Int,
+        val totalParts: Int,
+        val totalSizeBytes: Long,
+        val partSizeBytes: Long,
+        val messageId: Long,
+    )
+
+    /**
+     * Picks ONE consistent generation of a split group. The same file
+     * uploaded twice with different split thresholds leaves two
+     * generations (e.g. parts=2 and parts=3) under one group hash;
+     * merging them produced a Franken-group with wrong partCount.
+     * A generation is (totalParts, totalSizeBytes). Preference:
+     * complete exact 1..N generations first (part sizes summing to
+     * the total), then the generation with the most distinct parts,
+     * then the newest message. Returns the chosen generation's
+     * candidates, one per part index (earliest message wins).
+     */
+    fun selectGeneration(candidates: List<PartCandidate>): List<PartCandidate> {
+        if (candidates.isEmpty()) return emptyList()
+        val generations = candidates
+            .filter { it.totalParts >= 1 && it.partIndex in 1..it.totalParts }
+            .groupBy { it.totalParts to it.totalSizeBytes }
+        if (generations.isEmpty()) return emptyList()
+        fun deduped(list: List<PartCandidate>): List<PartCandidate> =
+            list.groupBy { it.partIndex }
+                .mapValues { (_, dupes) -> dupes.minByOrNull { it.messageId }!! }
+                .values.sortedBy { it.partIndex }
+        fun isComplete(list: List<PartCandidate>): Boolean {
+            val parts = deduped(list)
+            return isExactPartSet(parts.map { it.partIndex }, parts.first().totalParts) &&
+                (parts.first().totalSizeBytes <= 0 ||
+                    parts.sumOf { it.partSizeBytes } == parts.first().totalSizeBytes)
+        }
+        val ranked = generations.values.sortedWith(
+            compareByDescending<List<PartCandidate>> { isComplete(it) }
+                .thenByDescending { deduped(it).size }
+                .thenByDescending { list -> list.maxOf { it.messageId } },
+        )
+        return deduped(ranked.first())
+    }
+
     fun partFileName(originalName: String, index: Int, totalParts: Int): String =
         "$originalName.part$index-of-$totalParts"
 

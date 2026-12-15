@@ -77,7 +77,7 @@ fun MediaPickerDialog(
 
     val all = media
     val visible = remember(all, kind) {
-        all?.filter { it.kind == kind } ?: emptyList()
+        all?.filter { it.kind == kind }?.distinctBy { it.mediaKey } ?: emptyList()
     }
     val markedItems = remember(all, marked) {
         all?.filter { it.mediaKey in marked } ?: emptyList()
@@ -273,10 +273,16 @@ private fun loadPickerThumbnail(
     if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
     var sample = 1
     while (maxOf(bounds.outWidth, bounds.outHeight) / sample > 256) sample *= 2
-    return context.contentResolver.openInputStream(uri)?.use {
-        BitmapFactory.decodeStream(
-            it, null,
-            BitmapFactory.Options().apply { inSampleSize = sample },
-        )
+    return try {
+        context.contentResolver.openInputStream(uri)?.use {
+            BitmapFactory.decodeStream(
+                it, null,
+                BitmapFactory.Options().apply { inSampleSize = sample },
+            )
+        }
+    } catch (e: OutOfMemoryError) {
+        null
+    } catch (e: Exception) {
+        null
     }
 }

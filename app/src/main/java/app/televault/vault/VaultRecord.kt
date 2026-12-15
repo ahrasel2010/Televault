@@ -246,3 +246,195 @@ object VaultKeyHeader {
         }
     }
 }
+
+/** One Vault-channel message as seen in history (transport-neutral). */
+data class VaultHistoryRef(
+    val messageId: Long,
+    val caption: String?,
+    val text: String?,
+    val tdFileId: Int,
+    val dateEpochSeconds: Long = 0,
+)
+
+/**
+ * Pure sync decisions for the Vault manifest / key header / history
+ * remapping, kept Android-free so they are unit-testable.
+ *
+ * Rules that matter for correctness across phones:
+ *  - The NEWEST key-header / manifest message wins. A stored
+ *    message id is only a hint: PIN/Recovery-Key rotation may have
+ *    sent a fresh header message (edit fallback) and manifest pushes
+ *    always send a fresh message, so preferring the stored id can
+ *    resurrect stale wrapped keys or a stale manifest.
+ *  - A tombstone always wins over a record with the same id, even
+ *    one with a newer updatedAtMs: item ids are random UUIDs that
+ *    are never reused, so a "newer" copy can only be a stale phone
+ *    renaming/trashing a file another phone already deleted (or
+ *    moved out). Letting updatedAtMs win resurrects ghost files.
+ *  - Pending (not-yet-uploaded) records are never published to the
+ *    manifest and a pending-looking remote record is ignored by
+ *    other phones (legacy manifests may contain them).
+ *  - tdFileId values are local to one phone's TDLib database. On a
+ *    new phone they must be remapped from channel history, matched
+ *    by messageId first and by the code caption as a fallback.
+ */
+object VaultSyncLogic {
+
+    /** Newest first: send date, then message id as tie-breaker. */
+    fun newestFirst(history: List<VaultHistoryRef>): List<VaultHistoryRef> =
+        history.sortedWith(
+            compareByDescending<VaultHistoryRef> { it.dateEpochSeconds }
+                .thenByDescending { it.messageId },
+        )
+
+    /** Newest decodable key header in history, or null. */
+    fun newestKeyHeader(
+        history: List<VaultHistoryRef>,
+    ): Pair<VaultHistoryRef, Pair<String, String>>? {
+        for (ref in newestFirst(history)) {
+            val header = VaultKeyHeader.decode(ref.text)
+            if (header != null) return ref to header
+        }
+        return null
+    }
+
+    /** Newest manifest blob message in history, or null. */
+    fun newestManifest(
+        history: List<VaultHistoryRef>,
+        captionPrefix: String,
+    ): VaultHistoryRef? = newestFirst(history).firstOrNull {
+        it.caption?.startsWith(captionPrefix) == true && it.tdFileId != 0
+    }
+
+    /** True while the blob upload has not completed. */
+    fun isPending(record: VaultItemRecord): Boolean =
+        record.messageId == 0L && record.parts.isEmpty()
+
+    /**
+     * Records that may be published to the manifest: everything
+     * except pending uploads (by shape or by the local pending flag).
+     */
+    fun manifestRecords(
+        records: List<VaultItemRecord>,
+        pendingIds: Set<String> = emptySet(),
+    ): List<VaultItemRecord> =
+        records.filter { !isPending(it) && it.itemId !in pendingIds }
+
+    /** Merges tombstone maps (newest deletion time wins), pruned. */
+    fun mergeTombstones(
+        a: Map<String, Long>,
+        b: Map<String, Long>,
+        cutoffMs: Long,
+    ): Map<String, Long> {
+        val out = HashMap<String, Long>()
+        for ((id, at) in a + b) {
+            val prev = out[id]
+            if (prev == null || at > prev) out[id] = at
+        }
+        return out.filterValues { it >= cutoffMs }
+    }
+
+    /**
+     * Merges local + remote manifest records. Newest updatedAtMs
+     * wins per id, tombstoned ids are dropped unconditionally, and
+     * pending-looking remote records are dropped unless they are
+     * this phone's own pending item.
+     */
+    fun mergeRecords(
+        local: List<VaultItemRecord>,
+        remote: List<VaultItemRecord>,
+        tombstones: Map<String, Long>,
+        localPendingIds: Set<String> = emptySet(),
+    ): List<VaultItemRecord> {
+        val byId = LinkedHashMap<String, VaultItemRecord>()
+        local.forEach { byId[it.itemId] = it }
+        remote.forEach { record ->
+            if (isPending(record) && record.itemId !in localPendingIds) {
+                return@forEach
+            }
+            val existing = byId[record.itemId]
+            if (existing == null ||
+                record.updatedAtMs >= existing.updatedAtMs
+            ) {
+                // Never let a remote copy clear this phone's pending
+                // state by replacing the record wholesale when the
+                // local one is still uploading and newer-or-equal
+                // handling above already decided; a completed remote
+                // copy (same id) means the upload did finish.
+                byId[record.itemId] = record
+            }
+        }
+        return byId.values.filter { it.itemId !in tombstones }
+    }
+
+    /**
+     * Rewrites tdFileId fields from channel history. Matches by
+     * messageId first, then by code caption (newest match). Returns
+     * the record unchanged when history has nothing better.
+     */
+    fun remapTdFileIds(
+        record: VaultItemRecord,
+        history: List<VaultHistoryRef>,
+        itemCaptionPrefix: String,
+        partCaptionPrefix: String,
+        thumbCaptionPrefix: String,
+    ): VaultItemRecord {
+        if (history.isEmpty()) return record
+        val sorted = newestFirst(history)
+        fun byMessageOrCaption(
+            messageId: Long,
+            caption: String,
+        ): VaultHistoryRef? {
+            if (messageId != 0L) {
+                sorted.firstOrNull {
+                    it.messageId == messageId && it.tdFileId != 0
+                }?.let { return it }
+            }
+            return sorted.firstOrNull {
+                it.caption == caption && it.tdFileId != 0
+            }
+        }
+        var out = record
+        if (!record.isSplit && record.messageId != 0L) {
+            byMessageOrCaption(
+                record.messageId, "$itemCaptionPrefix${record.itemId}",
+            )?.let { ref ->
+                out = out.copy(
+                    messageId = ref.messageId, tdFileId = ref.tdFileId,
+                )
+            }
+        }
+        if (record.parts.isNotEmpty()) {
+            val total = record.parts.first().totalParts
+            out = out.copy(
+                parts = record.parts.map { part ->
+                    val ref = byMessageOrCaption(
+                        part.messageId,
+                        "$partCaptionPrefix${record.itemId}:" +
+                            "${part.partIndex}/$total",
+                    )
+                    if (ref == null) {
+                        part
+                    } else {
+                        part.copy(
+                            messageId = ref.messageId,
+                            tdFileId = ref.tdFileId,
+                        )
+                    }
+                },
+            )
+        }
+        if (record.thumbMessageId != 0L) {
+            byMessageOrCaption(
+                record.thumbMessageId,
+                "$thumbCaptionPrefix${record.itemId}",
+            )?.let { ref ->
+                out = out.copy(
+                    thumbMessageId = ref.messageId,
+                    thumbTdFileId = ref.tdFileId,
+                )
+            }
+        }
+        return out
+    }
+}

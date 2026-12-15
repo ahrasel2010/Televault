@@ -1,7 +1,12 @@
 package app.televault.ui
 
 import android.Manifest
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
+import android.os.Build
+import android.os.PersistableBundle
 import android.graphics.Bitmap
 import android.net.Uri
 import androidx.activity.compose.BackHandler
@@ -39,6 +44,7 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Tab
 import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
@@ -46,8 +52,10 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -57,17 +65,20 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.SecureFlagPolicy
+import androidx.activity.ComponentActivity
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.fragment.app.FragmentActivity
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
@@ -78,6 +89,9 @@ import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.ui.PlayerView
+import app.televault.backup.BackupPermissions
+import app.televault.backup.MediaAccess
+import app.televault.core.Diagnostics
 import app.televault.core.MediaKind
 import app.televault.core.VaultBackAction
 import app.televault.core.vaultBackAction
@@ -96,8 +110,14 @@ import java.util.Date
 import java.util.Locale
 
 /**
- * Phase 4 Private Vault tab. Screenshot blocking (FLAG_SECURE) is
- * on whenever this tab is visible; the Vault auto-locks after the
+ * Phase 4 Private Vault tab. Screenshots are blocked (FLAG_SECURE)
+ * whenever this tab is visible, EXCEPT while a Vault is unlocked
+ * and that Vault kind's own "Allow screenshots" setting is on
+ * (Vault Settings; default off, stored per account+kind so the
+ * decoy never reveals the real Vault's choice). Setup, unlock and
+ * the Recovery Key dialog stay blocked always, whatever the
+ * toggle says. Leaving the tab restores the other screens'
+ * normal (non-secure) behaviour. The Vault auto-locks after the
  * configured idle time and whenever the app leaves the foreground
  * (MainActivity). Decoy Vault looks exactly like the real one.
  */
@@ -106,16 +126,33 @@ fun VaultScreen(viewModel: AppViewModel, onExit: () -> Unit = {}) {
     val vault = viewModel.vault
     val state by vault.state.collectAsState()
     val pendingRecoveryKey by vault.pendingRecoveryKey.collectAsState()
+    val pendingRecoveryIsDecoy by vault.pendingRecoveryIsDecoy.collectAsState()
+    val context = LocalContext.current
+    // Bumped when the Settings toggle flips, so the flag below is
+    // re-read and applied immediately without a state change.
+    var screenshotSettingTick by remember { mutableIntStateOf(0) }
+    val unlockedKind = (state as? VaultState.Unlocked)?.kind
+    val screenshotsAllowed = remember(
+        unlockedKind, screenshotSettingTick, pendingRecoveryKey == null,
+    ) {
+        unlockedKind != null && pendingRecoveryKey == null &&
+            vault.allowScreenshots(unlockedKind)
+    }
+    SideEffect { viewModel.setSecureScreen(!screenshotsAllowed) }
     DisposableEffect(Unit) {
-        viewModel.setSecureScreen(true)
         vault.refresh()
         onDispose { viewModel.setSecureScreen(false) }
     }
-    LaunchedEffect(Unit) {
-        while (true) {
-            delay(15_000)
-            vault.checkAutoLock()
+    // Auto-lock runs in VaultManager (independent of this tab).
+    // Returning to the foreground ends external-flow grace (picker /
+    // document viewer) so the next backgrounding locks normally.
+    DisposableEffect(context) {
+        val activity = context as? ComponentActivity
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) vault.onForeground()
         }
+        activity?.lifecycle?.addObserver(observer)
+        onDispose { activity?.lifecycle?.removeObserver(observer) }
     }
     // System back / gesture: setup, unlock and loading leave the
     // Vault tab; the unlocked Vault layers its own back handling
@@ -142,14 +179,20 @@ fun VaultScreen(viewModel: AppViewModel, onExit: () -> Unit = {}) {
             }
             is VaultState.NotSetup -> VaultSetup(viewModel, onExit)
             is VaultState.Locked -> VaultUnlock(viewModel, current, onExit)
-            is VaultState.Unlocked -> VaultContent(viewModel, current, onExit)
+            is VaultState.Unlocked -> VaultContent(
+                viewModel, current, onExit,
+                onScreenshotSettingChanged = { screenshotSettingTick++ },
+            )
         }
     }
     // Shown over ANY Vault state: setup flips to Unlocked before the
     // key returns, so this overlay (fed by VaultManager) is the only
     // place the key reliably appears.
     if (pendingRecoveryKey != null) {
-        RecoveryKeyDialog(pendingRecoveryKey!!) {
+        RecoveryKeyDialog(
+            pendingRecoveryKey!!,
+            isDecoy = pendingRecoveryIsDecoy,
+        ) {
             vault.consumePendingRecoveryKey()
         }
     }
@@ -202,7 +245,7 @@ private fun VaultSetup(viewModel: AppViewModel, onExit: () -> Unit) {
         OutlinedTextField(
             value = pin,
             onValueChange = { pin = it.filter(Char::isDigit).take(12) },
-            label = { Text("Vault PIN (at least 4 digits)") },
+            label = { Text("Vault PIN (6+ digits recommended)") },
             visualTransformation = PasswordVisualTransformation(),
             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
             modifier = Modifier.fillMaxWidth(),
@@ -215,6 +258,14 @@ private fun VaultSetup(viewModel: AppViewModel, onExit: () -> Unit) {
             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
             modifier = Modifier.fillMaxWidth(),
         )
+        if (pin.length in 4..5) {
+            Text(
+                "Short PINs are easier to guess — 6 or more digits " +
+                    "is strongly recommended.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.error,
+            )
+        }
         if (error != null) {
             Text(error!!, color = MaterialTheme.colorScheme.error)
         }
@@ -246,22 +297,58 @@ private fun VaultSetup(viewModel: AppViewModel, onExit: () -> Unit) {
 }
 
 @Composable
-private fun RecoveryKeyDialog(recoveryKey: String, onDone: () -> Unit) {
-    val clipboard = LocalClipboardManager.current
-    var saved by remember { mutableStateOf(false) }
+private fun RecoveryKeyDialog(
+    recoveryKey: String,
+    isDecoy: Boolean = false,
+    onDone: () -> Unit,
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var saved by remember(recoveryKey, isDecoy) { mutableStateOf(false) }
+    var copied by remember(recoveryKey) { mutableStateOf(false) }
     AlertDialog(
+        // The Recovery Key is never screenshot-able, even when the
+        // Vault's "Allow screenshots" toggle is on.
+        properties = DialogProperties(
+            securePolicy = SecureFlagPolicy.SecureOn,
+        ),
         onDismissRequest = {},
-        title = { Text("Step 2 of 2 — Save your Recovery Key") },
+        title = {
+            Text(
+                if (isDecoy) {
+                    "Save your DECOY Vault Recovery Key"
+                } else {
+                    "Step 2 of 2 — Save your Recovery Key"
+                },
+            )
+        },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
-                    "This key opens the Vault if you forget the PIN. " +
-                        "It is shown only now and cannot be shown " +
-                        "again later (a new one can be created in " +
-                        "Vault Settings). Write it down somewhere " +
-                        "safe — not in a screenshot inside this phone.",
+                    (if (isDecoy) {
+                        "This is the Recovery Key for the DECOY " +
+                            "Vault only — it does not open the real " +
+                            "Vault. "
+                    } else {
+                        ""
+                    }) +
+                        "This key opens the Vault if you forget " +
+                        "the PIN. It is shown only now and cannot " +
+                        "be shown again later (a new one can be " +
+                        "created in Vault Settings). Write it down " +
+                        "somewhere safe — not in a screenshot " +
+                        "inside this phone. If the Vault locks, " +
+                        "this dialog stays until you save the key.",
                 )
                 Text(recoveryKey, style = MaterialTheme.typography.titleLarge)
+                if (copied) {
+                    Text(
+                        "Copied. The clipboard copy clears itself " +
+                            "after a minute — paste it somewhere safe " +
+                            "now.",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Checkbox(saved, { saved = it })
                     Text("I saved the Recovery Key")
@@ -273,7 +360,43 @@ private fun RecoveryKeyDialog(recoveryKey: String, onDone: () -> Unit) {
         },
         dismissButton = {
             TextButton(onClick = {
-                clipboard.setText(AnnotatedString(recoveryKey))
+                // Sensitive clipboard: hidden from clipboard preview
+                // on Android 13+, and cleared after a minute if it
+                // still holds the key.
+                val clipboard = context.getSystemService(
+                    Context.CLIPBOARD_SERVICE,
+                ) as? ClipboardManager
+                val clip = ClipData.newPlainText(
+                    "Vault Recovery Key", recoveryKey,
+                )
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    clip.description.extras = PersistableBundle().apply {
+                        putBoolean(
+                            android.content.ClipDescription
+                                .EXTRA_IS_SENSITIVE,
+                            true,
+                        )
+                    }
+                }
+                clipboard?.setPrimaryClip(clip)
+                copied = true
+                scope.launch {
+                    delay(60_000)
+                    val current = clipboard?.primaryClip
+                        ?.takeIf { it.itemCount > 0 }
+                        ?.getItemAt(0)?.text?.toString()
+                    if (current == recoveryKey) {
+                        if (Build.VERSION.SDK_INT >=
+                            Build.VERSION_CODES.P
+                        ) {
+                            clipboard.clearPrimaryClip()
+                        } else {
+                            clipboard.setPrimaryClip(
+                                ClipData.newPlainText("", ""),
+                            )
+                        }
+                    }
+                }
             }) { Text("Copy") }
         },
     )
@@ -327,46 +450,97 @@ private fun VaultUnlock(
                     }
                 },
             ) { Text(if (busy) "Unlocking…" else "Unlock") }
-            val biometric = remember { vault.biometricDecryptCipher() }
-            if (biometric != null) {
+            // Real Vault first; if its fingerprint wrap fails, the
+            // decoy wrap is tried next so a decoy fingerprint is
+            // actually reachable.
+            val biometrics = remember(state.error) {
+                vault.biometricDecryptCiphers()
+            }
+            if (biometrics.isNotEmpty()) {
                 OutlinedButton(
                     enabled = !busy,
                     onClick = {
                         val activity = context as? FragmentActivity
                             ?: return@OutlinedButton
-                        val (kind, cipher) = biometric
-                        val prompt = BiometricPrompt(
-                            activity,
-                            ContextCompat.getMainExecutor(context),
-                            object : BiometricPrompt.AuthenticationCallback() {
-                                override fun onAuthenticationSucceeded(
-                                    result: BiometricPrompt.AuthenticationResult,
-                                ) {
-                                    val authedCipher = result.cryptoObject?.cipher
-                                        ?: return
-                                    scope.launch {
-                                        if (!vault.unlockWithBiometric(
-                                                kind, authedCipher,
-                                            )
-                                        ) {
-                                            viewModel.showNotice(
-                                                "Fingerprint unlock failed; use the PIN.",
-                                            )
+                        fun promptFor(index: Int) {
+                            if (index >= biometrics.size) {
+                                vault.endExternalFlow()
+                                viewModel.showNotice(
+                                    "Fingerprint unlock failed; use the PIN.",
+                                )
+                                return
+                            }
+                            val (kind, cipher) = biometrics[index]
+                            val prompt = BiometricPrompt(
+                                activity,
+                                ContextCompat.getMainExecutor(context),
+                                object : BiometricPrompt.AuthenticationCallback() {
+                                    override fun onAuthenticationSucceeded(
+                                        result: BiometricPrompt.AuthenticationResult,
+                                    ) {
+                                        val authedCipher =
+                                            result.cryptoObject?.cipher
+                                        if (authedCipher == null) {
+                                            promptFor(index + 1)
+                                            return
+                                        }
+                                        scope.launch {
+                                            if (vault.unlockWithBiometric(
+                                                    kind, authedCipher,
+                                                )
+                                            ) {
+                                                vault.endExternalFlow()
+                                            } else {
+                                                promptFor(index + 1)
+                                            }
                                         }
                                     }
-                                }
-                            },
-                        )
-                        prompt.authenticate(
-                            BiometricPrompt.PromptInfo.Builder()
-                                .setTitle("Unlock Vault")
-                                .setNegativeButtonText("Use PIN")
-                                .build(),
-                            BiometricPrompt.CryptoObject(cipher),
-                        )
+
+                                    override fun onAuthenticationError(
+                                        errorCode: Int,
+                                        errString: CharSequence,
+                                    ) {
+                                        // Cancel / lockout: do not chain
+                                        // to the decoy prompt.
+                                        vault.endExternalFlow()
+                                    }
+                                },
+                            )
+                            runCatching {
+                                prompt.authenticate(
+                                    BiometricPrompt.PromptInfo.Builder()
+                                        .setTitle("Unlock Vault")
+                                        .setNegativeButtonText("Use PIN")
+                                        .build(),
+                                    BiometricPrompt.CryptoObject(cipher),
+                                )
+                            }.onFailure { e ->
+                                vault.endExternalFlow()
+                                Diagnostics.log(
+                                    "vault",
+                                    "biometric prompt failed: " +
+                                        "${e.javaClass.simpleName}: " +
+                                        "${e.message}",
+                                )
+                                viewModel.showNotice(
+                                    "Fingerprint prompt could not " +
+                                        "open; use the PIN.",
+                                )
+                            }
+                        }
+                        // Prompt is a system overlay; grace stops the
+                        // background lock firing underneath it.
+                        vault.beginExternalFlow()
+                        promptFor(0)
                     },
                 ) { Text("Fingerprint") }
             }
+        }
+        if (state.error != null) {
+            OutlinedButton(
+                onClick = { vault.refresh() },
+                modifier = Modifier.fillMaxWidth(),
+            ) { Text("Check again") }
         }
         if (!showRecovery) {
             OutlinedButton(
@@ -426,8 +600,10 @@ private fun VaultContent(
     viewModel: AppViewModel,
     state: VaultState.Unlocked,
     onExit: () -> Unit,
+    onScreenshotSettingChanged: () -> Unit = {},
 ) {
     val vault = viewModel.vault
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var kindTab by remember { mutableStateOf(0) }
     var showTrash by remember { mutableStateOf(false) }
@@ -441,18 +617,112 @@ private fun VaultContent(
     var renaming by remember { mutableStateOf<VaultItemRecord?>(null) }
     var confirmDelete by remember { mutableStateOf<List<VaultItemRecord>?>(null) }
 
+    // Both launchers are registered unconditionally at the top of
+    // the unlocked Vault (never inside a dialog/branch), so they
+    // are always registered before any tap can launch them.
     val documentPicker = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenMultipleDocuments(),
     ) { uris ->
         vault.endExternalFlow()
+        Diagnostics.log("vault", "document picker returned ${uris.size} file(s)")
         if (uris.isNotEmpty()) {
             if (vault.isUnlocked) {
-                vault.importUris(uris, albumName.trim())
+                runCatching { vault.importUris(uris, albumName.trim()) }
+                    .onFailure { e ->
+                        Diagnostics.log(
+                            "vault",
+                            "document import failed to start: " +
+                                "${e.javaClass.simpleName}: ${e.message}",
+                        )
+                        viewModel.showNotice(
+                            "Could not start the Vault import " +
+                                "(${e.javaClass.simpleName}). Nothing " +
+                                "was moved; try again.",
+                        )
+                    }
             } else {
                 viewModel.showNotice(
                     "Vault locked while picking — unlock and try " +
                         "again. Nothing was moved.",
                 )
+            }
+        }
+    }
+    // "Add photos/videos" must ask for media permission first,
+    // exactly like the Gallery upload picker. The Vault used to
+    // open the in-app picker directly: with no permission it
+    // showed an empty/broken picker, and any system permission
+    // UI backgrounds the app, which locks the Vault on the spot
+    // unless external-flow grace is held (see beginExternalFlow).
+    val mediaPermission = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions(),
+    ) {
+        vault.endExternalFlow()
+        Diagnostics.log("vault", "media permission flow returned")
+        // Granted or not, open the picker: it explains empty
+        // results and still offers the system file picker.
+        if (vault.isUnlocked) showMediaPicker = true
+    }
+
+    // Every external launch is guarded: a missing/disabled system
+    // picker (ActivityNotFoundException) or a launcher race must
+    // show an error, never take the whole app down with it.
+    fun launchDocumentPicker() {
+        vault.touch()
+        vault.beginExternalFlow()
+        Diagnostics.log("vault", "opening document picker")
+        runCatching { documentPicker.launch(arrayOf("*/*")) }
+            .onFailure { e ->
+                vault.endExternalFlow()
+                Diagnostics.log(
+                    "vault",
+                    "document picker launch failed: " +
+                        "${e.javaClass.simpleName}: ${e.message}",
+                )
+                viewModel.showNotice(
+                    "Could not open the file picker " +
+                        "(${e.javaClass.simpleName}). Check the " +
+                        "phone's Files app is enabled, or use " +
+                        "\"Add photos/videos\" instead.",
+                )
+            }
+    }
+
+    fun openMediaPicker() {
+        vault.touch()
+        Diagnostics.log("vault", "opening media picker")
+        if (BackupPermissions.mediaAccess(context) == MediaAccess.None) {
+            vault.beginExternalFlow()
+            runCatching {
+                mediaPermission.launch(
+                    BackupPermissions.mediaPermissionsToRequest(),
+                )
+            }.onFailure { e ->
+                vault.endExternalFlow()
+                Diagnostics.log(
+                    "vault",
+                    "media permission launch failed: " +
+                        "${e.javaClass.simpleName}: ${e.message}",
+                )
+                // Fall through to the picker: it explains the
+                // empty result and offers documents instead.
+                showMediaPicker = true
+            }
+        } else {
+            showMediaPicker = true
+        }
+    }
+
+    // Browsing the picker / Settings / viewer is activity: feed
+    // the auto-lock timer while any of them is open, so the Vault
+    // does not lock (and throw the user out) mid-pick just
+    // because the last tap was a while ago. Backgrounding still
+    // locks immediately via MainActivity.onStop.
+    LaunchedEffect(showMediaPicker, showSettings, viewing) {
+        if (showMediaPicker || showSettings || viewing != null) {
+            while (true) {
+                vault.touch()
+                delay(30_000)
             }
         }
     }
@@ -527,10 +797,11 @@ private fun VaultContent(
         }
         FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
             TextButton(onClick = {
+                vault.touch()
                 showTrash = !showTrash
                 selected = emptySet()
             }) { Text(if (showTrash) "Vault" else "Trash (${state.trashedItems.size})") }
-            TextButton(onClick = { showSettings = true }) { Text("Settings") }
+            TextButton(onClick = { vault.touch(); showSettings = true }) { Text("Settings") }
             TextButton(onClick = {
                 vault.lock()
                 onExit()
@@ -555,16 +826,16 @@ private fun VaultContent(
             // Compact: one action row; the album field only appears
             // when asked for, so the grid gets the screen.
             FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                Button(onClick = { showMediaPicker = true }) {
+                Button(onClick = { openMediaPicker() }) {
                     Text("Add photos/videos")
                 }
                 OutlinedButton(
-                    onClick = {
-                        vault.beginExternalFlow()
-                        documentPicker.launch(arrayOf("*/*"))
-                    },
+                    onClick = { launchDocumentPicker() },
                 ) { Text("Add documents") }
-                TextButton(onClick = { showAlbumField = !showAlbumField }) {
+                TextButton(onClick = {
+                    vault.touch()
+                    showAlbumField = !showAlbumField
+                }) {
                     Text(
                         if (albumName.isBlank()) {
                             "Album…"
@@ -589,7 +860,7 @@ private fun VaultContent(
             listOf("Photos", "Videos", "Documents").forEachIndexed { index, title ->
                 Tab(
                     selected = kindTab == index,
-                    onClick = { kindTab = index },
+                    onClick = { vault.touch(); kindTab = index },
                     text = { Text(title) },
                 )
             }
@@ -620,6 +891,7 @@ private fun VaultContent(
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         if (!showTrash) {
                             TextButton(onClick = {
+                                vault.touch()
                                 selectedRecords.forEach {
                                     vault.exportItem(it, removeFromVault = true)
                                 }
@@ -632,9 +904,20 @@ private fun VaultContent(
                                 selected = emptySet()
                             }) { Text("Export copy") }
                             TextButton(onClick = {
+                                vault.touch()
                                 vault.setTrashed(selectedRecords, true)
                                 selected = emptySet()
                             }) { Text("Trash") }
+                            // Pending items can be deleted directly
+                            // (or trashed first, above).
+                            val pendingSelected = selectedRecords.filter {
+                                it.messageId == 0L && it.parts.isEmpty()
+                            }
+                            if (pendingSelected.isNotEmpty()) {
+                                TextButton(onClick = {
+                                    confirmDelete = pendingSelected
+                                }) { Text("Delete pending") }
+                            }
                         } else {
                             TextButton(onClick = {
                                 vault.setTrashed(selectedRecords, false)
@@ -692,6 +975,7 @@ private fun VaultContent(
                             }
                         },
                         onLongPress = {
+                            vault.touch()
                             selected = selected + record.itemId
                         },
                     )
@@ -704,22 +988,46 @@ private fun VaultContent(
         MediaPickerDialog(
             viewModel = viewModel,
             destinationFolderName = "Vault",
-            onDismiss = { showMediaPicker = false },
+            onDismiss = { vault.touch(); showMediaPicker = false },
             onUpload = { uris ->
                 showMediaPicker = false
+                vault.touch()
                 if (uris.isNotEmpty()) {
-                    vault.importUris(uris, albumName.trim())
+                    if (!vault.isUnlocked) {
+                        viewModel.showNotice(
+                            "Vault locked while picking — unlock " +
+                                "and try again. Nothing was moved.",
+                        )
+                    } else {
+                        runCatching {
+                            vault.importUris(uris, albumName.trim())
+                        }.onFailure { e ->
+                            Diagnostics.log(
+                                "vault",
+                                "media import failed to start: " +
+                                    "${e.javaClass.simpleName}: " +
+                                    "${e.message}",
+                            )
+                            viewModel.showNotice(
+                                "Could not start the Vault import " +
+                                    "(${e.javaClass.simpleName}). " +
+                                    "Nothing was moved; try again.",
+                            )
+                        }
+                    }
                 }
             },
             onChooseFiles = {
                 showMediaPicker = false
-                vault.beginExternalFlow()
-                documentPicker.launch(arrayOf("*/*"))
+                launchDocumentPicker()
             },
         )
     }
     if (viewing != null) {
-        VaultViewer(viewModel, viewing!!) { viewing = null }
+        VaultViewer(
+            viewModel, viewing!!,
+            allowScreenshots = vault.allowScreenshots(state.kind),
+        ) { viewing = null }
     }
     if (renaming != null) {
         var name by remember(renaming) { mutableStateOf(renaming!!.meta.name) }
@@ -771,7 +1079,10 @@ private fun VaultContent(
         )
     }
     if (showSettings) {
-        VaultSettings(viewModel, state) { showSettings = false }
+        VaultSettings(
+            viewModel, state,
+            onScreenshotSettingChanged = onScreenshotSettingChanged,
+        ) { showSettings = false }
     }
 }
 
@@ -871,6 +1182,7 @@ private fun VaultGridCell(
 private fun VaultViewer(
     viewModel: AppViewModel,
     record: VaultItemRecord,
+    allowScreenshots: Boolean = false,
     onDismiss: () -> Unit,
 ) {
     val vault = viewModel.vault
@@ -879,8 +1191,19 @@ private fun VaultViewer(
     val kind = mediaKindOf(record.meta.mimeType, record.meta.name)
     var error by remember { mutableStateOf<String?>(null) }
     var opening by remember { mutableStateOf(false) }
+    val pending = record.messageId == 0L && record.parts.isEmpty()
+    LaunchedEffect(record.itemId) { vault.touch() }
 
-    Dialog(onDismissRequest = onDismiss) {
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(
+            securePolicy = if (allowScreenshots) {
+                SecureFlagPolicy.SecureOff
+            } else {
+                SecureFlagPolicy.SecureOn
+            },
+        ),
+    ) {
         Card(modifier = Modifier.fillMaxWidth()) {
             Column(
                 Modifier.padding(14.dp),
@@ -907,6 +1230,19 @@ private fun VaultViewer(
                         },
                     style = MaterialTheme.typography.bodySmall,
                 )
+                if (pending) {
+                    Text(
+                        "This file is still uploading to the Vault. " +
+                            "Resume the upload, or trash/delete it " +
+                            "from the Vault list.",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    Button(onClick = {
+                        vault.touch()
+                        vault.resumePending(record)
+                        onDismiss()
+                    }) { Text("Resume upload") }
+                }
                 when (kind) {
                     MediaKind.Photo -> {
                         val bitmap by produceState<Bitmap?>(null, record.itemId) {
@@ -969,6 +1305,7 @@ private fun VaultViewer(
                                                 ),
                                             )
                                         }.onFailure {
+                                            vault.endExternalFlow()
                                             error = "No app can open this file."
                                         }
                                     }
@@ -988,12 +1325,14 @@ private fun VaultViewer(
                     )
                 }
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    if (record.trashedAtMs == 0L) {
+                    if (record.trashedAtMs == 0L && !pending) {
                         TextButton(onClick = {
+                            vault.touch()
                             vault.exportItem(record, removeFromVault = true)
                             onDismiss()
                         }) { Text("Move out") }
                         TextButton(onClick = {
+                            vault.touch()
                             vault.exportItem(record, removeFromVault = false)
                         }) { Text("Export copy") }
                     }
@@ -1059,11 +1398,15 @@ private fun VaultVideoPlayer(
     }
     var failed by remember { mutableStateOf(false) }
     LaunchedEffect(record.itemId) {
+        viewModel.vault.touch()
         decryptor = viewModel.vault.openDecryptor(record)
         if (decryptor == null) {
             failed = true
             onError("Could not download/decrypt video.")
         }
+    }
+    DisposableEffect(record.itemId) {
+        onDispose { decryptor?.close() }
     }
     if (decryptor == null) {
         if (!failed) {
@@ -1090,6 +1433,14 @@ private fun VaultVideoPlayer(
             )
             playWhenReady = true
             prepare()
+        }
+    }
+    // Watching a video is activity: keep the auto-lock timer fed
+    // while it is actually playing.
+    LaunchedEffect(player) {
+        while (true) {
+            delay(20_000)
+            if (player.isPlaying) viewModel.vault.touch()
         }
     }
     DisposableEffect(player) {
@@ -1122,6 +1473,7 @@ private fun VaultVideoPlayer(
 private fun VaultSettings(
     viewModel: AppViewModel,
     state: VaultState.Unlocked,
+    onScreenshotSettingChanged: () -> Unit = {},
     onDismiss: () -> Unit,
 ) {
     val vault = viewModel.vault
@@ -1137,6 +1489,11 @@ private fun VaultSettings(
     var intruder by remember { mutableStateOf(vault.intruderEnabled) }
     var showIntruders by remember { mutableStateOf(false) }
     var autoLock by remember { mutableStateOf(vault.autoLockMinutes) }
+    // This Vault kind's own setting only: in the decoy this reads
+    // the decoy's value (default blocked), never the real Vault's.
+    var allowScreenshots by remember(state.kind) {
+        mutableStateOf(vault.allowScreenshots(state.kind))
+    }
 
     val cameraPermission = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission(),
@@ -1151,6 +1508,17 @@ private fun VaultSettings(
     }
 
     AlertDialog(
+        // Match the dialog window to the toggle right away: a
+        // dialog created under FLAG_SECURE keeps it until it is
+        // recreated, so flipping the switch would otherwise look
+        // like it did nothing until Settings was reopened.
+        properties = DialogProperties(
+            securePolicy = if (allowScreenshots) {
+                SecureFlagPolicy.SecureOff
+            } else {
+                SecureFlagPolicy.SecureOn
+            },
+        ),
         onDismissRequest = onDismiss,
         title = { Text("Vault settings") },
         text = {
@@ -1178,11 +1546,50 @@ private fun VaultSettings(
                 }
                 Text(
                     "The Vault also locks when the app goes to the " +
-                        "background. Screenshots are blocked in the Vault.",
+                        "background.",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+
+                Text("Screenshots", style = MaterialTheme.typography.titleSmall)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Switch(
+                        checked = allowScreenshots,
+                        onCheckedChange = { checked ->
+                            vault.touch()
+                            allowScreenshots = checked
+                            vault.setAllowScreenshots(state.kind, checked)
+                            // Apply to the Vault window immediately.
+                            onScreenshotSettingChanged()
+                        },
+                    )
+                    Text(
+                        "  Allow screenshots in this Vault",
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+                Text(
+                    if (allowScreenshots) {
+                        "Screenshots and screen recording are allowed " +
+                            "while this Vault is open. The PIN, " +
+                            "unlock and Recovery Key screens stay " +
+                            "blocked always."
+                    } else {
+                        "Screenshots are blocked in the Vault " +
+                            "(default). Turn this on only if you " +
+                            "need to capture this Vault's screens."
+                    },
                     style = MaterialTheme.typography.bodySmall,
                 )
 
                 Text("Fingerprint", style = MaterialTheme.typography.titleSmall)
+                if (state.isDecoy && vault.biometricEnabled()) {
+                    Text(
+                        "Fingerprint unlock tries the real Vault " +
+                            "first; the decoy fingerprint is tried " +
+                            "only if the real one fails.",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
                 if (vault.biometricEnabled(state.kind)) {
                     OutlinedButton(onClick = {
                         vault.disableBiometric()
@@ -1209,6 +1616,7 @@ private fun VaultSettings(
                                 override fun onAuthenticationSucceeded(
                                     result: BiometricPrompt.AuthenticationResult,
                                 ) {
+                                    vault.endExternalFlow()
                                     val authed = result.cryptoObject?.cipher
                                     message = if (authed != null &&
                                         vault.storeBiometricWrap(authed)
@@ -1218,15 +1626,34 @@ private fun VaultSettings(
                                         "Could not enable fingerprint unlock."
                                     }
                                 }
+
+                                override fun onAuthenticationError(
+                                    errorCode: Int,
+                                    errString: CharSequence,
+                                ) {
+                                    vault.endExternalFlow()
+                                }
                             },
                         )
-                        prompt.authenticate(
-                            BiometricPrompt.PromptInfo.Builder()
-                                .setTitle("Enable fingerprint unlock")
-                                .setNegativeButtonText("Cancel")
-                                .build(),
-                            BiometricPrompt.CryptoObject(cipher),
-                        )
+                        vault.beginExternalFlow()
+                        runCatching {
+                            prompt.authenticate(
+                                BiometricPrompt.PromptInfo.Builder()
+                                    .setTitle("Enable fingerprint unlock")
+                                    .setNegativeButtonText("Cancel")
+                                    .build(),
+                                BiometricPrompt.CryptoObject(cipher),
+                            )
+                        }.onFailure { e ->
+                            vault.endExternalFlow()
+                            Diagnostics.log(
+                                "vault",
+                                "biometric enable prompt failed: " +
+                                    "${e.javaClass.simpleName}: " +
+                                    "${e.message}",
+                            )
+                            message = "Fingerprint prompt could not open."
+                        }
                     }) { Text("Turn fingerprint unlock on") }
                 }
 
@@ -1290,7 +1717,7 @@ private fun VaultSettings(
                 OutlinedTextField(
                     value = newPin,
                     onValueChange = { newPin = it.filter(Char::isDigit).take(12) },
-                    label = { Text("New PIN") },
+                    label = { Text("New PIN (6+ digits recommended)") },
                     visualTransformation = PasswordVisualTransformation(),
                     keyboardOptions = KeyboardOptions(
                         keyboardType = KeyboardType.NumberPassword,
@@ -1326,7 +1753,7 @@ private fun VaultSettings(
                         onValueChange = {
                             decoyPin = it.filter(Char::isDigit).take(12)
                         },
-                        label = { Text("Decoy PIN") },
+                        label = { Text("Decoy PIN (6+ digits recommended)") },
                         visualTransformation = PasswordVisualTransformation(),
                         keyboardOptions = KeyboardOptions(
                             keyboardType = KeyboardType.NumberPassword,
@@ -1358,7 +1785,23 @@ private fun VaultSettings(
                             onCheckedChange = { checked ->
                                 if (checked) {
                                     vault.beginExternalFlow()
-                                    cameraPermission.launch(Manifest.permission.CAMERA)
+                                    runCatching {
+                                        cameraPermission.launch(
+                                            Manifest.permission.CAMERA,
+                                        )
+                                    }.onFailure { e ->
+                                        vault.endExternalFlow()
+                                        Diagnostics.log(
+                                            "vault",
+                                            "camera permission launch " +
+                                                "failed: " +
+                                                "${e.javaClass.simpleName}: " +
+                                                "${e.message}",
+                                        )
+                                        message = "Camera permission " +
+                                            "could not be requested; " +
+                                            "intruder selfie stays off."
+                                    }
                                 } else {
                                     vault.intruderEnabled = false
                                     intruder = false

@@ -140,6 +140,54 @@ object Phase3Logic {
         }
     }
 
+    // ---- Download file names (path traversal safety) ----
+
+    /**
+     * Turns an untrusted file name (Telegram caption / message file
+     * name, another user's shared file) into a single safe path
+     * segment: directory parts, "..", drive/UNC prefixes, control
+     * characters and leading dots are stripped, so joining the result
+     * onto a download directory can never escape it. Unicode letters
+     * (e.g. Bangla names) are kept. The extension survives truncation.
+     * UI download/share code must use this (or [safeChildFile]) for
+     * every name that came from Telegram.
+     */
+    fun sanitizeDownloadName(rawName: String?): String {
+        var name = (rawName ?: "")
+            .replace('\\', '/')
+            .substringAfterLast('/')
+            .replace(Regex("[\\u0000-\\u001F\\u007F]"), "_")
+            .trim()
+            .trimStart('.')
+            .trim()
+        if (name.isBlank() || name == "." || name == "..") return "file"
+        // Windows-reserved / separator leftovers inside the segment.
+        name = name.replace(Regex("[:*?\"<>|]"), "_")
+        val maxChars = 120
+        if (name.length > maxChars) {
+            val dot = name.lastIndexOf('.')
+            val ext = if (dot > 0 && name.length - dot <= 16) {
+                name.substring(dot)
+            } else {
+                ""
+            }
+            name = name.substring(0, maxChars - ext.length).trimEnd('.', ' ') + ext
+        }
+        return name.ifBlank { "file" }
+    }
+
+    /**
+     * [rawName] sanitised and joined onto [dir], or null when the
+     * result would not be a direct child of [dir] (defence in depth:
+     * canonical-path check on top of [sanitizeDownloadName]).
+     */
+    fun safeChildFile(dir: File, rawName: String?): File? {
+        val child = File(dir, sanitizeDownloadName(rawName))
+        val parent = runCatching { dir.canonicalFile }.getOrNull() ?: return null
+        val canonical = runCatching { child.canonicalFile }.getOrNull() ?: return null
+        return if (canonical.parentFile == parent) child else null
+    }
+
     // ---- Multi-account ----
 
     /**

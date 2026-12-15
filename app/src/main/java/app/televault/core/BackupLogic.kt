@@ -403,6 +403,52 @@ object BackupLogic {
     fun copyToFolderNeeded(existingChatId: Long, targetChatId: Long): Boolean =
         existingChatId != 0L && targetChatId != 0L && existingChatId != targetChatId
 
+    /**
+     * Whether a 'deleted' tombstone (user trashed/permanently deleted
+     * this content from the Gallery) blocks Auto Backup from putting
+     * it back. [tombstoneFolderChatIds] are the folders the tombstone
+     * rows point at (0 = folder unknown). Rules:
+     * - Tombstone for the target folder (or unknown folder): always
+     *   blocks, including the copy-existing-into-folder path — the
+     *   user deleted that folder's copy on purpose.
+     * - Tombstone only for other folders: blocks a fresh upload when
+     *   no live copy exists anywhere (deleting the only copy must not
+     *   be undone by the next backup run), but does not block adding
+     *   a live copy to a new source folder.
+     * Restoring from Trash clears the tombstone, so a restored file
+     * backs up normally again.
+     */
+    fun tombstoneBlocks(
+        tombstoneFolderChatIds: Collection<Long>,
+        targetChatId: Long,
+        liveCopyExists: Boolean,
+    ): Boolean {
+        if (tombstoneFolderChatIds.isEmpty()) return false
+        if (tombstoneFolderChatIds.any { it == 0L || it == targetChatId }) {
+            return true
+        }
+        return !liveCopyExists
+    }
+
+    /**
+     * Whether a DONE backup row still proves a backup: the target
+     * folder must still exist and a complete, non-trashed indexed
+     * file with the item's hash must still be present. A DONE row
+     * alone proves nothing (folder/message may have been deleted in
+     * Telegram since); when this returns false the item is requeued.
+     */
+    fun doneStillValid(
+        itemFolderChatId: Long,
+        knownFolderChatIds: Set<Long>,
+        hashInIndex: Boolean,
+    ): Boolean {
+        if (!hashInIndex) return false
+        if (itemFolderChatId != 0L && itemFolderChatId !in knownFolderChatIds) {
+            return false
+        }
+        return true
+    }
+
     /** Telegram's per-file limit: 2 GB free, 4 GB Premium. */
     fun maxUploadBytes(isPremium: Boolean): Long =
         if (isPremium) 4_000_000_000L else 2_000_000_000L

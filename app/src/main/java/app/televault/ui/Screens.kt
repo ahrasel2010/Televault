@@ -7,6 +7,7 @@ import android.os.Environment
 import android.provider.Settings
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
@@ -60,6 +61,9 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -109,6 +113,14 @@ fun TeleVaultApp(viewModel: AppViewModel) {
         val localFolders by viewModel.folders.collectAsState()
         val hasLocalIndex = !localFiles.isNullOrEmpty() ||
             !localFolders.isNullOrEmpty()
+        // Auth screens are never a dead end: with another account
+        // saved, or a local index present, the user can switch
+        // account or browse saved files offline instead of being
+        // forced through this login (or a destructive reset).
+        var offlineOverride by rememberSaveable { mutableStateOf(false) }
+        LaunchedEffect(authState) {
+            if (authState == AuthState.Ready) offlineOverride = false
+        }
 
         Column(
             modifier = Modifier
@@ -128,11 +140,29 @@ fun TeleVaultApp(viewModel: AppViewModel) {
             }
 
             when {
+                offlineOverride && hasLocalIndex -> Column(
+                    Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    StatusCard(
+                        "Offline view of your saved files. Log in to " +
+                            "upload, download or change anything.",
+                    )
+                    OutlinedButton(
+                        onClick = { offlineOverride = false },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) { Text("Back to login") }
+                    Box(Modifier.weight(1f)) { MainScreen(viewModel) }
+                }
                 !hasCredentials -> Column(
                     Modifier.verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     SetupScreen(viewModel)
+                    AuthAlternatives(
+                        viewModel, hasLocalIndex,
+                        onOffline = { offlineOverride = true },
+                    )
                     DiagnosticsCard()
                 }
                 else -> when (val state = authState) {
@@ -141,28 +171,74 @@ fun TeleVaultApp(viewModel: AppViewModel) {
                             // Offline / still connecting: the saved
                             // index, thumbnails and downloaded files
                             // work without any network.
-                            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Column(
+                                Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
                                 StatusCard(
                                     "Connecting… showing your saved files. " +
                                         "Downloaded files open offline; " +
                                         "uploads and downloads wait for connection.",
                                 )
-                                MainScreen(viewModel)
+                                Box(Modifier.weight(1f)) {
+                                    MainScreen(viewModel)
+                                }
                             }
                         } else {
                             AuthStatusWithReset(
                                 viewModel, "Starting Telegram engine…",
                             )
                         }
-                    AuthState.WaitPhoneNumber -> PhoneScreen(viewModel)
-                    is AuthState.WaitCode -> CodeScreen(viewModel, state)
-                    is AuthState.WaitPassword -> PasswordScreen(viewModel, state)
-                    is AuthState.Unsupported ->
+                    AuthState.WaitPhoneNumber -> Column(
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        PhoneScreen(viewModel)
+                        AuthAlternatives(
+                            viewModel, hasLocalIndex,
+                            onOffline = { offlineOverride = true },
+                        )
+                    }
+                    is AuthState.WaitCode -> Column(
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        CodeScreen(viewModel, state)
+                        AuthAlternatives(
+                            viewModel, hasLocalIndex,
+                            onOffline = { offlineOverride = true },
+                        )
+                    }
+                    is AuthState.WaitPassword -> Column(
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        PasswordScreen(viewModel, state)
+                        AuthAlternatives(
+                            viewModel, hasLocalIndex,
+                            onOffline = { offlineOverride = true },
+                        )
+                    }
+                    is AuthState.Unsupported -> Column(
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
                         AuthStatusWithReset(viewModel, state.description)
-                    AuthState.Ready -> MainScreen(viewModel)
+                        AuthAlternatives(
+                            viewModel, hasLocalIndex,
+                            onOffline = { offlineOverride = true },
+                        )
+                    }
+                    AuthState.Ready -> Box(Modifier.weight(1f)) {
+                        MainScreen(viewModel)
+                    }
                     AuthState.LoggingOut -> StatusCard("Logging out…")
                     AuthState.Closing -> StatusCard("Closing…")
-                    AuthState.Closed -> ClosedScreen(viewModel)
+                    AuthState.Closed -> Column(
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        ClosedScreen(viewModel)
+                        AuthAlternatives(
+                            viewModel, hasLocalIndex,
+                            onOffline = { offlineOverride = true },
+                        )
+                    }
                 }
             }
         }
@@ -419,6 +495,47 @@ private fun CopyRow(
     }
 }
 
+/**
+ * Escape hatch on auth/setup screens: switch to another saved
+ * account, or browse the saved index offline. Renders nothing when
+ * neither is possible.
+ */
+@Composable
+private fun AuthAlternatives(
+    viewModel: AppViewModel,
+    hasLocalIndex: Boolean,
+    onOffline: () -> Unit,
+) {
+    val accounts by viewModel.accounts.collectAsState()
+    val others = accounts.filter { !it.isActive && it.hasCredentials }
+    if (others.isEmpty() && !hasLocalIndex) return
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(
+            Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text("Other options", style = MaterialTheme.typography.titleMedium)
+            others.forEach { account ->
+                OutlinedButton(
+                    onClick = { viewModel.switchAccount(account.slotId) },
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        "Switch to " +
+                            account.displayName.ifBlank { "other account" },
+                    )
+                }
+            }
+            if (hasLocalIndex) {
+                OutlinedButton(
+                    onClick = onOffline,
+                    modifier = Modifier.fillMaxWidth(),
+                ) { Text("View saved files offline") }
+            }
+        }
+    }
+}
+
 @Composable
 private fun PhoneScreen(viewModel: AppViewModel) {
     var phone by remember { mutableStateOf("+880") }
@@ -560,7 +677,8 @@ private fun AuthStatusWithReset(viewModel: AppViewModel, text: String) {
 
 @Composable
 private fun MainScreen(viewModel: AppViewModel) {
-    var tab by remember { mutableStateOf(0) }
+    var tab by rememberSaveable { mutableStateOf(0) }
+    val tabStateHolder = rememberSaveableStateHolder()
     val connection by viewModel.repository.connection.collectAsState()
     val authState by viewModel.repository.authState.collectAsState()
     // Transfer state is collected inside TransferCard only: collecting
@@ -569,7 +687,10 @@ private fun MainScreen(viewModel: AppViewModel) {
 
     val notice by viewModel.notice.collectAsState()
     val channelOpStatus by viewModel.repository.channelOpStatus.collectAsState()
-    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+    Column(
+        Modifier.fillMaxSize(),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
         if (authState == AuthState.Ready && connection != "Connected") {
             Card(modifier = Modifier.fillMaxWidth()) {
                 Text(
@@ -610,13 +731,23 @@ private fun MainScreen(viewModel: AppViewModel) {
                 Tab(selected = tab == index, onClick = { tab = index }, text = { Text(title) })
             }
         }
-        when (tab) {
-            0 -> GalleryScreen(viewModel)
-            1 -> SearchScreen(viewModel)
-            2 -> FoldersScreen(viewModel)
-            3 -> VaultScreen(viewModel, onExit = { tab = 0 })
-            4 -> FilesTab(viewModel, onExit = { tab = 0 })
-            else -> SettingsScreen(viewModel)
+        Box(Modifier.weight(1f)) {
+            // Preserve each tab's state (scroll, filters, file-manager
+            // folder) across switches. The Vault tab is excluded on
+            // purpose: its sensitive entry state must not be retained.
+            if (tab == 3) {
+                VaultScreen(viewModel, onExit = { tab = 0 })
+            } else {
+                tabStateHolder.SaveableStateProvider(tab) {
+                    when (tab) {
+                        0 -> GalleryScreen(viewModel)
+                        1 -> SearchScreen(viewModel)
+                        2 -> FoldersScreen(viewModel)
+                        4 -> FilesTab(viewModel, onExit = { tab = 0 })
+                        else -> SettingsScreen(viewModel)
+                    }
+                }
+            }
         }
     }
 }
@@ -639,9 +770,19 @@ private fun FilesTab(viewModel: AppViewModel, onExit: () -> Unit = {}) {
     var downloadDir by remember { mutableStateOf<java.io.File?>(null) }
     var downloadSearch by remember { mutableStateOf("") }
 
+    val fmOperation by viewModel.fmOperation.collectAsState()
     FileManagerScreen(
         onUploadFiles = { uploadFiles = it },
         onUploadFolder = { viewModel.onFolderPathPicked(it) },
+        onUploadFolders = { viewModel.onFoldersPathPicked(it) },
+        fmOperation = fmOperation,
+        onTryStartOperation = { title, count ->
+            viewModel.tryStartFmOperation(title, count)
+        },
+        onRegisterOperationJob = { viewModel.registerFmOperationJob(it) },
+        onUpdateOperation = { viewModel.updateFmOperation(it) },
+        onFinishOperation = { viewModel.finishFmOperation(it) },
+        onCancelOperation = { viewModel.cancelFmOperation() },
         onDownloadHere = {
             downloadSearch = ""
             downloadDir = it
@@ -968,8 +1109,21 @@ private fun GalleryScreen(viewModel: AppViewModel) {
             mimeOf = { it.mimeType },
         )
     }
-    val markedFiles = remember(files, marked) {
-        files.filter { fileKey(it) in marked }
+    // Actions act only on currently visible marked files: a file
+    // hidden by the folder/kind filter is never deleted/shared/etc.
+    val markedFiles = remember(visible, marked) {
+        visible.filter { fileKey(it) in marked }
+    }
+    // Back clears selection first, then the folder filter.
+    BackHandler(enabled = marked.isNotEmpty() || folderFilter != null) {
+        when {
+            marked.isNotEmpty() -> marked = emptySet()
+            folderFilter != null -> folderFilter = null
+        }
+    }
+    val galleryGridState = rememberLazyGridState()
+    LaunchedEffect(kind, folderFilter) {
+        galleryGridState.scrollToItem(0)
     }
     val grouped = remember(visible) {
         visible.groupBy {
@@ -1005,7 +1159,10 @@ private fun GalleryScreen(viewModel: AppViewModel) {
         }
     }
 
-    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+    Column(
+        Modifier.fillMaxSize(),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
         Row(
             modifier = Modifier.horizontalScroll(rememberScrollState()),
             horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -1155,9 +1312,15 @@ private fun GalleryScreen(viewModel: AppViewModel) {
         } else {
             LazyVerticalGrid(
                 columns = GridCells.Fixed(3),
+                state = galleryGridState,
                 horizontalArrangement = Arrangement.spacedBy(4.dp),
                 verticalArrangement = Arrangement.spacedBy(4.dp),
-                modifier = Modifier.fillMaxSize(),
+                // weight(1f), not fillMaxSize: the grid takes the
+                // remaining space instead of squeezing the cards
+                // and filter rows above it.
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth(),
             ) {
                 grouped.forEach { (_, dayFiles) ->
                     item(span = { GridItemSpan(maxLineSpan) }) {
@@ -1192,7 +1355,11 @@ private fun GalleryScreen(viewModel: AppViewModel) {
             onDismissRequest = { chooseFolderForUpload = false },
             title = { Text("Upload to folder") },
             text = {
-                Column {
+                Column(
+                    modifier = Modifier
+                        .heightIn(max = 420.dp)
+                        .verticalScroll(rememberScrollState()),
+                ) {
                     folders.forEach { folder ->
                         TextButton(onClick = {
                             chooseFolderForUpload = false
@@ -1391,8 +1558,19 @@ private fun FolderBrowserDialog(
     val context = LocalContext.current
     var refreshTick by remember { mutableStateOf(0) }
     val hasAllFilesAccess = remember(refreshTick) {
-        Build.VERSION.SDK_INT < 30 || Environment.isExternalStorageManager()
+        if (Build.VERSION.SDK_INT >= 30) {
+            Environment.isExternalStorageManager()
+        } else {
+            // No All-files-access toggle pre-Android 11: the legacy
+            // runtime permission decides, honestly.
+            androidx.core.content.ContextCompat.checkSelfPermission(
+                context, android.Manifest.permission.READ_EXTERNAL_STORAGE,
+            ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+        }
     }
+    val legacyPermission = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions(),
+    ) { refreshTick++ }
     val storageRoot = remember { Environment.getExternalStorageDirectory() }
     var currentDir by remember { mutableStateOf(storageRoot) }
     var showLargeConfirm by remember { mutableStateOf(false) }
@@ -1409,14 +1587,35 @@ private fun FolderBrowserDialog(
         if (!hasAllFilesAccess) return@produceState
         value = withContext(Dispatchers.IO) {
             val dirs = currentDir.listFiles()
-                ?.filter { it.isDirectory }
+                ?.filter { it.isDirectory && !FmSafety.isSymlink(it) }
                 ?: emptyList()
+            // Iterative count: never follows a symlinked folder,
+            // each canonical directory once (no symlink cycles).
             val count = runCatching {
-                currentDir.walkTopDown()
-                    .onEnter { dir ->
-                        dir == currentDir || !GalleryLogic.isHiddenFolder(dir.name)
+                var total = 0
+                val visited = HashSet<String>()
+                val stack = ArrayDeque<Pair<File, Int>>()
+                stack.addLast(currentDir to 0)
+                var guard = 0
+                while (stack.isNotEmpty() && guard++ < 500_000) {
+                    val (dir, depth) = stack.removeLast()
+                    if (depth > 64) continue
+                    if (!visited.add(FmSafety.canonical(dir).path)) continue
+                    dir.listFiles()?.forEach { child ->
+                        when {
+                            FmSafety.isSymlink(child) -> {
+                                if (child.isFile) total++
+                            }
+                            child.isDirectory -> {
+                                if (!GalleryLogic.isHiddenFolder(child.name)) {
+                                    stack.addLast(child to depth + 1)
+                                }
+                            }
+                            child.isFile -> total++
+                        }
                     }
-                    .count { it.isFile }
+                }
+                total
             }.getOrDefault(0)
             Listing(GalleryLogic.sortPickerFolders(dirs), count)
         }
@@ -1448,9 +1647,30 @@ private fun FolderBrowserDialog(
                         style = MaterialTheme.typography.bodySmall,
                     )
                     Button(
-                        onClick = { openAllFilesAccessSettings(context) },
+                        onClick = {
+                            if (Build.VERSION.SDK_INT < 30) {
+                                legacyPermission.launch(
+                                    arrayOf(
+                                        android.Manifest.permission
+                                            .READ_EXTERNAL_STORAGE,
+                                        android.Manifest.permission
+                                            .WRITE_EXTERNAL_STORAGE,
+                                    ),
+                                )
+                            } else {
+                                openAllFilesAccessSettings(context)
+                            }
+                        },
                         modifier = Modifier.fillMaxWidth(),
-                    ) { Text("Grant All files access") }
+                    ) {
+                        Text(
+                            if (Build.VERSION.SDK_INT < 30) {
+                                "Allow storage permission"
+                            } else {
+                                "Grant All files access"
+                            },
+                        )
+                    }
                     OutlinedButton(
                         onClick = { refreshTick++ },
                         modifier = Modifier.fillMaxWidth(),
@@ -2069,6 +2289,16 @@ private fun FoldersScreen(viewModel: AppViewModel) {
             title = "New folder",
             initial = "",
             confirmLabel = "Create",
+            validate = { name ->
+                if (folders.any {
+                        it.name.equals(name.trim(), ignoreCase = true)
+                    }
+                ) {
+                    "A folder with that name already exists."
+                } else {
+                    null
+                }
+            },
             onDismiss = { showCreate = false },
             onConfirm = {
                 showCreate = false
@@ -2081,6 +2311,17 @@ private fun FoldersScreen(viewModel: AppViewModel) {
             title = "Rename folder",
             initial = folder.name,
             confirmLabel = "Rename",
+            validate = { name ->
+                if (folders.any {
+                        it.chatId != folder.chatId &&
+                            it.name.equals(name.trim(), ignoreCase = true)
+                    }
+                ) {
+                    "A folder with that name already exists."
+                } else {
+                    null
+                }
+            },
             onDismiss = { renameTarget = null },
             onConfirm = {
                 renameTarget = null
@@ -2137,24 +2378,40 @@ internal fun NameDialog(
     onDismiss: () -> Unit,
     onConfirm: (String) -> Unit,
     label: String = "Folder name",
+    validate: (String) -> String? = { null },
 ) {
     var name by remember { mutableStateOf(initial) }
+    val error = if (name == initial && initial.isNotEmpty()) {
+        null
+    } else {
+        validate(name)
+    }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(title) },
         text = {
-            OutlinedTextField(
-                value = name,
-                onValueChange = { name = it },
-                label = { Text(label) },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth(),
-            )
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                OutlinedTextField(
+                    value = name,
+                    onValueChange = { name = it },
+                    label = { Text(label) },
+                    singleLine = true,
+                    isError = error != null,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                if (error != null) {
+                    Text(
+                        error,
+                        color = MaterialTheme.colorScheme.error,
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
+            }
         },
         confirmButton = {
             Button(
                 onClick = { onConfirm(name) },
-                enabled = name.isNotBlank(),
+                enabled = name.isNotBlank() && error == null,
             ) { Text(confirmLabel) }
         },
         dismissButton = {
@@ -2293,18 +2550,31 @@ internal fun rememberBitmap(path: String?, maxSize: Int = 384): Bitmap? {
             null
         } else {
             withContext(Dispatchers.IO) {
-                runCatching {
-                    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                try {
+                    val bounds = BitmapFactory.Options()
+                        .apply { inJustDecodeBounds = true }
                     BitmapFactory.decodeFile(path, bounds)
-                    var sample = 1
-                    while (maxOf(bounds.outWidth, bounds.outHeight) / sample > maxSize) {
-                        sample *= 2
+                    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
+                        null
+                    } else {
+                        var sample = 1
+                        while (
+                            maxOf(bounds.outWidth, bounds.outHeight) /
+                            sample > maxSize
+                        ) {
+                            sample *= 2
+                        }
+                        BitmapFactory.decodeFile(
+                            path,
+                            BitmapFactory.Options()
+                                .apply { inSampleSize = sample },
+                        )
                     }
-                    BitmapFactory.decodeFile(
-                        path,
-                        BitmapFactory.Options().apply { inSampleSize = sample },
-                    )
-                }.getOrNull()
+                } catch (e: OutOfMemoryError) {
+                    null
+                } catch (e: Exception) {
+                    null
+                }
             }
         }
     }

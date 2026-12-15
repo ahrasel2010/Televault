@@ -319,18 +319,18 @@ fun StreamingVideoPlayer(
         Box(modifier = Modifier.fillMaxWidth()) {
             AndroidView(
                 factory = { ctx ->
-                    PlayerView(ctx).apply {
+                    // Inflated from XML for app:surface_type=
+                    // "texture_view" (media3 has no setSurfaceType
+                    // API): a SurfaceView inside a Compose dialog
+                    // can stay black (audio only) because its
+                    // separate window layer does not composite with
+                    // the dialog. TextureView renders in the normal
+                    // view hierarchy.
+                    (android.view.LayoutInflater.from(ctx).inflate(
+                        app.televault.R.layout.player_texture,
+                        null,
+                    ) as PlayerView).apply {
                         this.player = player
-                        useController = true
-                        // TextureView, not the default SurfaceView:
-                        // a SurfaceView inside a Compose dialog can
-                        // stay black (audio only) on some devices
-                        // because its separate window layer does not
-                        // composite with the dialog. TextureView
-                        // renders in the normal view hierarchy.
-                        setSurfaceType(PlayerView.SURFACE_TYPE_TEXTURE_VIEW)
-                        resizeMode =
-                            androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_FIT
                     }
                 },
                 modifier = Modifier

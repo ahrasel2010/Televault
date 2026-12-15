@@ -149,12 +149,15 @@ fun TeleVaultApp(viewModel: AppViewModel) {
                                 MainScreen(viewModel)
                             }
                         } else {
-                            StatusCard("Starting Telegram engine…")
+                            AuthStatusWithReset(
+                                viewModel, "Starting Telegram engine…",
+                            )
                         }
                     AuthState.WaitPhoneNumber -> PhoneScreen(viewModel)
                     is AuthState.WaitCode -> CodeScreen(viewModel, state)
                     is AuthState.WaitPassword -> PasswordScreen(viewModel, state)
-                    is AuthState.Unsupported -> StatusCard(state.description)
+                    is AuthState.Unsupported ->
+                        AuthStatusWithReset(viewModel, state.description)
                     AuthState.Ready -> MainScreen(viewModel)
                     AuthState.LoggingOut -> StatusCard("Logging out…")
                     AuthState.Closing -> StatusCard("Closing…")
@@ -508,10 +511,48 @@ private fun ClosedScreen(viewModel: AppViewModel) {
 
 @Composable
 private fun ResetButton(viewModel: AppViewModel) {
+    var showConfirm by remember { mutableStateOf(false) }
     OutlinedButton(
-        onClick = { viewModel.resetSetup() },
+        onClick = { showConfirm = true },
         modifier = Modifier.fillMaxWidth(),
     ) { Text("Reset setup") }
+    if (showConfirm) {
+        AlertDialog(
+            onDismissRequest = { showConfirm = false },
+            title = { Text("Reset setup?") },
+            text = {
+                Text(
+                    "This logs out and deletes the saved API keys, " +
+                        "session and local index on this phone. Files " +
+                        "on Telegram are NOT deleted; log in again to " +
+                        "get them back. You will need your api_id/" +
+                        "api_hash again.",
+                )
+            },
+            confirmButton = {
+                Button(onClick = {
+                    showConfirm = false
+                    viewModel.resetSetup()
+                }) { Text("Reset") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showConfirm = false }) {
+                    Text("Cancel")
+                }
+            },
+        )
+    }
+}
+
+/** Status text with a way out: no auth screen is a dead end. */
+@Composable
+private fun AuthStatusWithReset(viewModel: AppViewModel, text: String) {
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(text)
+            ResetButton(viewModel)
+        }
+    }
 }
 
 // ---- Phase 1 main UI ----

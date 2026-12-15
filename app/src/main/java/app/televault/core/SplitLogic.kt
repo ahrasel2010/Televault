@@ -119,15 +119,20 @@ data class PartMeta(
         fun enc(s: String): String =
             URLEncoder.encode(s, StandardCharsets.UTF_8.name()).replace("+", "%20")
         var shortName = name
+        var shortPath = relativePath
         fun build(): String =
             "MS1P|group=$groupSha256|part=$partIndex|parts=$totalParts" +
                 "|name=${enc(shortName)}|size=$totalSizeBytes|sha256=$sha256" +
                 "|psha256=$partSha256|psize=$partSizeBytes|ts=$epochSeconds" +
                 "|mime=${enc(mimeType)}" +
                 (if (durationSeconds > 0) "|dur=$durationSeconds" else "") +
-                (if (relativePath.isNotBlank()) "|rp=${enc(relativePath)}" else "")
+                (if (shortPath.isNotBlank()) "|rp=${enc(shortPath)}" else "")
         var caption = build()
-        while (caption.length > FileMeta.CAPTION_LIMIT && shortName.isNotEmpty()) {
+        while (caption.length > FileMeta.CAPTION_LIMIT && shortPath.isNotEmpty()) {
+            shortPath = shortPath.dropLast(maxOf(1, shortPath.length / 4))
+            caption = build()
+        }
+        while (caption.length > FileMeta.CAPTION_LIMIT && shortName.length > 1) {
             shortName = shortName.dropLast(maxOf(1, shortName.length / 4))
             caption = build()
         }

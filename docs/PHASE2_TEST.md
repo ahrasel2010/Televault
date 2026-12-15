@@ -1,7 +1,7 @@
 # Phase 2 — Auto Backup + বড় ফাইল (split) ফোনে টেস্ট checklist
 
 APK: GitHub Actions artifact থেকে নামিয়ে install করো।
-**0.2.2-phase2 update:** আগেরটার ওপরেই update install হবে (stable
+**0.2.3-phase2 update:** আগেরটার ওপরেই update install হবে (stable
 signing), uninstall লাগবে না, ডাটা/লগইন থাকবে। (Phase 2-র প্রথম build-এর
 সময় একবার uninstall লেগেছিল; সেটা হয়ে গেছে।)
 

@@ -226,3 +226,35 @@ class KnownFolderOptInTest {
         assertFalse(photo("res/raw/", "raw"))
     }
 }
+
+class CaptionLimitRegressionTest {
+    @Test
+    fun deepRelativePathCaptionStillFits() {
+        val meta = FileMeta(
+            name = "ভিডিও ফাইল.mp4",
+            sizeBytes = 123L,
+            sha256 = "e".repeat(64),
+            epochSeconds = 1_767_000_000L,
+            mimeType = "video/mp4",
+            durationSeconds = 10,
+            relativePath = "খুব/গভীর/ফোল্ডার/".repeat(60),
+        )
+        val caption = meta.encodeCaption()
+        assertTrue(caption.length <= FileMeta.CAPTION_LIMIT)
+        val decoded = FileMeta.decodeCaption(caption)
+        assertEquals(meta.sha256, decoded?.sha256)
+        assertEquals(meta.sizeBytes, decoded?.sizeBytes)
+    }
+
+    @Test
+    fun registryDecodeSkipsCorruptEntries() {
+        val text = "TVREG1 {\"folders\":[" +
+            "{\"chatId\":0,\"name\":\"bad\",\"createdAt\":1}," +
+            "{\"chatId\":-1001,\"name\":\"Camera\",\"createdAt\":2}," +
+            "{\"chatId\":-1001,\"name\":\"Camera again\",\"createdAt\":3}," +
+            "{\"chatId\":-1002,\"name\":\"\",\"createdAt\":4}]}"
+        val folders = app.televault.core.Registry.decode(text)
+        assertEquals(1, folders?.size)
+        assertEquals("Camera", folders?.first()?.name)
+    }
+}

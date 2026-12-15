@@ -64,7 +64,12 @@ object Registry {
             val name = extractString(obj, "name") ?: return null
             val createdAt = Regex("\"createdAt\"\\s*:\\s*(-?\\d+)").find(obj)
                 ?.groupValues?.get(1)?.toLongOrNull() ?: 0L
-            folders.add(FolderInfo(chatId, name, createdAt))
+            // Skip corrupt entries instead of inventing folders.
+            if (chatId != 0L && name.isNotBlank() &&
+                folders.none { it.chatId == chatId }
+            ) {
+                folders.add(FolderInfo(chatId, name, createdAt))
+            }
             i = end + 1
         }
         return folders

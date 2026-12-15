@@ -263,13 +263,17 @@ class TelegramRepository(
                     val err = update.error
                     Diagnostics.log("upload", "send failed [${err.code}] ${err.message}")
                     val flood = TransferLogic.floodWaitSeconds(err.message)
-                    val chat = _testChat.value
+                    // Retry into the folder this upload belongs to —
+                    // never the Phase0 test channel.
+                    val targetChatId = uploadChatId
                     val meta = uploadMeta
-                    if (flood != null && chat != null && meta != null &&
+                    if (flood != null && targetChatId != 0L && meta != null &&
                         floodAttempts < TransferLogic.MAX_FLOOD_RETRIES
                     ) {
                         scheduleFloodRetry(flood, uploadGeneration) {
-                            sendUploadedMessage(chat.chatId, uploadFileId, meta, uploadGeneration)
+                            sendUploadedMessage(
+                                targetChatId, uploadFileId, meta, uploadGeneration,
+                            )
                         }
                     } else {
                         _transfer.update {
@@ -364,6 +368,21 @@ class TelegramRepository(
         updatesJob?.cancel()
         updatesJob = null
         client = null
+        watchdogJob?.cancel()
+        retryJob?.cancel()
+        uploadGeneration++
+        synchronized(uploadQueueLock) {
+            uploadQueue.clear()
+            queueProcessing = false
+        }
+        if (isTransferBusy()) {
+            _transfer.value = TransferState(
+                phase = TransferPhase.Failed,
+                message = "Connection closed. Log in again and retry.",
+                retryableUpload = true,
+            )
+            failAwaited()
+        }
         _me.value = null
         _testChat.value = null
         foldersLoaded = false
@@ -458,6 +477,26 @@ class TelegramRepository(
     /** Close client and wipe session + credentials so setup can start over. */
     fun resetEverything(onDone: () -> Unit) {
         scope.launch {
+            // Stop every piece of old-session work first: a flood
+            // retry or pending channel op must never execute against
+            // the next account/session.
+            watchdogJob?.cancel()
+            retryJob?.cancel()
+            uploadGeneration++
+            synchronized(uploadQueueLock) {
+                uploadQueue.clear()
+                queueProcessing = false
+            }
+            synchronized(channelOpQueue) { channelOpQueue.clear() }
+            runCatching {
+                channelOpPrefs.edit().clear().commit()
+            }
+            runCatching {
+                val store = app.televault.data.BackupSettingsStore.get(context)
+                store.update { it.copy(enabled = false, paused = false) }
+                app.televault.backup.BackupScheduler.cancelAll(context)
+                app.televault.backup.BackupProgress.cancelRequested.set(true)
+            }
             val c = client
             if (c != null) {
                 runCatching { c.send(TdApi.Close()) }
@@ -475,7 +514,10 @@ class TelegramRepository(
             withContext(Dispatchers.IO) {
                 File(context.filesDir, "tdlib").deleteRecursively()
                 File(context.filesDir, "tdlib-files").deleteRecursively()
+                File(context.filesDir, "downloads").deleteRecursively()
+                File(context.filesDir, "thumbnails").deleteRecursively()
                 File(context.cacheDir, "uploads").deleteRecursively()
+                File(context.cacheDir, "backup").deleteRecursively()
             }
             runCatching {
                 dao.clearFiles(); dao.clearFolders()
@@ -641,6 +683,15 @@ class TelegramRepository(
             _transfer.value = TransferState(
                 phase = TransferPhase.Failed,
                 message = "Folder not ready yet.",
+            )
+            onDone?.invoke(false)
+            return false
+        }
+        if (meta.sizeBytes <= 0) {
+            _transfer.value = TransferState(
+                phase = TransferPhase.Failed,
+                fileName = meta.name,
+                message = "Empty (0-byte) files cannot be uploaded.",
             )
             onDone?.invoke(false)
             return false
@@ -1011,16 +1062,30 @@ class TelegramRepository(
                 Diagnostics.log("upload", "upload started in ${System.currentTimeMillis() - startedAt} ms")
                 startWatchdog(chatId, generation)
             }
-        } catch (e: TdException) {
+        } catch (e: Exception) {
             if (generation != uploadGeneration) return
+            if (e is kotlinx.coroutines.CancellationException) throw e
             Diagnostics.log("upload", "preliminary upload failed: ${e.message}")
-            val flood = e.floodWaitSeconds
+            val tdError = e as? TdException
+            if (tdError == null) {
+                _transfer.update {
+                    it.copy(
+                        phase = TransferPhase.Failed, speedBps = 0,
+                        message = "Upload failed: ${e.message}",
+                        retryableUpload = true,
+                    )
+                }
+                failAwaited()
+                return
+            }
+            val e2 = tdError
+            val flood = e2.floodWaitSeconds
             if (flood != null && floodAttempts < TransferLogic.MAX_FLOOD_RETRIES) {
                 scheduleFloodRetry(flood, generation) { preliminaryUpload(chatId, generation) }
             } else {
                 _transfer.update {
                     it.copy(phase = TransferPhase.Failed, speedBps = 0,
-                        message = "Upload failed: ${e.message}", retryableUpload = true)
+                        message = "Upload failed: ${e2.message}", retryableUpload = true)
                 }
                 failAwaited()
             }
@@ -1036,6 +1101,7 @@ class TelegramRepository(
     private fun startWatchdog(chatId: Long, generation: Int) {
         watchdogJob?.cancel()
         watchdogJob = scope.launch {
+            var consecutiveFailures = 0
             while (generation == uploadGeneration &&
                 _transfer.value.phase == TransferPhase.Uploading
             ) {
@@ -1046,7 +1112,27 @@ class TelegramRepository(
                 val fileId = uploadFileId
                 if (fileId == 0) continue
                 val file = runCatching { requireClient().send(TdApi.GetFile(fileId)) }
-                    .getOrNull() ?: continue
+                    .getOrNull()
+                if (file == null) {
+                    // Client dead / logged out: do not loop forever
+                    // holding the transfer slot busy.
+                    consecutiveFailures++
+                    if (consecutiveFailures >= 10) {
+                        _transfer.update {
+                            it.copy(
+                                phase = TransferPhase.Failed,
+                                speedBps = 0,
+                                message = "Upload interrupted (connection lost). " +
+                                    "Tap Retry upload after reconnecting.",
+                                retryableUpload = true,
+                            )
+                        }
+                        failAwaited()
+                        break
+                    }
+                    continue
+                }
+                consecutiveFailures = 0
                 onUploadProgress(chatId, file, generation)
                 if (_transfer.value.phase == TransferPhase.Uploading &&
                     TransferLogic.isStalled(lastProgressAtMs, System.currentTimeMillis())
@@ -1299,10 +1385,11 @@ class TelegramRepository(
             } else if (message.sendingState == null) {
                 handleSent(message)
             }
-        } catch (e: TdException) {
+        } catch (e: Exception) {
             if (generation != uploadGeneration) return
+            if (e is kotlinx.coroutines.CancellationException) throw e
             Diagnostics.log("upload", "send failed: ${e.message}")
-            val flood = e.floodWaitSeconds
+            val flood = (e as? TdException)?.floodWaitSeconds
             if (flood != null && floodAttempts < TransferLogic.MAX_FLOOD_RETRIES) {
                 scheduleFloodRetry(flood, generation) {
                     sendUploadedMessage(chatId, fileId, meta, generation)
@@ -1760,13 +1847,23 @@ class TelegramRepository(
         if (foldersScanned) return
         foldersMutex.withLock {
             if (foldersScanned) return
+            var allOk = true
             dao.folders().forEach { folder ->
                 runCatching { scanFolder(folder.chatId) }
                     .onFailure {
+                        allOk = false
                         Diagnostics.log("folders", "scan ${folder.name} failed: ${it.message}")
                     }
             }
-            foldersScanned = true
+            // A failed scan (offline login) must not mark the index
+            // fresh forever; next refresh retries.
+            foldersScanned = allOk
+            if (!allOk) {
+                throw IllegalStateException(
+                    "Some folders could not be scanned (connection?). " +
+                        "Tap Refresh / rescan when back online.",
+                )
+            }
         }
     }
 
@@ -1925,6 +2022,10 @@ class TelegramRepository(
     private suspend fun saveRegistry(folders: List<FolderInfo>, registryChatId: Long) {
         val c = requireClient()
         val text = Registry.encode(folders)
+        require(text.length <= 4096) {
+            "Too many folders to store in the Registry message " +
+                "(${folders.size} folders). Delete some folders."
+        }
         val content = TdApi.InputMessageText(
             TdApi.FormattedText(text, emptyArray()), null, true,
         )
@@ -1941,18 +2042,32 @@ class TelegramRepository(
         secretStore.registryMessageId = sent.id
     }
 
+    private val registryMutex = Mutex()
+
     private suspend fun persistRegistryFromDb() {
-        val registryChatId = ensureRegistryChat()
-        val folders = dao.folders().map {
-            FolderInfo(it.chatId, it.name, it.createdAtEpochSeconds)
+        // Serialized: concurrent create/rename/delete must not write
+        // stale snapshots over each other.
+        registryMutex.withLock {
+            val registryChatId = ensureRegistryChat()
+            val folders = dao.folders().map {
+                FolderInfo(it.chatId, it.name, it.createdAtEpochSeconds)
+            }
+            saveRegistry(folders, registryChatId)
         }
-        saveRegistry(folders, registryChatId)
     }
 
     private suspend fun createFolderInternal(
         name: String,
         retryOnFlood: Boolean = true,
     ): FolderEntity {
+        // Idempotent: a retry after a partial failure (channel made,
+        // registry persist failed, app killed) must reuse the folder,
+        // never create a second channel with the same name.
+        dao.folders().firstOrNull { it.name.equals(name, ignoreCase = true) }
+            ?.let { existing ->
+                runCatching { persistRegistryFromDb() }
+                return existing
+            }
         var attempt = 0
         var createdChat: TdApi.Chat? = null
         while (createdChat == null) {
@@ -1982,7 +2097,12 @@ class TelegramRepository(
             accountId = accountStamp(),
         )
         dao.upsertFolder(entity)
-        persistRegistryFromDb()
+        // Registry persist failure must not fail the create (the
+        // folder exists); it retries on next sync/persist.
+        runCatching { persistRegistryFromDb() }
+            .onFailure {
+                Diagnostics.log("folders", "registry persist failed: ${it.message}")
+            }
         Diagnostics.log("folders", "created folder '$name' id=${chat.id}")
         return entity
     }
@@ -2223,8 +2343,20 @@ class TelegramRepository(
         Diagnostics.log("folders", "deleted folder id=$chatId")
     }
 
-    /** Rebuilds one folder's index by scanning its channel history. */
+    private val scanMutexes = java.util.concurrent.ConcurrentHashMap<Long, Mutex>()
+
+    /**
+     * Rebuilds one folder's index by scanning its channel history.
+     * Serialized per folder: concurrent scans (refresh + post-split +
+     * fallback) must not overwrite each other with stale snapshots.
+     */
     suspend fun scanFolder(chatId: Long) {
+        scanMutexes.getOrPut(chatId) { Mutex() }.withLock {
+            scanFolderLocked(chatId)
+        }
+    }
+
+    private suspend fun scanFolderLocked(chatId: Long) {
         val c = requireClient()
         val existing = dao.filesInFolder(chatId)
         val existingByMessage = existing.associateBy { it.messageId }
@@ -2387,14 +2519,41 @@ class TelegramRepository(
                     messageIds += entity.messageId
                 }
             }
+            // Duplicate messages (kill/retry leftovers) with the same
+            // content hash must die too, or the file resurrects on
+            // the next rescan after "permanent" delete.
+            val hashes = group.map { it.sha256 }.filter { it.isNotBlank() }.toSet()
+            if (hashes.isNotEmpty()) {
+                runCatching {
+                    var fromId = 0L
+                    while (true) {
+                        val history = client.send(
+                            TdApi.GetChatHistory(chatId, fromId, 0, 100, false),
+                        )
+                        if (history.messages.isEmpty()) break
+                        for (message in history.messages) {
+                            val caption = mediaOf(message.content)?.caption
+                            val fileHash = FileMeta.decodeCaption(caption)?.sha256
+                            val groupHash = PartMeta.decodeCaption(caption)?.groupSha256
+                            if (fileHash in hashes || groupHash in hashes) {
+                                messageIds += message.id
+                            }
+                        }
+                        val lastId = history.messages.last().id
+                        if (lastId == fromId) break
+                        fromId = lastId
+                        if (history.messages.size < 2) break
+                    }
+                }.onFailure {
+                    Diagnostics.log("gallery", "duplicate scan failed: ${it.message}")
+                }
+            }
             try {
-                client.send(
-                    TdApi.DeleteMessages(
-                        chatId,
-                        messageIds.distinct().toLongArray(),
-                        true,
-                    ),
-                )
+                for (chunk in messageIds.distinct().chunked(100)) {
+                    client.send(
+                        TdApi.DeleteMessages(chatId, chunk.toLongArray(), true),
+                    )
+                }
             } catch (e: TdException) {
                 val flood = e.floodWaitSeconds ?: throw e
                 throw IllegalStateException(
@@ -2548,7 +2707,9 @@ class TelegramRepository(
             )
             return null
         }
-        val needed = entity.sizeBytes + (parts.maxOfOrNull { it.partSizeBytes } ?: 0)
+        // Parts (total = size) plus the joined output (another size)
+        // coexist during the join.
+        val needed = entity.sizeBytes * 2 + 100_000_000L
         if (context.filesDir.usableSpace < needed) {
             Diagnostics.log(
                 "download",
@@ -2576,10 +2737,12 @@ class TelegramRepository(
         val ok = withContext(Dispatchers.IO) {
             SplitLogic.joinAndVerify(partFiles, output, entity.sha256)
         }
-        // Part copies are TDLib-managed; delete them either way so a
-        // retry re-downloads fresh and storage is not held twice.
-        parts.forEach { part ->
-            runCatching { requireClient().send(TdApi.DeleteFile(part.tdFileId)) }
+        if (ok) {
+            // Only after a verified join may part copies go; on
+            // failure they stay so a retry does not re-download GBs.
+            parts.forEach { part ->
+                runCatching { requireClient().send(TdApi.DeleteFile(part.tdFileId)) }
+            }
         }
         if (!ok) {
             Diagnostics.log(
@@ -2647,7 +2810,10 @@ class TelegramRepository(
             val valid = withContext(Dispatchers.IO) {
                 existing.exists() && existing.length() > 0 &&
                     (thumbnail || entity.sizeBytes <= 0 ||
-                        existing.length() == entity.sizeBytes)
+                        existing.length() == entity.sizeBytes) &&
+                    (thumbnail || entity.sha256.isBlank() ||
+                        Hashing.sha256Hex(existing)
+                            .equals(entity.sha256, ignoreCase = true))
             }
             if (valid) return existingPath
         }
@@ -2750,7 +2916,7 @@ class TelegramRepository(
 
     companion object {
         const val TEST_CHANNEL_TITLE = "TeleVault: Phase0 Test"
-        const val APP_VERSION = "0.2.2-phase2"
+        const val APP_VERSION = "0.2.3-phase2"
         const val SEND_TIMEOUT_MS = 300_000L
         const val BUSY_WAIT_TIMEOUT_MS = 30 * 60_000L
         const val DOWNLOAD_STALL_MS = 90_000L

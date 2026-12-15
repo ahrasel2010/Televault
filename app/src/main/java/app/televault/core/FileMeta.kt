@@ -32,13 +32,25 @@ data class FileMeta(
             URLEncoder.encode(s, StandardCharsets.UTF_8.name()).replace("+", "%20")
         // Telegram captions are limited to 1024 chars; shorten the name field if needed.
         var shortName = name
+        var shortPath = relativePath
         val durPart = if (durationSeconds > 0) "|dur=$durationSeconds" else ""
-        val rpPart = if (relativePath.isNotBlank()) "|rp=${enc(relativePath)}" else ""
-        var caption = "MS1|name=${enc(shortName)}|size=$sizeBytes|sha256=$sha256|ts=$epochSeconds|mime=${enc(mimeType)}$durPart$rpPart"
-        // URL-encoding can expand multibyte names ~9x, so shrink until it fits.
-        while (caption.length > CAPTION_LIMIT && shortName.isNotEmpty()) {
+        fun build(): String {
+            val rpPart = if (shortPath.isNotBlank()) "|rp=${enc(shortPath)}" else ""
+            return "MS1|name=${enc(shortName)}|size=$sizeBytes|sha256=$sha256" +
+                "|ts=$epochSeconds|mime=${enc(mimeType)}$durPart$rpPart"
+        }
+        var caption = build()
+        // URL-encoding can expand multibyte text ~9x. Shrink the path
+        // first (deep folders), then the name, until it always fits:
+        // an over-limit caption is rejected by Telegram AFTER the
+        // bytes uploaded.
+        while (caption.length > CAPTION_LIMIT && shortPath.isNotEmpty()) {
+            shortPath = shortPath.dropLast(maxOf(1, shortPath.length / 4))
+            caption = build()
+        }
+        while (caption.length > CAPTION_LIMIT && shortName.length > 1) {
             shortName = shortName.dropLast(maxOf(1, shortName.length / 4))
-            caption = "MS1|name=${enc(shortName)}|size=$sizeBytes|sha256=$sha256|ts=$epochSeconds|mime=${enc(mimeType)}$durPart$rpPart"
+            caption = build()
         }
         return caption
     }

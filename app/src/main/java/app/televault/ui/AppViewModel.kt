@@ -815,7 +815,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 )
                 if (generated != null) {
                     db.dao().setThumbPath(
-                        entity.chatId, entity.messageId, generated.file.absolutePath,
+                        entity.accountId, entity.chatId, entity.messageId, generated.file.absolutePath,
                     )
                     if (kind == app.televault.core.MediaKind.Video) {
                         fillDuration(

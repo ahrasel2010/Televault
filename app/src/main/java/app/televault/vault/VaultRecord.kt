@@ -327,7 +327,9 @@ object VaultSyncLogic {
         cutoffMs: Long,
     ): Map<String, Long> {
         val out = HashMap<String, Long>()
-        for ((id, at) in a + b) {
+        // NOTE: iterate both maps' entries — `a + b` would let b's
+        // older timestamp overwrite a's newer one for the same id.
+        for ((id, at) in a.entries + b.entries) {
             val prev = out[id]
             if (prev == null || at > prev) out[id] = at
         }

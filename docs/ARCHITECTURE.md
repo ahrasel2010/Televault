@@ -216,3 +216,57 @@ TeleVault ফোনের file manager হিসেবেও কাজ করব
   offline-marked অনুপস্থিত ফাইল নিজে থেকে নামে।
 - **Local file manager:** এই build-এ আসেনি; folder upload (All files
   access) আগের মতোই আছে। সিদ্ধান্ত বাকি।
+
+### Phase 4 — Private Vault + local file manager (বাস্তবায়িত 0.4.0)
+- **Encryption:** AES-256-GCM chunked (256 KiB chunk, per-chunk nonce,
+  AAD-তে header hash + chunk index + final flag; reorder/truncate/
+  tamper ধরা পড়ে), per-file random key master key দিয়ে wrapped,
+  metadata encrypted header-এ। Master key Argon2id (t=3, m=32 MiB,
+  p=1) KEK দিয়ে PIN থেকে wrapped, আরেকবার Recovery Key (256-bit,
+  checksumসহ grouped) দিয়ে wrapped। Wrapped key-গুলো Vault
+  channel-এ key-header text message-এ থাকে (ciphertext, নিরাপদ) —
+  নতুন ফোনে login + PIN/Recovery দিয়ে restore হয়।
+- **Telegram যা দেখে:** random-নামের private channel (`TV-xxxxxxxx`),
+  অর্থহীন `.bin` blob, caption শুধু code (`tvv1:item:<id>` ইত্যাদি)।
+  ফাইলের নাম/thumbnail/metadata কিছুই plain নয়: record তালিকা
+  encrypted manifest blob-এ, thumbnail আলাদা encrypted blob-এ,
+  local Room-এও শুধু encrypted record (`vault_items.recordCipher`)।
+  Registry-তে Vault channel `kind=vault/decoy` দিয়ে থাকে যাতে নতুন
+  ফোন খুঁজে পায়; Gallery/Search/Folders-এ কখনো আসে না
+  (`ensureFolderKnown` guard + sync-এ আলাদা)।
+- **Decoy:** আলাদা channel/master key/PIN; একই unlock স্ক্রিনে decoy
+  PIN দিলে decoy খোলে। Decoy-তে intruder photo/আসল আকার দেখা যায় না।
+- **Lock:** PIN + fingerprint (biometric-bound Keystore key দিয়ে
+  master key wrapped; enrollment বদলালে slot মুছে PIN fallback),
+  auto-lock (idle timeout + অ্যাপ background-এ গেলেই), Vault
+  স্ক্রিনে FLAG_SECURE (screenshot/recents block)। Lock-এ master key
+  wipe, plain temp মোছে।
+- **Intruder Selfie:** ঐচ্ছিক, default off, CAMERA permission শুধু
+  চালু করলেই; পরপর ৩ ভুল PIN-এ front photo, device Keystore key
+  দিয়ে encrypted local store, শুধু আসল Vault-এ দেখা/মোছা যায়।
+  Android camera indicator দেখাতে পারে — UI-তে লেখা আছে।
+- **Import/export:** Gallery/phone/file-manager থেকে ঢোকালে encrypt
+  + upload + manifest সফল হওয়ার পরই উৎস মোছে (phone original বা
+  TeleVault normal copy permanent delete + tombstone)। বের করলে
+  original path-এ ফেরে, না পারলে Pictures/TeleVault বা
+  Download/TeleVault; hash যাচাই decrypt-এর পর। বড় ফাইল
+  split+encrypt, part অনুযায়ী resume (pending record + encrypted
+  pending file থাকে), pause/resume transfer card দিয়েই।
+- **দেখা:** ছবি memory-তে decrypt; ভিডিও encrypted blob নামিয়ে
+  decrypting DataSource দিয়ে stream-decrypt (plain ফাইল হয় না;
+  network থেকে সরাসরি streaming decrypt নয় — আগে blob নামে)।
+  Document temp-এ decrypt হয়ে অন্য অ্যাপে খোলে, lock-এ মোছে।
+- **Vault Trash:** ভেতরে আলাদা, ৩০ দিন, বাইরে থেকে অদৃশ্য।
+  Dashboard-এ Vault GB শুধু unlock অবস্থায়। প্রতি account-এর
+  Vault আলাদা; account remove শুধু local row মোছে।
+- **সীমাবদ্ধতা:** manifest হারালে (channel থেকে মুছে ফেললে) local
+  record ছাড়া item তালিকা ফেরত আসে না — blob scan করে metadata
+  পড়ার fallback এই build-এ নেই। PIN+Recovery দুটোই হারালে
+  Vault ফেরত নেই (UI সতর্কতা আছে)।
+- **Local file manager (Files tab):** All files access, browse/
+  breadcrumb/search/sort/hidden, open (FileProvider), multi-select,
+  copy/cut/paste (progress/cancel/conflict), rename/delete (sensitive
+  path-এ বাড়তি সতর্কতা)/new folder/properties, TeleVault-এ upload
+  (folder বেছে বা Vault-এ move), TeleVault ফাইল বর্তমান folder-এ
+  download। SD card volume picker নেই; search বর্তমান folder-এই।
+- Room v5 migration: শুধু তিনটি নতুন Vault table, পুরোনো ডাটা অটুট।

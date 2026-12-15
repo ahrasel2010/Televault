@@ -34,6 +34,7 @@ import app.televault.td.RepositoryProvider
 import app.televault.td.TelegramRepository
 import app.televault.td.TransferPhase
 import app.televault.td.TransferState
+import app.televault.vault.VaultManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -57,6 +58,18 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     // Shared with the Auto Backup worker: one TDLib client per process.
     val repository: TelegramRepository = RepositoryProvider.get(app)
+
+    /** Phase 4 Private Vault (per-account, encrypted). */
+    val vault: VaultManager = VaultManager(app, repository, viewModelScope, db)
+
+    // True while Vault screens are visible: MainActivity sets
+    // FLAG_SECURE so screenshots/recents thumbnails are blocked.
+    private val _secureScreen = MutableStateFlow(false)
+    val secureScreen: StateFlow<Boolean> = _secureScreen.asStateFlow()
+
+    fun setSecureScreen(secure: Boolean) {
+        _secureScreen.value = secure
+    }
 
     private val embeddedCredentials: ApiCredentials? = CredentialResolver.embedded
 
@@ -968,6 +981,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun switchAccount(slotId: String) {
+        vault.lock()
         val credentials = credentialsForSlot(slotId)
         if (credentials == null) {
             _notice.value = "That account has no API keys saved."
@@ -1037,6 +1051,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     db.dao().deleteBackupItemsForAccount(userId)
                     db.dao().deleteBackupFoldersForAccount(userId)
                     db.dao().deleteBackupPartsForAccount(userId)
+                    // Local Vault rows only; the encrypted Vault
+                    // channel on Telegram is untouched.
+                    db.dao().deleteVaultsForAccount(userId)
+                    db.dao().deleteVaultItemsForAccount(userId)
+                    db.dao().deleteVaultPartsForAccount(userId)
                 }
                 db.dao().deleteAccount(slotId)
             }

@@ -511,6 +511,18 @@ internal fun DashboardCard(viewModel: AppViewModel) {
                     "${stats.trashCount} • ${formatBytes(stats.trashBytes)}",
                 )
                 StatRow("Free space on this phone", formatBytes(freeSpace))
+                // Vault size is shown only while the Vault is unlocked;
+                // locked, the Dashboard reveals nothing about it.
+                val vaultState by viewModel.vault.state.collectAsState()
+                val vaultUnlocked = vaultState as?
+                    app.televault.vault.VaultState.Unlocked
+                if (vaultUnlocked != null && !vaultUnlocked.isDecoy) {
+                    StatRow(
+                        "Private Vault (encrypted)",
+                        "${vaultUnlocked.liveItems.size} • " +
+                            formatBytes(vaultUnlocked.totalBytes),
+                    )
+                }
 
                 if (stats.folderRows.isNotEmpty()) {
                     HorizontalDivider()

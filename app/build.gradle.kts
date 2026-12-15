@@ -13,8 +13,8 @@ android {
         applicationId = "app.televault"
         minSdk = 26
         targetSdk = 36
-        versionCode = 10
-        versionName = "0.3.2-phase3"
+        versionCode = 11
+        versionName = "0.4.0-phase4"
 
         // Public builds embed NO Telegram API credentials: every user
         // enters their own api_id/api_hash in the setup wizard. The env
@@ -117,6 +117,8 @@ dependencies {
     // Streaming video playback over TDLib partial download.
     implementation("androidx.media3:media3-exoplayer:1.11.1")
     implementation("androidx.media3:media3-ui:1.11.1")
+    // Phase 4 Vault fingerprint unlock (biometric-bound Keystore key).
+    implementation("androidx.biometric:biometric:1.1.0")
     ksp("androidx.room:room-compiler:2.8.5")
 
     testImplementation("junit:junit:4.13.2")

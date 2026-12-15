@@ -1793,6 +1793,10 @@ class TelegramRepository(
      */
     private suspend fun ensureFolderKnown(chatId: Long) {
         runCatching {
+            // Vault channels must never be adopted as folders.
+            if (dao.vaultsForAccount(accountStamp()).any { it.chatId == chatId }) {
+                return
+            }
             if (dao.foldersForAccount(accountStamp()).any { it.chatId == chatId }) return
             val title = runCatching {
                 requireClient().send(TdApi.GetChat(chatId)).title
@@ -2016,9 +2020,33 @@ class TelegramRepository(
         val registryChatId = ensureRegistryChat()
         val fromRegistry = loadRegistryFolders(registryChatId)
         if (fromRegistry != null) {
+            // Phase 4: Vault/decoy channels are in the Registry so a
+            // new phone finds them, but they are NOT folders: keep
+            // them out of the folder table (Gallery/Search/Folders
+            // must never see Vault blobs) and record them as vaults.
+            fromRegistry.filter { it.kind != FolderInfo.KIND_FOLDER }
+                .forEach { f ->
+                    val prev = dao.vaultForAccount(accountStamp(), f.kind)
+                    dao.upsertVault(
+                        app.televault.data.VaultEntity(
+                            accountId = accountStamp(),
+                            kind = f.kind,
+                            chatId = f.chatId,
+                            keyMessageId = prev?.keyMessageId ?: 0,
+                            manifestMessageId = prev?.manifestMessageId ?: 0,
+                            wrappedPin = prev?.wrappedPin ?: "",
+                            wrappedRecovery = prev?.wrappedRecovery ?: "",
+                            createdAtMs = prev?.createdAtMs
+                                ?: f.createdAtEpochSeconds * 1000,
+                        ),
+                    )
+                    // In case an older build adopted it as a folder.
+                    dao.deleteFolder(f.chatId)
+                }
             val existingByChat = dao.foldersForAccount(accountStamp())
                 .associateBy { it.chatId }
-            fromRegistry.forEach { f ->
+            fromRegistry.filter { it.kind == FolderInfo.KIND_FOLDER }
+                .forEach { f ->
                 // Preserve local-only folder state (cover/offline/shared)
                 // across registry syncs.
                 val prev = existingByChat[f.chatId]
@@ -2178,7 +2206,17 @@ class TelegramRepository(
             val folders = dao.foldersForAccount(accountStamp()).map {
                 FolderInfo(it.chatId, it.name, it.createdAtEpochSeconds)
             }
-            saveRegistry(folders, registryChatId)
+            // Vault channels ride along (innocuous name, kind marker)
+            // so a new phone can find and unlock the Vault.
+            val vaults = dao.vaultsForAccount(accountStamp()).map {
+                FolderInfo(
+                    chatId = it.chatId,
+                    name = vaultChannelTitle(it.chatId),
+                    createdAtEpochSeconds = it.createdAtMs / 1000,
+                    kind = it.kind,
+                )
+            }
+            saveRegistry(folders + vaults, registryChatId)
         }
     }
 
@@ -3354,9 +3392,174 @@ class TelegramRepository(
         Diagnostics.log("share", "removed member $userId from folder '${folder.name}'")
     }
 
+    // ---- Phase 4 Vault: generic encrypted-blob transport ----
+    // Everything here moves opaque bytes/text. Captions are short
+    // codes ("tvv1:item:<id>"), file names are random .bin names;
+    // real names/metadata live only inside the encrypted blob and
+    // the encrypted manifest. Nothing Vault-related is indexed as a
+    // gallery file (indexOnSent = false) and Vault channels are
+    // never adopted as folders (see ensureFolderKnown).
+
+    /** Innocuous Vault channel title, derived so Registry stays stable. */
+    fun vaultChannelTitle(chatId: Long): String =
+        "TV-" + (chatId.hashCode().toUInt().toString(16).padStart(8, '0'))
+
+    data class VaultMessage(
+        val messageId: Long,
+        val caption: String?,
+        val text: String?,
+        val tdFileId: Int,
+        val fileSize: Long,
+        val dateEpochSeconds: Long,
+    )
+
+    /** Creates a private Vault channel with a random-looking title. */
+    suspend fun createVaultChannel(): Long {
+        val title = "TV-" + java.util.UUID.randomUUID().toString()
+            .replace("-", "").take(8)
+        var attempt = 0
+        while (true) {
+            try {
+                val chat = createPrivateChannel(title, "")
+                Diagnostics.log("vault", "created vault channel id=${chat.id}")
+                return chat.id
+            } catch (e: TdException) {
+                val flood = e.floodWaitSeconds ?: throw e
+                attempt++
+                if (flood > 90 || attempt > TransferLogic.MAX_FLOOD_RETRIES) {
+                    throw IllegalStateException(
+                        TransferLogic.floodWaitMessage("Creating the Vault", flood),
+                    )
+                }
+                waitWithCountdown("Creating the Vault", flood)
+            }
+        }
+    }
+
+    /** Sends/edits the Vault key-header text message. Returns its id. */
+    suspend fun sendVaultText(
+        chatId: Long,
+        text: String,
+        editMessageId: Long = 0,
+    ): Long {
+        val client = requireClient()
+        val content = TdApi.InputMessageText(
+            TdApi.FormattedText(text, emptyArray()), null, true,
+        )
+        if (editMessageId != 0L) {
+            val edited = runCatching {
+                client.send(TdApi.EditMessageText(chatId, editMessageId, null, content))
+            }.getOrNull()
+            if (edited != null) return edited.id
+        }
+        return client.send(
+            TdApi.SendMessage(chatId, null, null, null, null, content),
+        ).id
+    }
+
+    /** Whole Vault channel history, newest first. */
+    suspend fun vaultHistory(chatId: Long): List<VaultMessage> {
+        val client = requireClient()
+        val out = ArrayList<VaultMessage>()
+        var fromId = 0L
+        while (true) {
+            val history = client.send(
+                TdApi.GetChatHistory(chatId, fromId, 0, 100, false),
+            )
+            if (history.messages.isEmpty()) break
+            for (message in history.messages) {
+                val media = mediaOf(message.content)
+                out += VaultMessage(
+                    messageId = message.id,
+                    caption = media?.caption,
+                    text = (message.content as? TdApi.MessageText)?.text?.text,
+                    tdFileId = media?.file?.id ?: 0,
+                    fileSize = media?.file?.size ?: 0,
+                    dateEpochSeconds = message.date.toLong(),
+                )
+            }
+            val lastId = history.messages.last().id
+            if (lastId == fromId) break
+            fromId = lastId
+            if (history.messages.size < 2) break
+        }
+        return out
+    }
+
+    /**
+     * Uploads one encrypted blob with a code caption. Pause/resume/
+     * flood handling come from the normal transfer slot. Returns the
+     * sent message, or null on failure/cancel.
+     */
+    suspend fun uploadVaultBlob(
+        file: File,
+        chatId: Long,
+        caption: String,
+    ): UploadedFile? {
+        val sha = withContext(Dispatchers.IO) { Hashing.sha256Hex(file) }
+        val meta = FileMeta(
+            name = file.name,
+            sizeBytes = file.length(),
+            sha256 = sha,
+            epochSeconds = System.currentTimeMillis() / 1000,
+            mimeType = "application/octet-stream",
+        )
+        val outcome = uploadAndAwait(
+            file, meta, chatId,
+            captionOverride = caption,
+            indexOnSent = false,
+        )
+        if (outcome != UploadOutcome.Success) return null
+        return _lastUpload.value?.takeIf {
+            it.chatId == chatId && it.meta.sha256 == sha
+        }
+    }
+
+    /** Downloads one Vault blob to a local file, hash-verified if given. */
+    suspend fun downloadVaultBlob(
+        tdFileId: Int,
+        expectedSha256: String = "",
+    ): File? {
+        if (tdFileId == 0) return null
+        val file = downloadFileId(tdFileId) ?: return null
+        val path = file.local?.path
+        if (path.isNullOrEmpty()) return null
+        val local = File(path)
+        if (expectedSha256.isNotBlank()) {
+            val ok = withContext(Dispatchers.IO) {
+                local.exists() &&
+                    Hashing.sha256Hex(local).equals(expectedSha256, true)
+            }
+            if (!ok) {
+                Diagnostics.log("vault", "blob hash mismatch; discarding")
+                runCatching { requireClient().send(TdApi.DeleteFile(tdFileId)) }
+                return null
+            }
+        }
+        return local
+    }
+
+    suspend fun deleteVaultMessages(chatId: Long, messageIds: List<Long>) {
+        if (messageIds.isEmpty()) return
+        val client = requireClient()
+        try {
+            for (chunk in messageIds.distinct().chunked(100)) {
+                client.send(TdApi.DeleteMessages(chatId, chunk.toLongArray(), true))
+            }
+        } catch (e: TdException) {
+            val flood = e.floodWaitSeconds ?: throw e
+            throw IllegalStateException(
+                TransferLogic.floodWaitMessage("Deleting Vault files", flood),
+            )
+        }
+    }
+
+    /** Re-persists the Registry (folders + Vault channels). */
+    suspend fun persistRegistryNow() = persistRegistryFromDb()
+
     companion object {
         const val TEST_CHANNEL_TITLE = "TeleVault: Phase0 Test"
-        const val APP_VERSION = "0.3.0-phase3"
+        const val APP_VERSION = "0.4.0-phase4"
         const val SEND_TIMEOUT_MS = 300_000L
         const val BUSY_WAIT_TIMEOUT_MS = 30 * 60_000L
         const val DOWNLOAD_STALL_MS = 90_000L

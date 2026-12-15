@@ -167,6 +167,60 @@ data class BackupFolderEntity(
     @ColumnInfo(defaultValue = "'default'") val accountId: String = "default",
 )
 
+/**
+ * Phase 4 Vault header row: one per (account, kind) where kind is
+ * "vault" (real) or "decoy". Wrapped keys are ciphertext (Argon2id
+ * KEK + AES-GCM); the master key itself is never stored. The same
+ * wrapped keys also live in a text message in the Vault channel, so
+ * a new phone can unlock with PIN/Recovery Key alone.
+ */
+@Entity(tableName = "vaults", primaryKeys = ["accountId", "kind"])
+data class VaultEntity(
+    val accountId: String,
+    val kind: String,
+    val chatId: Long,
+    val keyMessageId: Long = 0,
+    val manifestMessageId: Long = 0,
+    val wrappedPin: String = "",
+    val wrappedRecovery: String = "",
+    val createdAtMs: Long = 0,
+)
+
+/**
+ * One Vault file. [recordCipher] is the whole record (name, mime,
+ * album, message ids, part list, thumbnail id, original path)
+ * encrypted with the Vault master key and Base64-encoded: the local
+ * database reveals nothing about Vault contents while locked.
+ */
+@Entity(tableName = "vault_items", primaryKeys = ["accountId", "kind", "itemId"])
+data class VaultItemEntity(
+    val accountId: String,
+    val kind: String,
+    val itemId: String,
+    val recordCipher: String,
+    /** Vault Trash: 0 = live, else when trashed (ms). */
+    @ColumnInfo(defaultValue = "0") val trashedAtMs: Long = 0,
+    /** 1 while a split upload is incomplete and can be resumed. */
+    @ColumnInfo(defaultValue = "0") val pending: Boolean = false,
+    val updatedAtMs: Long = 0,
+)
+
+/** Uploaded parts of an incomplete split Vault file (resume state). */
+@Entity(
+    tableName = "vault_parts",
+    primaryKeys = ["accountId", "kind", "itemId", "partIndex"],
+)
+data class VaultPartEntity(
+    val accountId: String,
+    val kind: String,
+    val itemId: String,
+    val partIndex: Int,
+    val totalParts: Int,
+    val messageId: Long,
+    val tdFileId: Int,
+    val partSizeBytes: Long,
+)
+
 data class BackupCounts(
     val done: Int = 0,
     val pending: Int = 0,
@@ -527,6 +581,76 @@ abstract class IndexDao {
     @Query("DELETE FROM backup_parts WHERE accountId = :accountId")
     abstract suspend fun deleteBackupPartsForAccount(accountId: String)
 
+    // ---- Phase 4 Vault ----
+
+    @Query("SELECT * FROM vaults WHERE accountId = :accountId")
+    abstract suspend fun vaultsForAccount(accountId: String): List<VaultEntity>
+
+    @Query(
+        "SELECT * FROM vaults WHERE accountId = :accountId AND kind = :kind",
+    )
+    abstract suspend fun vaultForAccount(
+        accountId: String,
+        kind: String,
+    ): VaultEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    abstract suspend fun upsertVault(vault: VaultEntity)
+
+    @Query("DELETE FROM vaults WHERE accountId = :accountId")
+    abstract suspend fun deleteVaultsForAccount(accountId: String)
+
+    @Query(
+        "SELECT * FROM vault_items WHERE accountId = :accountId " +
+            "AND kind = :kind ORDER BY updatedAtMs DESC",
+    )
+    abstract suspend fun vaultItems(
+        accountId: String,
+        kind: String,
+    ): List<VaultItemEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    abstract suspend fun upsertVaultItem(item: VaultItemEntity)
+
+    @Query(
+        "DELETE FROM vault_items WHERE accountId = :accountId " +
+            "AND kind = :kind AND itemId = :itemId",
+    )
+    abstract suspend fun deleteVaultItem(
+        accountId: String,
+        kind: String,
+        itemId: String,
+    )
+
+    @Query("DELETE FROM vault_items WHERE accountId = :accountId")
+    abstract suspend fun deleteVaultItemsForAccount(accountId: String)
+
+    @Query(
+        "SELECT * FROM vault_parts WHERE accountId = :accountId " +
+            "AND kind = :kind AND itemId = :itemId ORDER BY partIndex",
+    )
+    abstract suspend fun vaultParts(
+        accountId: String,
+        kind: String,
+        itemId: String,
+    ): List<VaultPartEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    abstract suspend fun upsertVaultPart(part: VaultPartEntity)
+
+    @Query(
+        "DELETE FROM vault_parts WHERE accountId = :accountId " +
+            "AND kind = :kind AND itemId = :itemId",
+    )
+    abstract suspend fun deleteVaultParts(
+        accountId: String,
+        kind: String,
+        itemId: String,
+    )
+
+    @Query("DELETE FROM vault_parts WHERE accountId = :accountId")
+    abstract suspend fun deleteVaultPartsForAccount(accountId: String)
+
     /**
      * Atomically replaces one folder's index rows after a rescan.
      * Delete+insert in separate transactions made the Gallery flash
@@ -551,8 +675,9 @@ abstract class IndexDao {
         FolderEntity::class, FileEntity::class,
         BackupItemEntity::class, BackupFolderEntity::class,
         FilePartEntity::class, BackupPartEntity::class, AccountEntity::class,
+        VaultEntity::class, VaultItemEntity::class, VaultPartEntity::class,
     ],
-    version = 4,
+    version = 5,
     exportSchema = false,
 )
 abstract class IndexDb : RoomDatabase() {
@@ -754,12 +879,50 @@ abstract class IndexDb : RoomDatabase() {
             }
         }
 
+        /** Phase 4 (v5): Vault tables only; nothing existing touched. */
+        val MIGRATION_4_5 = object : Migration(4, 5) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `vaults` (" +
+                        "`accountId` TEXT NOT NULL, `kind` TEXT NOT NULL, " +
+                        "`chatId` INTEGER NOT NULL, " +
+                        "`keyMessageId` INTEGER NOT NULL, " +
+                        "`manifestMessageId` INTEGER NOT NULL, " +
+                        "`wrappedPin` TEXT NOT NULL, " +
+                        "`wrappedRecovery` TEXT NOT NULL, " +
+                        "`createdAtMs` INTEGER NOT NULL, " +
+                        "PRIMARY KEY(`accountId`, `kind`))",
+                )
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `vault_items` (" +
+                        "`accountId` TEXT NOT NULL, `kind` TEXT NOT NULL, " +
+                        "`itemId` TEXT NOT NULL, `recordCipher` TEXT NOT NULL, " +
+                        "`trashedAtMs` INTEGER NOT NULL DEFAULT 0, " +
+                        "`pending` INTEGER NOT NULL DEFAULT 0, " +
+                        "`updatedAtMs` INTEGER NOT NULL, " +
+                        "PRIMARY KEY(`accountId`, `kind`, `itemId`))",
+                )
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `vault_parts` (" +
+                        "`accountId` TEXT NOT NULL, `kind` TEXT NOT NULL, " +
+                        "`itemId` TEXT NOT NULL, `partIndex` INTEGER NOT NULL, " +
+                        "`totalParts` INTEGER NOT NULL, " +
+                        "`messageId` INTEGER NOT NULL, " +
+                        "`tdFileId` INTEGER NOT NULL, " +
+                        "`partSizeBytes` INTEGER NOT NULL, " +
+                        "PRIMARY KEY(`accountId`, `kind`, `itemId`, `partIndex`))",
+                )
+            }
+        }
+
         fun get(context: Context): IndexDb = instance ?: synchronized(this) {
             instance ?: Room.databaseBuilder(
                 context.applicationContext,
                 IndexDb::class.java,
                 "televault-index.db",
-            ).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
+            ).addMigrations(
+                MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5,
+            )
                 // Only unknown future/older schemas fall back; 1 -> 2 keeps
                 // the index and adds the backup tables.
                 .fallbackToDestructiveMigration()

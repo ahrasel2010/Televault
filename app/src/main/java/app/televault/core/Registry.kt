@@ -5,7 +5,20 @@ data class FolderInfo(
     val chatId: Long,
     val name: String,
     val createdAtEpochSeconds: Long = 0,
-)
+    /**
+     * "folder" (normal), "vault" or "decoy" (Phase 4). Vault channels
+     * carry an innocuous random name and must never appear in the
+     * Gallery/Search/folder list; the kind is how a new phone tells
+     * them apart. Older registries have no kind -> "folder".
+     */
+    val kind: String = KIND_FOLDER,
+) {
+    companion object {
+        const val KIND_FOLDER = "folder"
+        const val KIND_VAULT = "vault"
+        const val KIND_DECOY = "decoy"
+    }
+}
 
 /**
  * Folder-list format stored as a message in the private Registry channel,
@@ -21,8 +34,13 @@ object Registry {
 
     fun encode(folders: List<FolderInfo>): String {
         val items = folders.joinToString(",") { f ->
+            val kindPart = if (f.kind != FolderInfo.KIND_FOLDER) {
+                ",\"kind\":${quote(f.kind)}"
+            } else {
+                ""
+            }
             "{\"chatId\":${f.chatId},\"name\":${quote(f.name)}," +
-                "\"createdAt\":${f.createdAtEpochSeconds}}"
+                "\"createdAt\":${f.createdAtEpochSeconds}$kindPart}"
         }
         return "$PREFIX\n{\"v\":1,\"folders\":[$items]}"
     }
@@ -64,11 +82,15 @@ object Registry {
             val name = extractString(obj, "name") ?: return null
             val createdAt = Regex("\"createdAt\"\\s*:\\s*(-?\\d+)").find(obj)
                 ?.groupValues?.get(1)?.toLongOrNull() ?: 0L
+            val kind = extractString(obj, "kind")
+                ?.takeIf {
+                    it == FolderInfo.KIND_VAULT || it == FolderInfo.KIND_DECOY
+                } ?: FolderInfo.KIND_FOLDER
             // Skip corrupt entries instead of inventing folders.
             if (chatId != 0L && name.isNotBlank() &&
                 folders.none { it.chatId == chatId }
             ) {
-                folders.add(FolderInfo(chatId, name, createdAt))
+                folders.add(FolderInfo(chatId, name, createdAt, kind))
             }
             i = end + 1
         }

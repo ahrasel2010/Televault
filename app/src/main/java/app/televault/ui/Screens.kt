@@ -47,6 +47,7 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.ScrollableTabRow
 import androidx.compose.material3.Tab
 import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
@@ -602,8 +603,10 @@ private fun MainScreen(viewModel: AppViewModel) {
             }
         }
         TransferCard(viewModel)
-        TabRow(selectedTabIndex = tab) {
-            listOf("Gallery", "Search", "Folders", "Settings").forEachIndexed { index, title ->
+        ScrollableTabRow(selectedTabIndex = tab, edgePadding = 8.dp) {
+            listOf(
+                "Gallery", "Search", "Folders", "Vault", "Files", "Settings",
+            ).forEachIndexed { index, title ->
                 Tab(selected = tab == index, onClick = { tab = index }, text = { Text(title) })
             }
         }
@@ -611,8 +614,132 @@ private fun MainScreen(viewModel: AppViewModel) {
             0 -> GalleryScreen(viewModel)
             1 -> SearchScreen(viewModel)
             2 -> FoldersScreen(viewModel)
+            3 -> VaultScreen(viewModel)
+            4 -> FilesTab(viewModel)
             else -> SettingsScreen(viewModel)
         }
+    }
+}
+
+/**
+ * Phase 3/4 local file manager tab: browse the phone, upload files
+ * or folders to TeleVault, download a TeleVault file into the
+ * current local folder, or move local files into the Vault.
+ */
+@Composable
+private fun FilesTab(viewModel: AppViewModel) {
+    val folders by viewModel.folders.collectAsState()
+    val files by viewModel.files.collectAsState()
+    var uploadFiles by remember { mutableStateOf<List<java.io.File>?>(null) }
+    var downloadDir by remember { mutableStateOf<java.io.File?>(null) }
+    var downloadSearch by remember { mutableStateOf("") }
+
+    FileManagerScreen(
+        onUploadFiles = { uploadFiles = it },
+        onUploadFolder = { viewModel.onFolderPathPicked(it) },
+        onDownloadHere = { downloadDir = it },
+        onNotice = { viewModel.showNotice(it) },
+    )
+
+    if (uploadFiles != null) {
+        AlertDialog(
+            onDismissRequest = { uploadFiles = null },
+            title = { Text("Upload to which folder?") },
+            text = {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Text(
+                        "${uploadFiles!!.size} file(s) selected.",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    (folders ?: emptyList()).forEach { folder ->
+                        OutlinedButton(
+                            modifier = Modifier.fillMaxWidth(),
+                            onClick = {
+                                viewModel.onLocalFilesPicked(
+                                    uploadFiles!!, folder.chatId,
+                                )
+                                uploadFiles = null
+                            },
+                        ) { Text(folder.name) }
+                    }
+                    OutlinedButton(
+                        modifier = Modifier.fillMaxWidth(),
+                        onClick = {
+                            if (viewModel.vault.isUnlocked) {
+                                viewModel.vault.importLocalFiles(
+                                    uploadFiles!!,
+                                    uploadFiles!!.first().parentFile?.name ?: "",
+                                )
+                                viewModel.showNotice(
+                                    "Moving into Vault — originals are " +
+                                        "deleted after encrypted upload.",
+                                )
+                            } else {
+                                viewModel.showNotice(
+                                    "Unlock the Vault tab first, then " +
+                                        "move files in.",
+                                )
+                            }
+                            uploadFiles = null
+                        },
+                    ) { Text("Move into Vault (encrypted)") }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { uploadFiles = null }) { Text("Cancel") }
+            },
+        )
+    }
+
+    if (downloadDir != null) {
+        val candidates = (files ?: emptyList())
+            .filter { it.trashedAtMs == 0L }
+            .filter {
+                downloadSearch.isBlank() ||
+                    it.name.contains(downloadSearch, ignoreCase = true)
+            }
+            .take(100)
+        AlertDialog(
+            onDismissRequest = { downloadDir = null },
+            title = { Text("Download TeleVault file here") },
+            text = {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Text(
+                        "Into: ${downloadDir!!.absolutePath}",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    OutlinedTextField(
+                        value = downloadSearch,
+                        onValueChange = { downloadSearch = it },
+                        label = { Text("Search files") },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    if (candidates.isEmpty()) {
+                        Text("No matching TeleVault files.")
+                    }
+                    candidates.forEach { file ->
+                        OutlinedButton(
+                            modifier = Modifier.fillMaxWidth(),
+                            onClick = {
+                                viewModel.downloadFileToFolder(
+                                    file, downloadDir!!,
+                                )
+                                downloadDir = null
+                            },
+                        ) { Text(file.name) }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { downloadDir = null }) { Text("Cancel") }
+            },
+        )
     }
 }
 
@@ -946,6 +1073,27 @@ private fun GalleryScreen(viewModel: AppViewModel) {
                                 marked = emptySet()
                             },
                         ) { Text("Offline on/off") }
+                        OutlinedButton(
+                            onClick = {
+                                if (viewModel.vault.isUnlocked) {
+                                    val album = folders.firstOrNull {
+                                        it.chatId == markedFiles.first().chatId
+                                    }?.name ?: ""
+                                    viewModel.vault.importTeleVaultFiles(
+                                        markedFiles, album,
+                                    )
+                                    marked = emptySet()
+                                    viewModel.showNotice(
+                                        "Moving to Vault — watch the Vault tab.",
+                                    )
+                                } else {
+                                    viewModel.showNotice(
+                                        "Open the Vault tab and unlock it " +
+                                            "first, then move files in.",
+                                    )
+                                }
+                            },
+                        ) { Text("Move to Vault") }
                         Button(onClick = { showDeleteConfirm = true }) {
                             Text("Delete")
                         }

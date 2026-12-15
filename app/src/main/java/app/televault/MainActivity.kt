@@ -2,8 +2,8 @@ package app.televault
 
 import android.os.Bundle
 import android.view.WindowManager
-import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.lifecycleScope
 import app.televault.td.TransferPhase
@@ -12,10 +12,12 @@ import app.televault.ui.TeleVaultApp
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 
-class MainActivity : ComponentActivity() {
+class MainActivity : FragmentActivity() {
+    private lateinit var viewModel: AppViewModel
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val viewModel = ViewModelProvider(this)[AppViewModel::class.java]
+        viewModel = ViewModelProvider(this)[AppViewModel::class.java]
 
         // Phase 0 has no background service yet; keep the screen on during transfers
         // so HyperOS does not kill the upload mid-test.
@@ -33,6 +35,25 @@ class MainActivity : ComponentActivity() {
             }
         }
 
+        // Vault screens block screenshots and recents thumbnails.
+        lifecycleScope.launch {
+            viewModel.secureScreen.collectLatest { secure ->
+                if (secure) {
+                    window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                } else {
+                    window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                }
+            }
+        }
+
         setContent { TeleVaultApp(viewModel) }
+    }
+
+    override fun onStop() {
+        super.onStop()
+        // Leaving the app locks the Vault (master key wiped). A
+        // transfer already running continues; its pending Vault
+        // record makes it resumable after the next unlock.
+        if (::viewModel.isInitialized) viewModel.vault.lock()
     }
 }

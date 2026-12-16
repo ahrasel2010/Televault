@@ -4,12 +4,12 @@ package app.televault.core
  * Mime types for ActivityResultContracts.OpenMultipleDocuments when
  * any file may be chosen: an EMPTY array.
  *
- * Passing arrayOf("*/*") puts "*/*" inside EXTRA_MIME_TYPES,
+ * Passing arrayOf("star/star") puts "star/star" inside EXTRA_MIME_TYPES,
  * which HyperOS's DocumentsUI rejects with
  * IllegalArgumentException — the picker never opens (seen on the
  * user's Xiaomi 13, TeleVault 0.4.2 Vault "Add documents"). The
  * OpenAnyDocuments contract strips EXTRA_MIME_TYPES entirely and
- * leaves the plain any-file type "*/*".
+ * leaves the plain any-file type "star/star".
  */
 fun documentPickerMimeTypes(): Array<String> = emptyArray()
 

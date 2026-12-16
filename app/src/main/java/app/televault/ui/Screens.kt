@@ -119,9 +119,10 @@ import java.util.Locale
 @Composable
 fun TeleVaultApp(viewModel: AppViewModel) {
     TeleVaultTheme {
-      Surface(
-        modifier = Modifier.fillMaxSize(),
-        color = MaterialTheme.colorScheme.background,
+      Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(TeleVaultBackgroundGradient),
       ) {
         val hasCredentials by viewModel.hasCredentials.collectAsState()
         val authState by viewModel.repository.authState.collectAsState()
@@ -795,9 +796,9 @@ private fun MainScreen(viewModel: AppViewModel) {
 }
 
 /**
- * Reference-style pill bottom navigation: the selected tab is a
- * blue-violet gradient pill with icon + label; the rest are round
- * white icon buttons. All six tabs stay reachable - the row
+ * Pill bottom navigation: the selected tab is a cyan-violet
+ * gradient pill with icon + label; the rest are round glass
+ * icon buttons on a translucent bar. All six tabs stay reachable - the row
  * scrolls horizontally on narrow screens instead of dropping any.
  */
 @Composable
@@ -817,9 +818,14 @@ private fun PillBottomNav(tab: Int, onSelect: (Int) -> Unit) {
     }
     Surface(
         shape = RoundedCornerShape(32.dp),
-        color = MaterialTheme.colorScheme.surface,
+        color = Color.White.copy(alpha = 0.08f),
         shadowElevation = 6.dp,
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier
+            .fillMaxWidth()
+            .border(
+                1.dp, Color.White.copy(alpha = 0.14f),
+                RoundedCornerShape(32.dp),
+            ),
     ) {
         Row(
             Modifier

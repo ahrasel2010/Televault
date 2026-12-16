@@ -547,6 +547,24 @@ internal fun DashboardCard(viewModel: AppViewModel) {
                             style = MaterialTheme.typography.bodySmall,
                             color = androidx.compose.ui.graphics.Color.White,
                         )
+                        // Concept-style storage bar: backed-up share
+                        // of backed-up + phone free space.
+                        val denom = stats.totalBytes + freeSpace
+                        if (denom > 0) {
+                            LinearProgressIndicator(
+                                progress = {
+                                    (stats.totalBytes.toFloat() / denom)
+                                        .coerceIn(0f, 1f)
+                                },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(top = 6.dp),
+                                color = androidx.compose.ui.graphics
+                                    .Color.White,
+                                trackColor = androidx.compose.ui.graphics
+                                    .Color.White.copy(alpha = 0.25f),
+                            )
+                        }
                     }
                 }
             }

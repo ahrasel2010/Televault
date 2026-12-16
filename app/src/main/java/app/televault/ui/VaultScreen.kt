@@ -17,6 +17,7 @@ import androidx.biometric.BiometricPrompt
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -222,14 +223,16 @@ private fun VaultHero(title: String, subtitle: String) {
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(14.dp),
         ) {
+            // Glowing gradient ring around the lock, per concept.
             Box(
                 Modifier
-                    .size(54.dp)
+                    .size(62.dp)
                     .clip(CircleShape)
                     .background(
                         androidx.compose.ui.graphics.Color.White
-                            .copy(alpha = 0.22f),
-                    ),
+                            .copy(alpha = 0.14f),
+                    )
+                    .border(2.dp, TeleVaultGradient, CircleShape),
                 contentAlignment = Alignment.Center,
             ) {
                 Icon(

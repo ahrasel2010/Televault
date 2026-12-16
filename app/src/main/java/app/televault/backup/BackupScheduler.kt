@@ -91,11 +91,10 @@ object BackupScheduler {
             .addTag(PERIODIC_WORK_NAME)
         workManager.enqueueUniquePeriodicWork(
             PERIODIC_WORK_NAME,
-            if (resetTimer) {
-                ExistingPeriodicWorkPolicy.CANCEL_AND_REENQUEUE
-            } else {
-                ExistingPeriodicWorkPolicy.KEEP
-            },
+            // UPDATE applies new interval/constraints (including
+            // after a backup-target change) without cancelling a
+            // run that is already executing.
+            ExistingPeriodicWorkPolicy.UPDATE,
             builder.build(),
         )
         if (settings.schedule == BackupSchedule.Immediately) {
@@ -207,15 +206,35 @@ object BackupScheduler {
         observerHandler = null
     }
 
-    /** Current transports of the default network: (isWifiOrEthernet, isMobile). */
+    /**
+     * Current transports: (isWifiOrEthernet, isMobile). With a VPN
+     * active the default network reports only TRANSPORT_VPN, so the
+     * underlying physical networks are checked too - otherwise Auto
+     * Backup would never run while a VPN is on.
+     */
     fun currentTransports(context: Context): Pair<Boolean, Boolean> {
         val manager = context.getSystemService(ConnectivityManager::class.java)
             ?: return false to false
-        val network = manager.activeNetwork ?: return false to false
-        val caps = manager.getNetworkCapabilities(network) ?: return false to false
-        val wifi = caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
-            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
-        val mobile = caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
+        val networks = LinkedHashSet<android.net.Network>()
+        manager.activeNetwork?.let { networks.add(it) }
+        // The physical network under a VPN also appears here.
+        runCatching { networks.addAll(manager.allNetworks) }
+        var wifi = false
+        var mobile = false
+        for (network in networks) {
+            val caps = manager.getNetworkCapabilities(network) ?: continue
+            if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
+                continue
+            }
+            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+            ) {
+                wifi = true
+            }
+            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) {
+                mobile = true
+            }
+        }
         return wifi to mobile
     }
 

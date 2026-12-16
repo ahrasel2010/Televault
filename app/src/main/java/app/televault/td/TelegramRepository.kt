@@ -3113,7 +3113,11 @@ class TelegramRepository(
                         accountId = accountId,
                         // Message-specific: only this message's own
                         // previous row carries Trash state over.
-                        trashedAtMs = prev?.trashedAtMs ?: 0,
+                        // Caption marker wins (survives reinstall /
+                        // new phone); local row is the fallback for
+                        // captions written before the marker existed.
+                        trashedAtMs = captionMeta?.trashedAtMs
+                            ?.takeIf { it > 0 } ?: prev?.trashedAtMs ?: 0,
                         offline = prev?.offline ?: false,
                     ),
                 )
@@ -3175,7 +3179,8 @@ class TelegramRepository(
                     partCount = totalParts,
                     partsPresent = byIndex.size,
                     accountId = accountId,
-                    trashedAtMs = prev?.trashedAtMs ?: 0,
+                    trashedAtMs = meta.trashedAtMs.takeIf { it > 0 }
+                        ?: prev?.trashedAtMs ?: 0,
                     offline = prev?.offline ?: false,
                 ),
             )
@@ -3326,6 +3331,7 @@ class TelegramRepository(
                     mimeType = entity.mimeType,
                     durationSeconds = entity.durationSeconds,
                     relativePath = entity.relativePath,
+                    trashedAtMs = entity.trashedAtMs,
                 )
                 client.send(
                     TdApi.EditMessageCaption(
@@ -3346,6 +3352,7 @@ class TelegramRepository(
                 mimeType = entity.mimeType,
                 durationSeconds = entity.durationSeconds,
                 relativePath = entity.relativePath,
+                trashedAtMs = entity.trashedAtMs,
             )
             client.send(
                 TdApi.EditMessageCaption(
@@ -3645,11 +3652,80 @@ class TelegramRepository(
 
     // ---- Phase 3: Trash, offline, covers, Restore All, share ----
 
+    /**
+     * Best-effort caption Trash marker so Trash survives reinstall /
+     * a new phone (Restore All must not resurrect trashed files).
+     * Local state is already updated; a failed edit only loses the
+     * cross-device marker, never the local Trash entry.
+     */
+    private suspend fun editTrashCaption(entity: FileEntity, trashedAtMs: Long) {
+        if (entity.sha256.isBlank()) return
+        val client = runCatching { requireClient() }.getOrNull() ?: return
+        runCatching {
+            if (entity.partCount > 1) {
+                val parts = dao.fileParts(
+                    entity.accountId, entity.chatId, entity.sha256,
+                ).distinctBy { it.partIndex }
+                for (part in parts) {
+                    val partMeta = PartMeta(
+                        groupSha256 = entity.sha256,
+                        partIndex = part.partIndex,
+                        totalParts = entity.partCount,
+                        name = entity.name,
+                        totalSizeBytes = entity.sizeBytes,
+                        sha256 = entity.sha256,
+                        partSha256 = part.partSha256,
+                        partSizeBytes = part.partSizeBytes,
+                        epochSeconds = entity.epochSeconds,
+                        mimeType = entity.mimeType,
+                        durationSeconds = entity.durationSeconds,
+                        relativePath = entity.relativePath,
+                        trashedAtMs = trashedAtMs,
+                    )
+                    client.send(
+                        TdApi.EditMessageCaption(
+                            entity.chatId, part.messageId, null,
+                            TdApi.FormattedText(
+                                partMeta.encodeCaption(), emptyArray(),
+                            ),
+                            false,
+                        ),
+                    )
+                }
+            } else {
+                val meta = FileMeta(
+                    name = entity.name,
+                    sizeBytes = entity.sizeBytes,
+                    sha256 = entity.sha256,
+                    epochSeconds = entity.epochSeconds,
+                    mimeType = entity.mimeType,
+                    durationSeconds = entity.durationSeconds,
+                    relativePath = entity.relativePath,
+                    trashedAtMs = trashedAtMs,
+                )
+                client.send(
+                    TdApi.EditMessageCaption(
+                        entity.chatId, entity.messageId, null,
+                        TdApi.FormattedText(
+                            meta.encodeCaption(), emptyArray(),
+                        ),
+                        false,
+                    ),
+                )
+            }
+        }.onFailure {
+            Diagnostics.log(
+                "trash", "caption marker failed: ${it.message}",
+            )
+        }
+    }
+
     /** Moves files to Trash (Telegram messages stay for 30 days). */
     suspend fun trashFiles(entities: List<FileEntity>) {
         val now = System.currentTimeMillis()
         for (entity in entities) {
             dao.setTrashedAt(entity.accountId, entity.chatId, entity.messageId, now)
+            editTrashCaption(entity, now)
             // Tombstone now, so Auto Backup does not re-upload a file
             // sitting in Trash. Restoring clears the tombstone.
             if (entity.sha256.isNotBlank()) {
@@ -3667,6 +3743,10 @@ class TelegramRepository(
     suspend fun restoreFromTrash(entities: List<FileEntity>) {
         for (entity in entities) {
             dao.setTrashedAt(entity.accountId, entity.chatId, entity.messageId, 0)
+            editTrashCaption(entity, 0)
+            dao.clearBackupTombstoneByMessage(
+                entity.accountId, entity.messageId, entity.chatId,
+            )
             // The file is back: its backup row is DONE again, so a
             // later permanent delete / re-backup behaves correctly
             // instead of the tombstone blocking it forever.

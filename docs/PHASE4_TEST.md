@@ -1,4 +1,19 @@
-# TeleVault Phase 4 — ফোন টেস্ট (0.4.3-phase4)
+# TeleVault Phase 4 — ফোন টেস্ট (0.4.4-phase4)
+
+0.4.4 fix: আসল কারণ ছিল biometric-এর পুরোনো fragment library — সব
+system picker/permission launcher-ই "lower 16 bits for requestCode"
+error-এ নীরবে ব্যর্থ হতো; fragment pin করে ঠিক করা হয়েছে। সঙ্গে
+Vault/Gallery documents-এর জন্য অ্যাপের ভেতরের file browser (system
+picker fallback হিসেবে আছে), transfer চলাকালীন idle auto-lock হবে
+না, Settings খুলে রেখে গেলে auto-lock হবে, Recovery Key তৈরি/unlock-এ
+progress, ভুল টাইপ করা Recovery Key-তে আলাদা বার্তা, move-out-এ
+MediaStore fallback, Settings-এর দুই API form collapsed ও স্পষ্ট
+শিরোনাম ("Current account's API keys" বনাম "Add a new Telegram
+account")। টেস্ট: Add documents (in-app browser + system picker
+দুটোই), Add photos/videos, move in/out, Trash restore/delete,
+screenshot toggle, Immediately/1/5/15/Never (idle), Back সব স্ক্রিনে,
+Recovery regenerate, decoy, fingerprint, Files tab, Gallery/Search/
+Folders/Settings, Trash grid/share/offline/multi-account।
 
 0.4.3 fix: Vault **Add documents** picker HyperOS-এ খুলবে (আগে "Could not open the file picker" আসত আর Vault lock হয়ে যেত)। Picker cancel/ব্যর্থ হলেও Vault unlock থাকবে। Auto-lock-এ **Immediately** অপশন (অন্য tab/background-এ গেলেই lock, picker খোলা থাকলে নয়)। Unlocked Vault-এর **Recovery Key** বোতামে Settings-এর সবার উপরে Recovery Key কার্ড (current PIN দিয়ে নতুন key)। Add photos, Add videos, Add documents — তিনটাই আলাদা করে টেস্ট: খোলে কিনা, বাছাই, cancel করে একই স্ক্রিনে ফেরা।
 

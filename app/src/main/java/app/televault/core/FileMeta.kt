@@ -26,6 +26,8 @@ data class FileMeta(
      * is "sub/inner"), empty for single-file uploads. Caption field rp=.
      */
     val relativePath: String = "",
+    /** Trash marker (epoch ms, 0 = live). Caption field tr=. */
+    val trashedAtMs: Long = 0,
 ) {
     fun encodeCaption(): String {
         fun enc(s: String): String =
@@ -36,8 +38,9 @@ data class FileMeta(
         val durPart = if (durationSeconds > 0) "|dur=$durationSeconds" else ""
         fun build(): String {
             val rpPart = if (shortPath.isNotBlank()) "|rp=${enc(shortPath)}" else ""
+            val trPart = if (trashedAtMs > 0) "|tr=$trashedAtMs" else ""
             return "MS1|name=${enc(shortName)}|size=$sizeBytes|sha256=$sha256" +
-                "|ts=$epochSeconds|mime=${enc(mimeType)}$durPart$rpPart"
+                "|ts=$epochSeconds|mime=${enc(mimeType)}$durPart$rpPart$trPart"
         }
         var caption = build()
         // URL-encoding can expand multibyte text ~9x. Shrink the path
@@ -75,7 +78,8 @@ data class FileMeta(
             val ts = fields["ts"]?.toLongOrNull() ?: 0L
             val mime = dec(fields["mime"]) ?: "application/octet-stream"
             val dur = fields["dur"]?.toIntOrNull()?.takeIf { it > 0 } ?: 0
-            return FileMeta(name, size, sha, ts, mime, dur, dec(fields["rp"]) ?: "")
+            val tr = fields["tr"]?.toLongOrNull()?.takeIf { it > 0 } ?: 0L
+            return FileMeta(name, size, sha, ts, mime, dur, dec(fields["rp"]) ?: "", tr)
         }
     }
 }

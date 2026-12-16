@@ -1,6 +1,8 @@
 package app.televault
 
 import app.televault.core.MediaKind
+import app.televault.core.FileMeta
+import app.televault.core.PartMeta
 import app.televault.core.Phase3Logic
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -143,5 +145,31 @@ class Phase3LogicTest {
         assertEquals("slot2", Phase3Logic.nextSlotId(listOf("slot1")))
         assertEquals("slot4", Phase3Logic.nextSlotId(listOf("slot1", "slot2", "slot3")))
         assertEquals("slot3", Phase3Logic.nextSlotId(listOf("slot1", "slot2", "slot4")))
+    }
+
+    @Test
+    fun trashCaptionMarkerRoundTrips() {
+        val sha = "a".repeat(64)
+        val meta = FileMeta(
+            "photo.jpg", 1234, sha, 1700000000, "image/jpeg",
+            trashedAtMs = 1700000000000,
+        )
+        val decoded = FileMeta.decodeCaption(meta.encodeCaption())
+        assertEquals(1700000000000, decoded?.trashedAtMs)
+        // Live files carry no marker; old captions decode as live.
+        val live = FileMeta("photo.jpg", 1234, sha, 1700000000, "image/jpeg")
+        assertEquals(0L, FileMeta.decodeCaption(live.encodeCaption())?.trashedAtMs)
+        val part = PartMeta(
+            groupSha256 = sha, partIndex = 1, totalParts = 2,
+            name = "big.bin", totalSizeBytes = 10, sha256 = sha,
+            partSha256 = sha, partSizeBytes = 5,
+            epochSeconds = 1700000000,
+            mimeType = "application/octet-stream",
+            trashedAtMs = 1700000000000,
+        )
+        assertEquals(
+            1700000000000,
+            PartMeta.decodeCaption(part.encodeCaption())?.trashedAtMs,
+        )
     }
 }

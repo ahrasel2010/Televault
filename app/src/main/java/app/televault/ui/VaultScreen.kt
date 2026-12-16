@@ -29,10 +29,12 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
@@ -48,7 +50,10 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Tab
 import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
+import androidx.compose.material3.Icon
 import androidx.compose.material3.TextButton
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -62,6 +67,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
@@ -207,6 +213,47 @@ fun VaultScreen(viewModel: AppViewModel, onExit: () -> Unit = {}) {
     }
 }
 
+/** Gradient hero header for Vault setup/unlock. */
+@Composable
+private fun VaultHero(title: String, subtitle: String) {
+    GradientHero(Modifier.fillMaxWidth()) {
+        Row(
+            Modifier.padding(18.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            Box(
+                Modifier
+                    .size(54.dp)
+                    .clip(CircleShape)
+                    .background(
+                        androidx.compose.ui.graphics.Color.White
+                            .copy(alpha = 0.22f),
+                    ),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    Icons.Filled.Lock, contentDescription = null,
+                    tint = androidx.compose.ui.graphics.Color.White,
+                    modifier = Modifier.size(28.dp),
+                )
+            }
+            Column(Modifier.weight(1f)) {
+                Text(
+                    title,
+                    style = MaterialTheme.typography.titleLarge,
+                    color = androidx.compose.ui.graphics.Color.White,
+                )
+                Text(
+                    subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = androidx.compose.ui.graphics.Color.White,
+                )
+            }
+        }
+    }
+}
+
 /** Clearly visible way out of every Vault screen. */
 @Composable
 private fun VaultBackButton(label: String, onClick: () -> Unit) {
@@ -226,7 +273,7 @@ private fun VaultSetup(viewModel: AppViewModel, onExit: () -> Unit) {
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         VaultBackButton("Back to Gallery", onExit)
-        Text("Private Vault", style = MaterialTheme.typography.titleLarge)
+        VaultHero("Private Vault", "Encrypted on this phone, stored in your Telegram")
         Text(
             "Step 1 of 2: choose a PIN. Step 2: you will be shown a " +
                 "Recovery Key — you must save it before entering " +
@@ -432,7 +479,7 @@ private fun VaultUnlock(
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         VaultBackButton("Back to Gallery", onExit)
-        Text("Vault locked", style = MaterialTheme.typography.titleLarge)
+        VaultHero("Vault locked", "Enter your PIN to open your private files")
         OutlinedTextField(
             value = pin,
             onValueChange = { pin = it.filter(Char::isDigit).take(12) },
@@ -519,6 +566,10 @@ private fun VaultUnlock(
                                 prompt.authenticate(
                                     BiometricPrompt.PromptInfo.Builder()
                                         .setTitle("Unlock Vault")
+                                        .setAllowedAuthenticators(
+                                            BiometricManager.Authenticators
+                                                .BIOMETRIC_STRONG,
+                                        )
                                         .setNegativeButtonText("Use PIN")
                                         .build(),
                                     BiometricPrompt.CryptoObject(cipher),
@@ -593,7 +644,31 @@ private fun VaultUnlock(
                             }
                         },
                         modifier = Modifier.fillMaxWidth(),
-                    ) { Text("Unlock with Recovery Key") }
+                    ) {
+                        Text(
+                            if (busy) {
+                                "Checking Recovery Key…"
+                            } else {
+                                "Unlock with Recovery Key"
+                            },
+                        )
+                    }
+                    if (busy) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement =
+                                Arrangement.spacedBy(8.dp),
+                        ) {
+                            CircularProgressIndicator()
+                            Text(
+                                "Checking the key and syncing the " +
+                                    "Vault — this can take a few " +
+                                    "seconds. Keep the app open.",
+                                style =
+                                    MaterialTheme.typography.bodySmall,
+                            )
+                        }
+                    }
                     TextButton(onClick = { showRecovery = false }) {
                         Text("← Back to PIN unlock")
                     }
@@ -618,6 +693,8 @@ private fun VaultContent(
     var showTrash by remember { mutableStateOf(false) }
     var showSettings by remember { mutableStateOf(false) }
     var showMediaPicker by remember { mutableStateOf(false) }
+    var showDocumentPicker by remember { mutableStateOf(false) }
+    var documentPickerLaunchedAt by remember { mutableStateOf(0L) }
     var albumFilter by remember { mutableStateOf<String?>(null) }
     var albumName by remember { mutableStateOf("") }
     var showAlbumField by remember { mutableStateOf(false) }
@@ -625,6 +702,7 @@ private fun VaultContent(
     var viewing by remember { mutableStateOf<VaultItemRecord?>(null) }
     var renaming by remember { mutableStateOf<VaultItemRecord?>(null) }
     var confirmDelete by remember { mutableStateOf<List<VaultItemRecord>?>(null) }
+    var confirmBusyLock by remember { mutableStateOf(false) }
 
     // Both launchers are registered unconditionally at the top of
     // the unlocked Vault (never inside a dialog/branch), so they
@@ -634,6 +712,18 @@ private fun VaultContent(
     ) { uris ->
         vault.endExternalFlow()
         Diagnostics.log("vault", "document picker returned ${uris.size} file(s)")
+        if (uris.isEmpty() &&
+            System.currentTimeMillis() - documentPickerLaunchedAt < 1_500
+        ) {
+            // HyperOS DocumentsUI can close instantly without ever
+            // showing (0.4.3 test) — that is not a user cancel, say so
+            // instead of failing silently.
+            viewModel.showNotice(
+                "The system picker closed without opening. " +
+                    "Use \"Add documents\" — it browses inside " +
+                    "TeleVault and always opens.",
+            )
+        }
         if (uris.isNotEmpty()) {
             if (vault.isUnlocked) {
                 runCatching { vault.importUris(uris, albumName.trim()) }
@@ -678,6 +768,7 @@ private fun VaultContent(
     fun launchDocumentPicker() {
         vault.touch()
         vault.beginExternalFlow()
+        documentPickerLaunchedAt = System.currentTimeMillis()
         Diagnostics.log("vault", "opening document picker")
         // Empty mime array = any file. "*/*" inside the array
         // lands in EXTRA_MIME_TYPES, which HyperOS DocumentsUI
@@ -730,8 +821,10 @@ private fun VaultContent(
     // does not lock (and throw the user out) mid-pick just
     // because the last tap was a while ago. Backgrounding still
     // locks immediately via MainActivity.onStop.
-    LaunchedEffect(showMediaPicker, showSettings, viewing) {
-        if (showMediaPicker || showSettings || viewing != null) {
+    // Settings is deliberately NOT kept alive: leaving the phone
+    // with Vault Settings open must still idle auto-lock.
+    LaunchedEffect(showMediaPicker, showDocumentPicker, viewing) {
+        if (showMediaPicker || showDocumentPicker || viewing != null) {
             while (true) {
                 vault.touch()
                 delay(30_000)
@@ -782,15 +875,19 @@ private fun VaultContent(
                 selected = emptySet()
             }
             VaultBackAction.LockAndExit, VaultBackAction.ExitToMain -> {
-                vault.lock()
-                onExit()
+                if (state.busy) {
+                    confirmBusyLock = true
+                } else {
+                    vault.lock()
+                    onExit()
+                }
             }
         }
     }
     BackHandler(
         enabled = viewing == null && !showSettings &&
             renaming == null && confirmDelete == null &&
-            !showMediaPicker,
+            !showMediaPicker && !showDocumentPicker,
     ) { goBack() }
 
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -815,8 +912,12 @@ private fun VaultContent(
             }) { Text(if (showTrash) "Vault" else "Trash (${state.trashedItems.size})") }
             TextButton(onClick = { vault.touch(); showSettings = true }) { Text("Settings") }
             TextButton(onClick = {
-                vault.lock()
-                onExit()
+                if (state.busy) {
+                    confirmBusyLock = true
+                } else {
+                    vault.lock()
+                    onExit()
+                }
             }) { Text("Lock & exit") }
         }
         Text(
@@ -842,7 +943,7 @@ private fun VaultContent(
                     Text("Add photos/videos")
                 }
                 OutlinedButton(
-                    onClick = { launchDocumentPicker() },
+                    onClick = { vault.touch(); showDocumentPicker = true },
                 ) { Text("Add documents") }
                 OutlinedButton(onClick = {
                     vault.touch()
@@ -1000,6 +1101,32 @@ private fun VaultContent(
         }
     }
 
+    if (confirmBusyLock) {
+        AlertDialog(
+            onDismissRequest = { confirmBusyLock = false },
+            title = { Text("Vault transfer is running") },
+            text = {
+                Text(
+                    "Locking now stops the remaining files in " +
+                        "this batch. Files already moved stay in " +
+                        "the Vault; their originals are not " +
+                        "deleted. Lock anyway?",
+                )
+            },
+            confirmButton = {
+                Button(onClick = {
+                    confirmBusyLock = false
+                    vault.lock()
+                    onExit()
+                }) { Text("Lock anyway") }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmBusyLock = false }) {
+                    Text("Keep transferring")
+                }
+            },
+        )
+    }
     if (showMediaPicker) {
         MediaPickerDialog(
             viewModel = viewModel,
@@ -1035,8 +1162,49 @@ private fun VaultContent(
             },
             onChooseFiles = {
                 showMediaPicker = false
+                vault.touch()
+                showDocumentPicker = true
+            },
+        )
+    }
+    if (showDocumentPicker) {
+        InAppFilePickerDialog(
+            title = "Add documents to Vault",
+            confirmLabel = "Move into Vault",
+            onDismiss = { vault.touch(); showDocumentPicker = false },
+            onPicked = { files ->
+                showDocumentPicker = false
+                vault.touch()
+                if (files.isNotEmpty()) {
+                    if (!vault.isUnlocked) {
+                        viewModel.showNotice(
+                            "Vault locked while picking — unlock " +
+                                "and try again. Nothing was moved.",
+                        )
+                    } else {
+                        runCatching {
+                            vault.importLocalFiles(files, albumName.trim())
+                        }.onFailure { e ->
+                            Diagnostics.log(
+                                "vault",
+                                "document import failed to start: " +
+                                    "${e.javaClass.simpleName}: " +
+                                    "${e.message}",
+                            )
+                            viewModel.showNotice(
+                                "The Vault import could not " +
+                                    "start. Nothing was moved; " +
+                                    "try again.",
+                            )
+                        }
+                    }
+                }
+            },
+            onUseSystemPicker = {
+                showDocumentPicker = false
                 launchDocumentPicker()
             },
+            onLeaveForSettings = { vault.beginExternalFlow() },
         )
     }
     if (viewing != null) {
@@ -1259,7 +1427,7 @@ private fun VaultViewer(
                         onDismiss()
                     }) { Text("Resume upload") }
                 }
-                when (kind) {
+                if (!pending) when (kind) {
                     MediaKind.Photo -> {
                         val bitmap by produceState<Bitmap?>(null, record.itemId) {
                             value = vault.decryptPhotoBitmap(record)
@@ -1341,6 +1509,23 @@ private fun VaultViewer(
                     )
                 }
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    if (record.trashedAtMs > 0) {
+                        TextButton(onClick = {
+                            vault.touch()
+                            vault.setTrashed(listOf(record), false)
+                            onDismiss()
+                        }) { Text("Restore") }
+                        TextButton(onClick = {
+                            vault.touch()
+                            vault.deletePermanently(listOf(record))
+                            onDismiss()
+                        }) {
+                            Text(
+                                "Delete permanently",
+                                color = MaterialTheme.colorScheme.error,
+                            )
+                        }
+                    }
                     if (record.trashedAtMs == 0L && !pending) {
                         TextButton(onClick = {
                             vault.touch()
@@ -1501,6 +1686,7 @@ private fun VaultSettings(
     var recoveryPin by remember { mutableStateOf("") }
     var confirmRegenerate by remember { mutableStateOf(false) }
     var regenerating by remember { mutableStateOf(false) }
+    var settingsBusy by remember { mutableStateOf(false) }
     var decoyPin by remember { mutableStateOf("") }
     var intruder by remember { mutableStateOf(vault.intruderEnabled) }
     var showIntruders by remember { mutableStateOf(false) }
@@ -1535,7 +1721,7 @@ private fun VaultSettings(
                 SecureFlagPolicy.SecureOn
             },
         ),
-        onDismissRequest = onDismiss,
+        onDismissRequest = { if (!regenerating) onDismiss() },
         title = { Text("Vault settings") },
         text = {
             Column(
@@ -1581,11 +1767,28 @@ private fun VaultSettings(
                     ) {
                         Text(
                             if (regenerating) {
-                                "Creating…"
+                                "Creating Recovery Key…"
                             } else {
                                 "Create new Recovery Key"
                             },
                         )
+                    }
+                    if (regenerating) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement =
+                                Arrangement.spacedBy(8.dp),
+                        ) {
+                            CircularProgressIndicator()
+                            Text(
+                                "Creating your Recovery Key — this " +
+                                    "can take a few seconds. Keep " +
+                                    "the app open; the code will " +
+                                    "appear here.",
+                                style =
+                                    MaterialTheme.typography.bodySmall,
+                            )
+                        }
                     }
                     }
                 }
@@ -1603,7 +1806,7 @@ private fun VaultSettings(
                                 Text(
                                     when {
                                         minutes < 0 -> "Immediately"
-                                        minutes == 0 -> "Never"
+                                        minutes == 0 -> "Never (idle)"
                                         else -> "$minutes min"
                                     },
                                 )
@@ -1711,6 +1914,10 @@ private fun VaultSettings(
                             prompt.authenticate(
                                 BiometricPrompt.PromptInfo.Builder()
                                     .setTitle("Enable fingerprint unlock")
+                                    .setAllowedAuthenticators(
+                                        BiometricManager.Authenticators
+                                            .BIOMETRIC_STRONG,
+                                    )
                                     .setNegativeButtonText("Cancel")
                                     .build(),
                                 BiometricPrompt.CryptoObject(cipher),
@@ -1755,8 +1962,9 @@ private fun VaultSettings(
                     ),
                 )
                 OutlinedButton(
-                    enabled = newPin.length >= 4,
+                    enabled = newPin.length >= 4 && !settingsBusy,
                     onClick = {
+                        settingsBusy = true
                         scope.launch {
                             runCatching { vault.changePin(currentPin, newPin) }
                                 .onSuccess {
@@ -1767,9 +1975,10 @@ private fun VaultSettings(
                                 .onFailure {
                                     message = "PIN change failed: ${it.message}"
                                 }
+                            settingsBusy = false
                         }
                     },
-                ) { Text("Change PIN") }
+                ) { Text(if (settingsBusy) "Working…" else "Change PIN") }
 
                 if (!state.isDecoy) {
                     Text("Decoy Vault", style = MaterialTheme.typography.titleSmall)
@@ -1791,8 +2000,9 @@ private fun VaultSettings(
                         ),
                     )
                     OutlinedButton(
-                        enabled = decoyPin.length >= 4,
+                        enabled = decoyPin.length >= 4 && !settingsBusy,
                         onClick = {
+                            settingsBusy = true
                             scope.launch {
                                 runCatching { vault.setupDecoy(decoyPin) }
                                     .onSuccess {
@@ -1802,6 +2012,7 @@ private fun VaultSettings(
                                     .onFailure {
                                         message = "Decoy failed: ${it.message}"
                                     }
+                                settingsBusy = false
                             }
                         },
                     ) { Text("Create decoy Vault") }

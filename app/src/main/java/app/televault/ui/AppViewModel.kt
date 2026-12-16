@@ -758,6 +758,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private val thumbnailLookupMissed =
         java.util.Collections.synchronizedSet(HashSet<String>())
 
+    // Server-thumbnail downloads that already failed this process.
+    // Without this, every grid recompose retried the download and
+    // TDLib logged "Need to redownload file ... Can't find real
+    // file path" over and over for stale thumbnail file ids.
+    private val thumbnailDownloadMissed =
+        java.util.Collections.synchronizedSet(HashSet<String>())
+
     /**
      * Thumbnail for a gallery cell, cheapest source first:
      * local cache -> Telegram server thumbnail -> phone original
@@ -779,8 +786,36 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             return it.absolutePath
         }
         // Server thumbnail (attached at upload since 0.2.1).
-        if (entity.thumbTdFileId != 0) {
-            repository.downloadToLocal(entity, thumbnail = true)?.let { return it }
+        val thumbKey = entity.sha256.ifBlank {
+            "${entity.chatId}:${entity.messageId}"
+        }
+        if (entity.thumbTdFileId != 0 &&
+            thumbKey !in thumbnailDownloadMissed
+        ) {
+            val downloaded =
+                repository.downloadToLocal(entity, thumbnail = true)
+            if (downloaded == null) {
+                thumbnailDownloadMissed += thumbKey
+            } else {
+                // Copy into the hash-named cache: TDLib's own file
+                // cache gets purged, and then every grid visit
+                // redownloaded the same thumbnail again.
+                if (entity.sha256.isNotBlank()) {
+                    runCatching {
+                        val cached =
+                            Thumbnails.thumbnailFile(context, entity.sha256)
+                        if (cached.absolutePath != downloaded) {
+                            File(downloaded).copyTo(cached, overwrite = true)
+                        }
+                        db.dao().setThumbPath(
+                            entity.accountId, entity.chatId,
+                            entity.messageId, cached.absolutePath,
+                        )
+                        return cached.absolutePath
+                    }
+                }
+                return downloaded
+            }
         }
         // Original already downloaded to this phone.
         entity.localPath?.takeIf { File(it).exists() }?.let { local ->
@@ -1163,8 +1198,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 val row = runCatching {
                     db.dao().accounts().firstOrNull { it.slotId == slotId }
                 }.getOrNull()
+                // A slot that never logged in must not show the
+                // main account's ("default") index.
                 _accountStamp.value = row?.userId?.takeIf { it.isNotBlank() }
-                    ?: "default"
+                    ?: if (slotId == AccountStore.MAIN_SLOT) {
+                        "default"
+                    } else {
+                        "pending:$slotId"
+                    }
                 _notice.value = "Switched account."
             } else {
                 _notice.value = "Could not switch account right now."
@@ -1314,11 +1355,16 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun setFileOffline(file: FileEntity, offline: Boolean) {
         viewModelScope.launch {
             runCatching { repository.setFileOffline(file, offline) }
-                .onSuccess {
-                    _notice.value = if (offline) {
-                        "'${file.name}' is available offline."
-                    } else {
-                        "Offline copy of '${file.name}' removed."
+                .onSuccess { ok ->
+                    _notice.value = when {
+                        ok && offline ->
+                            "'${file.name}' is available offline."
+                        ok -> "Offline copy of '${file.name}' removed."
+                        offline -> "Could not download '${file.name}' " +
+                            "for offline use. Check your connection " +
+                            "and try again."
+                        else -> "Could not remove the offline copy " +
+                            "of '${file.name}'."
                     }
                 }
                 .onFailure { _notice.value = "Offline failed: ${it.message}" }
@@ -1328,25 +1374,41 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun setFolderOffline(folder: FolderEntity, offline: Boolean) {
         viewModelScope.launch {
             runCatching { repository.setFolderOffline(folder, offline) }
-                .onSuccess {
-                    _notice.value = if (offline) {
-                        "'${folder.name}' is available offline."
-                    } else {
-                        "'${folder.name}' offline copy removed."
+                .onSuccess { failures ->
+                    _notice.value = when {
+                        failures > 0 && offline ->
+                            "$failures file(s) in '${folder.name}' " +
+                                "could not be downloaded for offline " +
+                                "use. They will retry when you are " +
+                                "back online."
+                        failures > 0 ->
+                            "$failures offline copy(ies) in " +
+                                "'${folder.name}' could not be removed."
+                        offline -> "'${folder.name}' is available offline."
+                        else -> "'${folder.name}' offline copy removed."
                     }
                 }
                 .onFailure { _notice.value = "Offline failed: ${it.message}" }
         }
     }
 
+    // Errors propagate: the dialog must never claim "no contacts"
+    // or "only you" when the lookup actually failed.
     suspend fun searchContacts(query: String): List<app.televault.td.ShareTarget> =
-        runCatching { repository.searchContacts(query) }.getOrDefault(emptyList())
+        repository.searchContacts(query)
 
     fun shareFilesToUser(files: List<FileEntity>, userId: Long) {
         if (files.isEmpty()) return
         viewModelScope.launch {
             runCatching { repository.shareFilesToUser(files, userId) }
-                .onSuccess { count -> _notice.value = "$count file(s) shared on Telegram." }
+                .onSuccess { count ->
+                    _notice.value = if (count >= files.size) {
+                        "$count file(s) shared on Telegram."
+                    } else {
+                        "$count of ${files.size} file(s) shared on " +
+                            "Telegram. The rest could not be sent."
+                    }
+                }
                 .onFailure { _notice.value = "Share failed: ${it.message}" }
         }
     }
@@ -1362,9 +1424,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     suspend fun listFolderMembers(
         folder: FolderEntity,
     ): List<app.televault.td.FolderMember> =
-        runCatching { repository.listFolderMembers(folder) }
-            .onFailure { _notice.value = "Members failed: ${it.message}" }
-            .getOrDefault(emptyList())
+        repository.listFolderMembers(folder)
 
     fun addFolderMember(folder: FolderEntity, userId: Long, canPost: Boolean) {
         viewModelScope.launch {

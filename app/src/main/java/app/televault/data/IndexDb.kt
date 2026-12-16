@@ -419,6 +419,17 @@ abstract class IndexDao {
         accountId: String, sha256: String, chatId: Long,
     )
 
+    /** Message-based tombstone clear (hash-less rows). */
+    @Query(
+        "UPDATE backup_items SET state = 'done' " +
+            "WHERE accountId = :accountId AND messageId = :messageId " +
+            "AND messageId != 0 AND state = 'deleted' " +
+            "AND (folderChatId = :chatId OR folderChatId = 0)",
+    )
+    abstract suspend fun clearBackupTombstoneByMessage(
+        accountId: String, messageId: Long, chatId: Long,
+    )
+
     // ---- Phase 3: accounts, Trash, offline, covers, account scope ----
 
     @Query("SELECT * FROM accounts ORDER BY addedAtMs ASC")

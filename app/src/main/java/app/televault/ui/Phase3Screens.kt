@@ -520,19 +520,37 @@ internal fun DashboardCard(viewModel: AppViewModel) {
             Modifier.padding(12.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            Text("Storage", style = MaterialTheme.typography.titleMedium)
-            if (indexLoading) {
-                Text("Loading your files…")
-            } else {
-                Text(
-                    Phase3Logic.formatGb(stats.totalBytes),
-                    style = MaterialTheme.typography.headlineMedium,
-                )
-                Text(
-                    "${stats.fileCount} file(s) in ${folders.size} folder(s) on Telegram",
-                    style = MaterialTheme.typography.bodySmall,
-                )
-                HorizontalDivider()
+            GradientHero(Modifier.fillMaxWidth()) {
+                Column(
+                    Modifier.padding(18.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Text(
+                        "Storage",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = androidx.compose.ui.graphics.Color.White,
+                    )
+                    if (indexLoading) {
+                        Text(
+                            "Loading your files…",
+                            color = androidx.compose.ui.graphics.Color.White,
+                        )
+                    } else {
+                        Text(
+                            Phase3Logic.formatGb(stats.totalBytes),
+                            style = MaterialTheme.typography.headlineMedium,
+                            color = androidx.compose.ui.graphics.Color.White,
+                        )
+                        Text(
+                            "${stats.fileCount} file(s) in " +
+                                "${folders.size} folder(s) on Telegram",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = androidx.compose.ui.graphics.Color.White,
+                        )
+                    }
+                }
+            }
+            if (!indexLoading) {
                 listOf(
                     MediaKind.Photo to "Photos",
                     MediaKind.Video to "Videos",
@@ -825,6 +843,7 @@ internal fun AccountsCard(viewModel: AppViewModel) {
 
     var apiId by remember { mutableStateOf("") }
     var apiHash by remember { mutableStateOf("") }
+    var showAddAccount by remember { mutableStateOf(false) }
     var removeTarget by remember { mutableStateOf<String?>(null) }
     var confirmDownloadAll by remember { mutableStateOf(false) }
 
@@ -876,7 +895,22 @@ internal fun AccountsCard(viewModel: AppViewModel) {
             }
 
             HorizontalDivider()
-            Text("Add account", style = MaterialTheme.typography.titleSmall)
+            Text(
+                "Add a new Telegram account",
+                style = MaterialTheme.typography.titleSmall,
+            )
+            Text(
+                "Only for adding a different Telegram account. " +
+                    "To change the current account's keys, use " +
+                    "\"Current account's API keys\" below.",
+                style = MaterialTheme.typography.bodySmall,
+            )
+            if (!showAddAccount) {
+                OutlinedButton(
+                    onClick = { showAddAccount = true },
+                    modifier = Modifier.fillMaxWidth(),
+                ) { Text("Add a new account…") }
+            } else {
             Text(
                 "Each extra account uses your own api_id/api_hash from " +
                     "my.telegram.org — no credentials are embedded for it. " +
@@ -907,7 +941,16 @@ internal fun AccountsCard(viewModel: AppViewModel) {
                 },
                 enabled = apiId.isNotBlank() && apiHash.isNotBlank(),
                 modifier = Modifier.fillMaxWidth(),
-            ) { Text("Add account") }
+            ) { Text("Add this new account") }
+            TextButton(
+                onClick = {
+                    showAddAccount = false
+                    apiId = ""
+                    apiHash = ""
+                },
+                modifier = Modifier.fillMaxWidth(),
+            ) { Text("Cancel") }
+            }
 
             HorizontalDivider()
             Text("Restore", style = MaterialTheme.typography.titleSmall)
@@ -1066,6 +1109,9 @@ internal fun ShareToTelegramDialog(
     files: List<FileEntity>,
     onDismiss: () -> Unit,
 ) {
+    var pendingTarget by remember {
+        mutableStateOf<app.televault.td.ShareTarget?>(null)
+    }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("Share to Telegram") },
@@ -1081,14 +1127,14 @@ internal fun ShareToTelegramDialog(
                     )
                     if (files.any { it.partCount > 1 }) {
                         Text(
-                            "Split files are sent with all their parts, " +
-                                "so the receiver gets the complete file.",
+                            "Split files are sent as separate part " +
+                                "messages. The receiver needs TeleVault " +
+                                "to join them back into one file.",
                             style = MaterialTheme.typography.bodySmall,
                         )
                     }
                     ContactPicker(viewModel) { target ->
-                        viewModel.shareFilesToUser(files, target.userId)
-                        onDismiss()
+                        pendingTarget = target
                     }
                 }
             }
@@ -1098,6 +1144,23 @@ internal fun ShareToTelegramDialog(
             TextButton(onClick = onDismiss) { Text("Cancel") }
         },
     )
+    val target = pendingTarget
+    if (target != null) {
+        Phase3ConfirmDialog(
+            title = "Send to ${target.displayName}?",
+            text = "${files.size} file(s) " +
+                "(${formatBytes(files.sumOf { it.sizeBytes })}) will " +
+                "be sent to ${target.displayName} on Telegram. " +
+                "This cannot be unsent from TeleVault.",
+            confirmLabel = "Send",
+            onDismiss = { pendingTarget = null },
+            onConfirm = {
+                pendingTarget = null
+                viewModel.shareFilesToUser(files, target.userId)
+                onDismiss()
+            },
+        )
+    }
 }
 
 // ---------------------------------------------------------------------
@@ -1124,6 +1187,9 @@ internal fun FolderShareDialog(
     var membersRefresh by remember(folder.chatId) { mutableStateOf(0) }
     var removeTarget by remember { mutableStateOf<FolderMember?>(null) }
     var addCanPost by remember { mutableStateOf(false) }
+    var pendingMember by remember {
+        mutableStateOf<app.televault.td.ShareTarget?>(null)
+    }
 
     LaunchedEffect(folder.chatId, membersRefresh) {
         try {
@@ -1291,9 +1357,7 @@ internal fun FolderShareDialog(
                     )
                 }
                 ContactPicker(viewModel) { target ->
-                    viewModel.addFolderMember(folder, target.userId, addCanPost)
-                    viewModel.showNotice("Adding ${target.displayName}…")
-                    refreshMembersSoon()
+                    pendingMember = target
                 }
                 Spacer(Modifier.height(2.dp))
             }
@@ -1304,6 +1368,26 @@ internal fun FolderShareDialog(
         },
     )
 
+    val memberTarget = pendingMember
+    if (memberTarget != null) {
+        Phase3ConfirmDialog(
+            title = "Add ${memberTarget.displayName}?",
+            text = "${memberTarget.displayName} will be able to see " +
+                "every file in \"${folder.name}\", including files " +
+                "you upload later" +
+                if (addCanPost) ", and upload files too." else ".",
+            confirmLabel = "Add member",
+            onDismiss = { pendingMember = null },
+            onConfirm = {
+                pendingMember = null
+                viewModel.addFolderMember(
+                    folder, memberTarget.userId, addCanPost,
+                )
+                viewModel.showNotice("Adding ${memberTarget.displayName}…")
+                refreshMembersSoon()
+            },
+        )
+    }
     if (confirmRevoke) {
         Phase3ConfirmDialog(
             title = "Revoke invite link?",

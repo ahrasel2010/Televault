@@ -7,6 +7,8 @@ import android.media.MediaMetadataRetriever
 import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Environment
+import android.content.ContentValues
+import android.os.Build
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.security.keystore.KeyGenParameterSpec
@@ -455,7 +457,12 @@ class VaultManager(
             return
         }
         val timeout = autoLockMinutes
-        if (timeout > 0 && _state.value is VaultState.Unlocked &&
+        val current = _state.value
+        // A running transfer is activity: idle auto-lock must not
+        // kill a large upload/download mid-batch (background lock
+        // above still applies the moment the app leaves).
+        if (timeout > 0 && current is VaultState.Unlocked &&
+            !current.busy &&
             System.currentTimeMillis() - lastActivityMs > timeout * 60_000L
         ) {
             lock()
@@ -1066,6 +1073,22 @@ class VaultManager(
             val account = accountId()
             adoptPlaceholderVaultRows(account)
             val vaults = dao.vaultsForAccount(account)
+            // A mistyped key fails its checksum before any unwrap
+            // attempt: say so plainly and do not count it as a
+            // wrong try (no growing delay for a copying mistake).
+            val normalizedKey = runCatching {
+                VaultCrypto.normalizeRecoveryKey(recoveryKey)
+            }.getOrNull()
+            if (normalizedKey == null) {
+                _state.value = VaultState.Locked(
+                    hasDecoy = vaults.any {
+                        it.kind == FolderInfo.KIND_DECOY
+                    },
+                    error = "That Recovery Key looks mistyped — " +
+                        "check each group and try again.",
+                )
+                return@withLock false
+            }
             for (kind in listOf(FolderInfo.KIND_VAULT, FolderInfo.KIND_DECOY)) {
                 val vault = vaults.firstOrNull { it.kind == kind } ?: continue
                 val withKeys = runCatching { ensureWrappedKeys(vault) }
@@ -1075,7 +1098,7 @@ class VaultManager(
                     runCatching {
                         VaultCrypto.unwrapMasterKey(
                             withKeys.wrappedRecovery,
-                            VaultCrypto.normalizeRecoveryKey(recoveryKey),
+                            normalizedKey,
                         )
                     }.getOrNull()
                 }
@@ -1976,6 +1999,7 @@ class VaultManager(
             }
             val mime = resolver.getType(uri) ?: "application/octet-stream"
             val originalPath = queryMediaPath(uri)
+            val takenAtMs = queryTakenAtMs(uri)
             val bucket = queryBucket(uri)
             val dir = File(context.cacheDir, "vault-import").apply { mkdirs() }
             val copy = File(dir, "${UUID.randomUUID()}.tmp")
@@ -1992,7 +2016,8 @@ class VaultManager(
                         mimeType = mime,
                         sizeBytes = copy.length(),
                         sha256 = Hashing.sha256Hex(copy),
-                        createdAtMs = System.currentTimeMillis(),
+                        createdAtMs = takenAtMs.takeIf { it > 0 }
+                            ?: System.currentTimeMillis(),
                         album = album.ifBlank { bucket },
                         originalPath = originalPath,
                         durationSeconds = durationOf(copy, mime, name),
@@ -2052,6 +2077,28 @@ class VaultManager(
             if (cursor.moveToFirst()) cursor.getString(0) ?: "" else ""
         } ?: ""
     }.getOrDefault("")
+
+    /** Original capture time from MediaStore, 0 when unknown. */
+    private fun queryTakenAtMs(uri: Uri): Long = runCatching {
+        context.contentResolver.query(
+            uri,
+            arrayOf(
+                MediaStore.MediaColumns.DATE_TAKEN,
+                MediaStore.MediaColumns.DATE_MODIFIED,
+            ),
+            null, null, null,
+        )?.use { cursor ->
+            if (!cursor.moveToFirst()) return@use 0L
+            val taken = if (cursor.isNull(0)) 0L else cursor.getLong(0)
+            if (taken > 0) {
+                taken
+            } else {
+                val modified =
+                    if (cursor.isNull(1)) 0L else cursor.getLong(1)
+                if (modified > 0) modified * 1000 else 0L
+            }
+        } ?: 0L
+    }.getOrDefault(0L)
 
     private fun queryBucket(uri: Uri): String = runCatching {
         context.contentResolver.query(
@@ -2321,7 +2368,7 @@ class VaultManager(
                         )
                         return@withLock
                     }
-                    val completed = currentItems()
+                    var completed = currentItems()
                         .firstOrNull { it.itemId == uploaded.itemId }
                         ?.let { current ->
                             uploaded.copy(
@@ -2332,6 +2379,27 @@ class VaultManager(
                                 trashedAtMs = current.trashedAtMs,
                             )
                         } ?: uploaded
+                    // A resumed item never got its encrypted
+                    // thumbnail (that step runs after upload in a
+                    // normal import). Generate it from the original
+                    // if it is still on the phone, so the grid does
+                    // not show a placeholder forever.
+                    val original = File(completed.meta.originalPath)
+                    if (completed.thumbMessageId == 0L &&
+                        completed.meta.originalPath.isNotBlank() &&
+                        original.isFile
+                    ) {
+                        completed = uploadThumbnail(
+                            completed,
+                            PreparedSource(
+                                file = original,
+                                meta = completed.meta,
+                                deleteAfter = { false },
+                                cleanupPlainCopy = false,
+                            ),
+                            session,
+                        )
+                    }
                     val master = acquireMaster()
                     try {
                         persistRecord(
@@ -2355,7 +2423,16 @@ class VaultManager(
                     }
                     encrypted.delete()
                     setMessage(
-                        "Vault upload finished." + manifestWarning(),
+                        "Vault upload finished." +
+                            if (completed.meta.originalPath.isNotBlank() &&
+                                File(completed.meta.originalPath).isFile
+                            ) {
+                                " The original is still outside " +
+                                    "the Vault — delete it yourself " +
+                                    "if you want it only in the Vault."
+                            } else {
+                                ""
+                            } + manifestWarning(),
                         session,
                     )
                 } catch (e: Exception) {
@@ -2659,7 +2736,9 @@ class VaultManager(
         val target = withContext(Dispatchers.IO) { exportTarget(record) }
         val master = acquireMaster()
             ?: throw IllegalStateException("Vault is locked")
+        var exportedDisplay = "${target.parentFile?.name}/${target.name}"
         try {
+            val directOk = runCatching {
             withContext(Dispatchers.IO) {
                 target.parentFile?.mkdirs()
                 val temp = File(
@@ -2684,13 +2763,29 @@ class VaultManager(
                     temp.delete()
                 }
             }
+            }.isSuccess
+            if (!directOk) {
+                // No All-files access (or the folder is not
+                // writable): export through MediaStore instead of
+                // failing the move-out outright.
+                exportedDisplay = exportViaMediaStore(
+                    record, encrypted, master,
+                ) ?: throw IllegalStateException(
+                    "could not write file — allow All files " +
+                        "access for TeleVault and try again",
+                )
+            }
         } finally {
             releaseMaster()
         }
-        MediaScannerConnection.scanFile(
-            context, arrayOf(target.absolutePath),
-            arrayOf(record.meta.mimeType), null,
-        )
+        if (exportedDisplay.startsWith("TeleVault/") ||
+            File(target.absolutePath).exists()
+        ) {
+            MediaScannerConnection.scanFile(
+                context, arrayOf(target.absolutePath),
+                arrayOf(record.meta.mimeType), null,
+            )
+        }
         if (removeFromVault) {
             // Move-out is a deletion as far as every other phone is
             // concerned: deleteRecordEverywhere tombstones it
@@ -2703,10 +2798,89 @@ class VaultManager(
             }
             itemMutex.withLock { deleteRecordEverywhere(record, session) }
             runCatching { pushManifest(session) }
-            return "Moved out to ${target.parentFile?.name}/${target.name}" +
+            return "Moved out to $exportedDisplay" +
                 manifestWarning()
         }
-        return "Exported a copy to ${target.parentFile?.name}/${target.name}"
+        return "Exported a copy to $exportedDisplay"
+    }
+
+    /**
+     * MediaStore export fallback (no All-files access needed):
+     * decrypt to a private temp, hash-verify, then insert into
+     * Pictures/TeleVault, Movies/TeleVault or Download/TeleVault.
+     * Returns the display path, or null on failure. The temp plain
+     * file is always deleted.
+     */
+    private suspend fun exportViaMediaStore(
+        record: VaultItemRecord,
+        encrypted: File,
+        master: ByteArray,
+    ): String? = withContext(Dispatchers.IO) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            return@withContext null
+        }
+        val dir = File(context.cacheDir, "vault-export")
+            .apply { mkdirs() }
+        val temp = File(dir, "${UUID.randomUUID()}.tmp")
+        try {
+            encrypted.inputStream().use { input ->
+                temp.outputStream().use { out ->
+                    VaultCrypto.decryptStream(input, out, master)
+                }
+            }
+            val sha = Hashing.sha256Hex(temp)
+            if (!sha.equals(record.meta.sha256, true)) {
+                return@withContext null
+            }
+            val kind = mediaKindOf(record.meta.mimeType, record.meta.name)
+            val (collection, relativePath) = when (kind) {
+                MediaKind.Photo ->
+                    MediaStore.Images.Media.EXTERNAL_CONTENT_URI to
+                        "${Environment.DIRECTORY_PICTURES}/TeleVault"
+                MediaKind.Video ->
+                    MediaStore.Video.Media.EXTERNAL_CONTENT_URI to
+                        "${Environment.DIRECTORY_MOVIES}/TeleVault"
+                MediaKind.File ->
+                    MediaStore.Downloads.EXTERNAL_CONTENT_URI to
+                        "${Environment.DIRECTORY_DOWNLOADS}/TeleVault"
+            }
+            val safeName = record.meta.name
+                .replace(Regex("[/\\\\]"), "_").ifBlank { "file" }
+            val values = ContentValues().apply {
+                put(MediaStore.MediaColumns.DISPLAY_NAME, safeName)
+                put(MediaStore.MediaColumns.MIME_TYPE, record.meta.mimeType)
+                put(MediaStore.MediaColumns.RELATIVE_PATH, relativePath)
+                put(MediaStore.MediaColumns.IS_PENDING, 1)
+                if (record.meta.createdAtMs > 0) {
+                    put(
+                        MediaStore.MediaColumns.DATE_TAKEN,
+                        record.meta.createdAtMs,
+                    )
+                }
+            }
+            val resolver = context.contentResolver
+            val uri = resolver.insert(collection, values)
+                ?: return@withContext null
+            try {
+                val out = resolver.openOutputStream(uri)
+                    ?: return@withContext null
+                out.use { o -> temp.inputStream().use { it.copyTo(o) } }
+                values.clear()
+                values.put(MediaStore.MediaColumns.IS_PENDING, 0)
+                resolver.update(uri, values, null, null)
+            } catch (e: Exception) {
+                runCatching { resolver.delete(uri, null, null) }
+                return@withContext null
+            }
+            "TeleVault/$safeName"
+        } catch (e: Exception) {
+            Diagnostics.log(
+                "vault", "MediaStore export failed: ${e.message}",
+            )
+            null
+        } finally {
+            temp.delete()
+        }
     }
 
     private fun exportTarget(record: VaultItemRecord): File {

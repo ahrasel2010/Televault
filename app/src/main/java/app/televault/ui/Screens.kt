@@ -29,6 +29,8 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.grid.GridCells
@@ -36,6 +38,7 @@ import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
@@ -52,7 +55,16 @@ import androidx.compose.material3.ScrollableTabRow
 import androidx.compose.material3.Tab
 import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
+import androidx.compose.material3.Icon
+import androidx.compose.material3.Surface
 import androidx.compose.material3.TextButton
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Home
+import androidx.compose.material.icons.filled.List
+import androidx.compose.material.icons.filled.Phone
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -106,7 +118,11 @@ import java.util.Locale
 
 @Composable
 fun TeleVaultApp(viewModel: AppViewModel) {
-    MaterialTheme {
+    TeleVaultTheme {
+      Surface(
+        modifier = Modifier.fillMaxSize(),
+        color = MaterialTheme.colorScheme.background,
+      ) {
         val hasCredentials by viewModel.hasCredentials.collectAsState()
         val authState by viewModel.repository.authState.collectAsState()
         val fatalError by viewModel.repository.fatalError.collectAsState()
@@ -126,10 +142,40 @@ fun TeleVaultApp(viewModel: AppViewModel) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(16.dp),
+                .safeDrawingPadding()
+                .imePadding()
+                .padding(horizontal = 16.dp, vertical = 10.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Text("TeleVault", style = MaterialTheme.typography.headlineMedium)
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Box(
+                    Modifier
+                        .size(42.dp)
+                        .clip(CircleShape)
+                        .background(TeleVaultGradient),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        "T",
+                        color = Color.White,
+                        style = MaterialTheme.typography.titleLarge,
+                    )
+                }
+                Column {
+                    Text(
+                        "TeleVault",
+                        style = MaterialTheme.typography.headlineMedium,
+                    )
+                    Text(
+                        "Your files, your Telegram",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
 
             if (fatalError != null) {
                 Card(modifier = Modifier.fillMaxWidth()) {
@@ -243,6 +289,7 @@ fun TeleVaultApp(viewModel: AppViewModel) {
                 }
             }
         }
+      }
     }
 }
 
@@ -725,13 +772,6 @@ private fun MainScreen(viewModel: AppViewModel) {
             }
         }
         TransferCard(viewModel)
-        ScrollableTabRow(selectedTabIndex = tab, edgePadding = 8.dp) {
-            listOf(
-                "Gallery", "Search", "Folders", "Vault", "Files", "Settings",
-            ).forEachIndexed { index, title ->
-                Tab(selected = tab == index, onClick = { tab = index }, text = { Text(title) })
-            }
-        }
         Box(Modifier.weight(1f)) {
             // Preserve each tab's state (scroll, filters, file-manager
             // folder) across switches. The Vault tab is excluded on
@@ -746,6 +786,85 @@ private fun MainScreen(viewModel: AppViewModel) {
                         2 -> FoldersScreen(viewModel)
                         4 -> FilesTab(viewModel, onExit = { tab = 0 })
                         else -> SettingsScreen(viewModel)
+                    }
+                }
+            }
+        }
+        PillBottomNav(tab = tab, onSelect = { tab = it })
+    }
+}
+
+/**
+ * Reference-style pill bottom navigation: the selected tab is a
+ * blue-violet gradient pill with icon + label; the rest are round
+ * white icon buttons. All six tabs stay reachable - the row
+ * scrolls horizontally on narrow screens instead of dropping any.
+ */
+@Composable
+private fun PillBottomNav(tab: Int, onSelect: (Int) -> Unit) {
+    val items = listOf(
+        "Gallery" to Icons.Filled.Home,
+        "Search" to Icons.Filled.Search,
+        "Folders" to Icons.Filled.List,
+        "Vault" to Icons.Filled.Lock,
+        "Files" to Icons.Filled.Phone,
+        "Settings" to Icons.Filled.Settings,
+    )
+    val navScroll = rememberScrollState()
+    LaunchedEffect(tab) {
+        // Keep the selected pill visible on narrow screens.
+        navScroll.animateScrollTo((tab * 52).coerceAtLeast(0))
+    }
+    Surface(
+        shape = RoundedCornerShape(32.dp),
+        color = MaterialTheme.colorScheme.surface,
+        shadowElevation = 6.dp,
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Row(
+            Modifier
+                .horizontalScroll(navScroll)
+                .padding(horizontal = 6.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            items.forEachIndexed { index, (title, icon) ->
+                if (tab == index) {
+                    Row(
+                        Modifier
+                            .clip(RoundedCornerShape(28.dp))
+                            .background(TeleVaultGradient)
+                            .clickable { onSelect(index) }
+                            .padding(horizontal = 13.dp, vertical = 11.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(7.dp),
+                    ) {
+                        Icon(
+                            icon, contentDescription = title,
+                            tint = Color.White, modifier = Modifier.size(20.dp),
+                        )
+                        Text(
+                            title, color = Color.White,
+                            style = MaterialTheme.typography.labelLarge,
+                            maxLines = 1,
+                        )
+                    }
+                } else {
+                    Box(
+                        Modifier
+                            .size(44.dp)
+                            .clip(CircleShape)
+                            .background(
+                                MaterialTheme.colorScheme.surfaceContainer,
+                            )
+                            .clickable { onSelect(index) },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            icon, contentDescription = title,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(22.dp),
+                        )
                     }
                 }
             }
@@ -842,7 +961,12 @@ private fun FilesTab(viewModel: AppViewModel, onExit: () -> Unit = {}) {
                             } else {
                                 viewModel.showNotice(
                                     "Unlock the Vault tab first, then " +
-                                        "move files in.",
+                                        "move files in. If auto-lock is " +
+                                        "set to Immediately, leaving the " +
+                                        "Vault locks it again - either " +
+                                        "add files from inside the Vault, " +
+                                        "or set auto-lock to 1 minute in " +
+                                        "Vault Settings.",
                                 )
                             }
                             uploadFiles = null
@@ -1062,6 +1186,8 @@ private fun GalleryScreen(viewModel: AppViewModel) {
     var showFolderBrowser by remember { mutableStateOf(false) }
     var showShareToTelegram by remember { mutableStateOf(false) }
     var showMediaPicker by remember { mutableStateOf(false) }
+    var showDocumentPicker by remember { mutableStateOf(false) }
+    var documentPickerLaunchedAt by remember { mutableStateOf(0L) }
     var downloadingSelection by remember { mutableStateOf(false) }
 
     fun fileKey(file: FileEntity) = "${file.chatId}:${file.messageId}"
@@ -1076,6 +1202,16 @@ private fun GalleryScreen(viewModel: AppViewModel) {
         val folder = uploadFolder
         if (uris.isNotEmpty() && folder != null) {
             viewModel.onFilesPicked(uris, folder.chatId)
+        } else if (uris.isEmpty() &&
+            System.currentTimeMillis() - documentPickerLaunchedAt < 1_500
+        ) {
+            // HyperOS DocumentsUI can close instantly without ever
+            // showing (0.4.3 Vault test) — say so, never fail silently.
+            viewModel.showNotice(
+                "The system picker closed without opening. " +
+                    "Use \"Choose files / documents instead\" — " +
+                    "it browses inside TeleVault and always opens.",
+            )
         }
     }
     val folderPicker = rememberLauncherForActivityResult(
@@ -1263,8 +1399,13 @@ private fun GalleryScreen(viewModel: AppViewModel) {
                         }
                         OutlinedButton(
                             onClick = {
+                                // One target for all: mixed
+                                // selections turn fully on (or
+                                // fully off), never half-flipped.
+                                val target =
+                                    !markedFiles.all { it.offline }
                                 markedFiles.forEach {
-                                    viewModel.setFileOffline(it, !it.offline)
+                                    viewModel.setFileOffline(it, target)
                                 }
                                 marked = emptySet()
                             },
@@ -1285,7 +1426,12 @@ private fun GalleryScreen(viewModel: AppViewModel) {
                                 } else {
                                     viewModel.showNotice(
                                         "Open the Vault tab and unlock it " +
-                                            "first, then move files in.",
+                                            "first, then move files in. If " +
+                                            "auto-lock is Immediately, " +
+                                            "leaving the Vault locks it - " +
+                                            "add from inside the Vault, or " +
+                                            "set auto-lock to 1 minute in " +
+                                            "Vault Settings.",
                                     )
                                 }
                             },
@@ -1394,10 +1540,34 @@ private fun GalleryScreen(viewModel: AppViewModel) {
                     }
                 },
                 onChooseFiles = {
+                    // In-app browser first: the system picker
+                    // silently never opened on HyperOS (0.4.3).
                     showMediaPicker = false
-                    // Empty mime array = any file; "*/*" inside
-                    // EXTRA_MIME_TYPES is rejected by HyperOS
-                    // DocumentsUI (see documentPickerMimeTypes).
+                    showDocumentPicker = true
+                },
+            )
+        }
+    }
+
+    if (showDocumentPicker) {
+        val destination = uploadFolder
+        if (destination != null) {
+            InAppFilePickerDialog(
+                title = "Upload documents to \"${destination.name}\"",
+                confirmLabel = "Upload",
+                onDismiss = { showDocumentPicker = false },
+                onPicked = { files ->
+                    showDocumentPicker = false
+                    if (files.isNotEmpty()) {
+                        viewModel.onLocalFilesPicked(
+                            files, destination.chatId,
+                        )
+                    }
+                },
+                onUseSystemPicker = {
+                    showDocumentPicker = false
+                    documentPickerLaunchedAt =
+                        System.currentTimeMillis()
                     runCatching {
                         picker.launch(documentPickerMimeTypes())
                     }.onFailure { e ->
@@ -1414,6 +1584,8 @@ private fun GalleryScreen(viewModel: AppViewModel) {
                     }
                 },
             )
+        } else {
+            showDocumentPicker = false
         }
     }
 
@@ -2461,6 +2633,7 @@ private fun SettingsScreen(viewModel: AppViewModel) {
     val error by viewModel.setupError.collectAsState()
     var apiId by remember { mutableStateOf("") }
     var apiHash by remember { mutableStateOf("") }
+    var showReplaceKeys by remember { mutableStateOf(false) }
 
     Column(
         modifier = Modifier.verticalScroll(rememberScrollState()),
@@ -2492,9 +2665,22 @@ private fun SettingsScreen(viewModel: AppViewModel) {
         Card(modifier = Modifier.fillMaxWidth()) {
             Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
-                    if (viewModel.hasEmbeddedApi) "Use your own API keys" else "Your API keys",
+                    "Current account's API keys",
                     style = MaterialTheme.typography.titleMedium,
                 )
+                Text(
+                    "This only changes the api_id/api_hash of the " +
+                        "account you are using now. To add a different " +
+                        "Telegram account, use \"Add a new account\" " +
+                        "in the Accounts card above.",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                if (!showReplaceKeys) {
+                    OutlinedButton(
+                        onClick = { showReplaceKeys = true },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) { Text("Replace current account's API keys…") }
+                } else {
                 Text(
                     "TeleVault works with your own api_id/api_hash from my.telegram.org " +
                         "(never share your api_hash). Replacing them signs you out locally; " +
@@ -2528,6 +2714,15 @@ private fun SettingsScreen(viewModel: AppViewModel) {
                         onClick = { viewModel.switchToEmbeddedApi() },
                         modifier = Modifier.fillMaxWidth(),
                     ) { Text("Switch back to this build's built-in keys") }
+                }
+                TextButton(
+                    onClick = {
+                        showReplaceKeys = false
+                        apiId = ""
+                        apiHash = ""
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                ) { Text("Cancel") }
                 }
             }
         }

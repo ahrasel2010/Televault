@@ -162,6 +162,8 @@ data class PartMeta(
     val durationSeconds: Int = 0,
     /** Path inside an uploaded folder, empty for single files. */
     val relativePath: String = "",
+    /** Trash marker (epoch ms, 0 = live), on every part. tr=. */
+    val trashedAtMs: Long = 0,
 ) {
     fun encodeCaption(): String {
         fun enc(s: String): String =
@@ -174,7 +176,8 @@ data class PartMeta(
                 "|psha256=$partSha256|psize=$partSizeBytes|ts=$epochSeconds" +
                 "|mime=${enc(mimeType)}" +
                 (if (durationSeconds > 0) "|dur=$durationSeconds" else "") +
-                (if (shortPath.isNotBlank()) "|rp=${enc(shortPath)}" else "")
+                (if (shortPath.isNotBlank()) "|rp=${enc(shortPath)}" else "") +
+                (if (trashedAtMs > 0) "|tr=$trashedAtMs" else "")
         var caption = build()
         while (caption.length > FileMeta.CAPTION_LIMIT && shortPath.isNotEmpty()) {
             shortPath = shortPath.dropLast(maxOf(1, shortPath.length / 4))
@@ -223,6 +226,8 @@ data class PartMeta(
                 mimeType = dec(fields["mime"]) ?: "application/octet-stream",
                 durationSeconds = fields["dur"]?.toIntOrNull()?.takeIf { it > 0 } ?: 0,
                 relativePath = dec(fields["rp"]) ?: "",
+                trashedAtMs = fields["tr"]?.toLongOrNull()
+                    ?.takeIf { it > 0 } ?: 0L,
             )
         }
     }

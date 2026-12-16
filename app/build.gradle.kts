@@ -13,8 +13,8 @@ android {
         applicationId = "app.televault"
         minSdk = 26
         targetSdk = 36
-        versionCode = 14
-        versionName = "0.4.3-phase4"
+        versionCode = 15
+        versionName = "0.4.4-phase4"
 
         // Public builds embed NO Telegram API credentials: every user
         // enters their own api_id/api_hash in the setup wizard. The env
@@ -109,6 +109,7 @@ dependencies {
     implementation("androidx.compose.ui:ui:1.11.4")
     implementation("androidx.compose.foundation:foundation:1.11.4")
     implementation("androidx.compose.material3:material3:1.5.0")
+    implementation("androidx.compose.material:material-icons-core:1.7.8")
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.11.1")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.11.1")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
@@ -119,6 +120,16 @@ dependencies {
     implementation("androidx.media3:media3-ui:1.11.1")
     // Phase 4 Vault fingerprint unlock (biometric-bound Keystore key).
     implementation("androidx.biometric:biometric:1.1.0")
+    // Version FLOOR, not a feature: biometric:1.1.0 drags in
+    // fragment 1.2.5, whose FragmentActivity rejects any
+    // requestCode above the low 16 bits. The ActivityResultRegistry
+    // deliberately mints codes above 65535, so EVERY
+    // rememberLauncherForActivityResult launch (document picker,
+    // media/camera/notification permission, folder tree) threw
+    // "Can only use lower 16 bits for requestCode" on the phone
+    // (0.4.3 diagnostics) and the picker silently never opened.
+    // Pin a current fragment explicitly; do not remove.
+    implementation("androidx.fragment:fragment-ktx:1.9.1")
     ksp("androidx.room:room-compiler:2.8.5")
 
     testImplementation("junit:junit:4.13.2")

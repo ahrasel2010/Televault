@@ -402,7 +402,12 @@ class VaultManager(
         }
     }
 
-    /** Auto-lock timeout in minutes (0 = never). */
+    /**
+     * Auto-lock timeout in minutes: -1 = Immediately (locks when
+     * the app backgrounds or the Vault tab is left; an open system
+     * picker is exempt via external-flow grace), 0 = never,
+     * otherwise idle minutes.
+     */
     var autoLockMinutes: Int
         get() = prefs.getInt("auto_lock_min", 5)
         set(value) = prefs.edit().putInt("auto_lock_min", value).apply()
@@ -442,6 +447,13 @@ class VaultManager(
         // Never auto-lock out from under an open system picker /
         // document viewer (see beginExternalFlow).
         if (System.currentTimeMillis() < externalGraceUntilMs) return
+        // Backgrounded past the grace window (picker abandoned to
+        // Home, or a failed launch the user walked away from):
+        // lock whatever the idle setting is, even "Never".
+        if (backgrounded && _state.value is VaultState.Unlocked) {
+            lock()
+            return
+        }
         val timeout = autoLockMinutes
         if (timeout > 0 && _state.value is VaultState.Unlocked &&
             System.currentTimeMillis() - lastActivityMs > timeout * 60_000L
@@ -717,12 +729,34 @@ class VaultManager(
         touch()
     }
 
+    /**
+     * The external launch threw before any picker appeared. Keep a
+     * short grace instead of clearing it: the backgrounding that
+     * follows a failed launch must not lock the Vault and throw
+     * the user onto the PIN screen (0.4.2 phone test). The next
+     * foregrounding ends the grace via [onForeground].
+     */
+    fun failExternalFlow() {
+        externalGraceUntilMs =
+            app.televault.core.externalGraceAfterFailure(
+                System.currentTimeMillis(),
+            )
+        touch()
+    }
+
     /** Background lock, respecting an in-flight external picker. */
     fun lockOnBackground() {
-        if (System.currentTimeMillis() < externalGraceUntilMs) return
+        // Record backgrounding even inside grace, so checkAutoLock
+        // can lock once the grace expires if the user never came
+        // back (picker abandoned to Home). Returning to the
+        // foreground clears this in onForeground.
         backgrounded = true
+        if (System.currentTimeMillis() < externalGraceUntilMs) return
         lock()
     }
+
+    /** Immediately auto-lock is selected (see [autoLockMinutes]). */
+    val autoLockImmediately: Boolean get() = autoLockMinutes < 0
 
     /**
      * App returned to the foreground (UI lifecycle ON_RESUME). Ends

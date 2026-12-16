@@ -84,6 +84,7 @@ import androidx.core.content.FileProvider
 import app.televault.backup.BackupPermissions
 import app.televault.backup.MediaAccess
 import app.televault.core.Diagnostics
+import app.televault.core.documentPickerMimeTypes
 import app.televault.core.GalleryLogic
 import app.televault.core.MediaKind
 import app.televault.core.formatBytes
@@ -1070,7 +1071,7 @@ private fun GalleryScreen(viewModel: AppViewModel) {
     }
 
     val picker = rememberLauncherForActivityResult(
-        ActivityResultContracts.OpenMultipleDocuments(),
+        OpenAnyDocuments(),
     ) { uris ->
         val folder = uploadFolder
         if (uris.isNotEmpty() && folder != null) {
@@ -1093,7 +1094,11 @@ private fun GalleryScreen(viewModel: AppViewModel) {
     fun openUploadPicker(folder: FolderEntity) {
         uploadFolder = folder
         if (BackupPermissions.mediaAccess(context) == MediaAccess.None) {
-            mediaPermission.launch(BackupPermissions.mediaPermissionsToRequest())
+            runCatching {
+                mediaPermission.launch(
+                    BackupPermissions.mediaPermissionsToRequest(),
+                )
+            }.onFailure { showMediaPicker = true }
         } else {
             showMediaPicker = true
         }
@@ -1390,7 +1395,23 @@ private fun GalleryScreen(viewModel: AppViewModel) {
                 },
                 onChooseFiles = {
                     showMediaPicker = false
-                    picker.launch(arrayOf("*/*"))
+                    // Empty mime array = any file; "*/*" inside
+                    // EXTRA_MIME_TYPES is rejected by HyperOS
+                    // DocumentsUI (see documentPickerMimeTypes).
+                    runCatching {
+                        picker.launch(documentPickerMimeTypes())
+                    }.onFailure { e ->
+                        Diagnostics.log(
+                            "gallery",
+                            "document picker launch failed: " +
+                                "${e.javaClass.simpleName}: " +
+                                "${e.message}",
+                        )
+                        viewModel.showNotice(
+                            "The file picker could not open. " +
+                                "Nothing was uploaded — try again.",
+                        )
+                    }
                 },
             )
         }
@@ -1405,7 +1426,19 @@ private fun GalleryScreen(viewModel: AppViewModel) {
             },
             onUseSystemPicker = {
                 showFolderBrowser = false
-                folderPicker.launch(null)
+                runCatching { folderPicker.launch(null) }
+                    .onFailure { e ->
+                        Diagnostics.log(
+                            "gallery",
+                            "folder picker launch failed: " +
+                                "${e.javaClass.simpleName}: " +
+                                "${e.message}",
+                        )
+                        viewModel.showNotice(
+                            "The folder picker could not open. " +
+                                "Nothing was uploaded — try again.",
+                        )
+                    }
             },
         )
     }

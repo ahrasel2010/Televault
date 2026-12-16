@@ -1,4 +1,6 @@
-# TeleVault Phase 4 — ফোন টেস্ট (0.4.1-phase4)
+# TeleVault Phase 4 — ফোন টেস্ট (0.4.3-phase4)
+
+0.4.3 fix: Vault **Add documents** picker HyperOS-এ খুলবে (আগে "Could not open the file picker" আসত আর Vault lock হয়ে যেত)। Picker cancel/ব্যর্থ হলেও Vault unlock থাকবে। Auto-lock-এ **Immediately** অপশন (অন্য tab/background-এ গেলেই lock, picker খোলা থাকলে নয়)। Unlocked Vault-এর **Recovery Key** বোতামে Settings-এর সবার উপরে Recovery Key কার্ড (current PIN দিয়ে নতুন key)। Add photos, Add videos, Add documents — তিনটাই আলাদা করে টেস্ট: খোলে কিনা, বাছাই, cancel করে একই স্ক্রিনে ফেরা।
 
 0.4.1 fix: Vault-এর সব স্ক্রিনে **← Back** বোতাম + ফোনের back gesture (unlocked থেকে back = lock করে Gallery-তে ফেরা; Trash/selection থেকে back আগে সেটাই বন্ধ করে)। Recovery Key: setup-এ Step 2 হিসেবে বাধ্যতামূলক dialog, unlock স্ক্রিনে **Forgot PIN? Use Recovery Key** বোতাম, Vault Settings → **Recovery Key** অংশে current PIN দিয়ে নতুন key তৈরি (পুরোনো বাতিল) — 0.4.0-তে key কখনো দেখাই হয়নি, তাই আগে Settings থেকে নতুন key বানিয়ে লিখে রাখো। Documents picker
 থেকে ফিরলে Vault unlock থাকবে। Files tab-এর header compact (⋮ menu-তে

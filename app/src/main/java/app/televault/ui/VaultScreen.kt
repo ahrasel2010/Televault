@@ -92,6 +92,7 @@ import androidx.media3.ui.PlayerView
 import app.televault.backup.BackupPermissions
 import app.televault.backup.MediaAccess
 import app.televault.core.Diagnostics
+import app.televault.core.documentPickerMimeTypes
 import app.televault.core.MediaKind
 import app.televault.core.VaultBackAction
 import app.televault.core.vaultBackAction
@@ -141,7 +142,15 @@ fun VaultScreen(viewModel: AppViewModel, onExit: () -> Unit = {}) {
     SideEffect { viewModel.setSecureScreen(!screenshotsAllowed) }
     DisposableEffect(Unit) {
         vault.refresh()
-        onDispose { viewModel.setSecureScreen(false) }
+        onDispose {
+            viewModel.setSecureScreen(false)
+            // Immediately auto-lock: leaving the Vault tab locks.
+            // An open system picker keeps the tab composed, so
+            // picker grace is not broken by this.
+            if (vault.autoLockImmediately && vault.isUnlocked) {
+                vault.lock()
+            }
+        }
     }
     // Auto-lock runs in VaultManager (independent of this tab).
     // Returning to the foreground ends external-flow grace (picker /
@@ -621,7 +630,7 @@ private fun VaultContent(
     // the unlocked Vault (never inside a dialog/branch), so they
     // are always registered before any tap can launch them.
     val documentPicker = rememberLauncherForActivityResult(
-        ActivityResultContracts.OpenMultipleDocuments(),
+        OpenAnyDocuments(),
     ) { uris ->
         vault.endExternalFlow()
         Diagnostics.log("vault", "document picker returned ${uris.size} file(s)")
@@ -635,9 +644,8 @@ private fun VaultContent(
                                 "${e.javaClass.simpleName}: ${e.message}",
                         )
                         viewModel.showNotice(
-                            "Could not start the Vault import " +
-                                "(${e.javaClass.simpleName}). Nothing " +
-                                "was moved; try again.",
+                            "The Vault import could not start. " +
+                                "Nothing was moved; try again.",
                         )
                     }
             } else {
@@ -671,19 +679,23 @@ private fun VaultContent(
         vault.touch()
         vault.beginExternalFlow()
         Diagnostics.log("vault", "opening document picker")
-        runCatching { documentPicker.launch(arrayOf("*/*")) }
+        // Empty mime array = any file. "*/*" inside the array
+        // lands in EXTRA_MIME_TYPES, which HyperOS DocumentsUI
+        // rejects with IllegalArgumentException (0.4.2 test).
+        runCatching { documentPicker.launch(documentPickerMimeTypes()) }
             .onFailure { e ->
-                vault.endExternalFlow()
+                // Keep a short grace: clearing it let the stray
+                // backgrounding after this failure lock the Vault.
+                vault.failExternalFlow()
                 Diagnostics.log(
                     "vault",
                     "document picker launch failed: " +
                         "${e.javaClass.simpleName}: ${e.message}",
                 )
                 viewModel.showNotice(
-                    "Could not open the file picker " +
-                        "(${e.javaClass.simpleName}). Check the " +
-                        "phone's Files app is enabled, or use " +
-                        "\"Add photos/videos\" instead.",
+                    "The file picker could not open. Nothing " +
+                        "was moved — try again, or use " +
+                        "\"Add photos/videos\".",
                 )
             }
     }
@@ -698,7 +710,7 @@ private fun VaultContent(
                     BackupPermissions.mediaPermissionsToRequest(),
                 )
             }.onFailure { e ->
-                vault.endExternalFlow()
+                vault.failExternalFlow()
                 Diagnostics.log(
                     "vault",
                     "media permission launch failed: " +
@@ -832,6 +844,10 @@ private fun VaultContent(
                 OutlinedButton(
                     onClick = { launchDocumentPicker() },
                 ) { Text("Add documents") }
+                OutlinedButton(onClick = {
+                    vault.touch()
+                    showSettings = true
+                }) { Text("Recovery Key") }
                 TextButton(onClick = {
                     vault.touch()
                     showAlbumField = !showAlbumField
@@ -1009,9 +1025,9 @@ private fun VaultContent(
                                     "${e.message}",
                             )
                             viewModel.showNotice(
-                                "Could not start the Vault import " +
-                                    "(${e.javaClass.simpleName}). " +
-                                    "Nothing was moved; try again.",
+                                "The Vault import could not " +
+                                    "start. Nothing was moved; " +
+                                    "try again.",
                             )
                         }
                     }
@@ -1305,7 +1321,7 @@ private fun VaultViewer(
                                                 ),
                                             )
                                         }.onFailure {
-                                            vault.endExternalFlow()
+                                            vault.failExternalFlow()
                                             error = "No app can open this file."
                                         }
                                     }
@@ -1527,9 +1543,56 @@ private fun VaultSettings(
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 if (message != null) Text(message!!)
+                Card(modifier = Modifier.fillMaxWidth()) {
+                    Column(
+                        Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                    Text(
+                        "Recovery Key",
+                        style = MaterialTheme.typography.titleMedium,
+                    )
+                    Text(
+                        "The Recovery Key opens this Vault if you forget " +
+                            "the PIN (unlock screen: \"Forgot PIN? Use " +
+                            "Recovery Key\"). The current key cannot be " +
+                            "shown again — it is not stored anywhere. If " +
+                            "you never saved it or lost it, create a new " +
+                            "one here: enter your current PIN, and the " +
+                            "old key stops working immediately. If you " +
+                            "unlocked with the Recovery Key and forgot " +
+                            "the PIN, change the PIN below first.",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    OutlinedTextField(
+                        value = recoveryPin,
+                        onValueChange = {
+                            recoveryPin = it.filter(Char::isDigit).take(12)
+                        },
+                        label = { Text("Current PIN") },
+                        visualTransformation = PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(
+                            keyboardType = KeyboardType.NumberPassword,
+                        ),
+                    )
+                    OutlinedButton(
+                        enabled = recoveryPin.length >= 4 && !regenerating,
+                        onClick = { confirmRegenerate = true },
+                    ) {
+                        Text(
+                            if (regenerating) {
+                                "Creating…"
+                            } else {
+                                "Create new Recovery Key"
+                            },
+                        )
+                    }
+                    }
+                }
+
                 Text("Auto-lock", style = MaterialTheme.typography.titleSmall)
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    listOf(1, 5, 15, 0).forEach { minutes ->
+                    listOf(-1, 1, 5, 15, 0).forEach { minutes ->
                         FilterChip(
                             selected = autoLock == minutes,
                             onClick = {
@@ -1538,15 +1601,23 @@ private fun VaultSettings(
                             },
                             label = {
                                 Text(
-                                    if (minutes == 0) "Never" else "$minutes min",
+                                    when {
+                                        minutes < 0 -> "Immediately"
+                                        minutes == 0 -> "Never"
+                                        else -> "$minutes min"
+                                    },
                                 )
                             },
                         )
                     }
                 }
                 Text(
-                    "The Vault also locks when the app goes to the " +
-                        "background.",
+                    "Immediately locks as soon as you leave the " +
+                        "Vault tab or the app goes to the " +
+                        "background (an open file picker does not " +
+                        "lock it). Other choices lock after that " +
+                        "idle time, and the Vault always locks when " +
+                        "the app goes to the background.",
                     style = MaterialTheme.typography.bodySmall,
                 )
 
@@ -1645,7 +1716,7 @@ private fun VaultSettings(
                                 BiometricPrompt.CryptoObject(cipher),
                             )
                         }.onFailure { e ->
-                            vault.endExternalFlow()
+                            vault.failExternalFlow()
                             Diagnostics.log(
                                 "vault",
                                 "biometric enable prompt failed: " +
@@ -1655,46 +1726,6 @@ private fun VaultSettings(
                             message = "Fingerprint prompt could not open."
                         }
                     }) { Text("Turn fingerprint unlock on") }
-                }
-
-                Text(
-                    "Recovery Key",
-                    style = MaterialTheme.typography.titleSmall,
-                )
-                Text(
-                    "The Recovery Key opens this Vault if you forget " +
-                        "the PIN (unlock screen: \"Forgot PIN? Use " +
-                        "Recovery Key\"). The current key cannot be " +
-                        "shown again — it is not stored anywhere. If " +
-                        "you never saved it or lost it, create a new " +
-                        "one here: enter your current PIN, and the " +
-                        "old key stops working immediately. If you " +
-                        "unlocked with the Recovery Key and forgot " +
-                        "the PIN, change the PIN below first.",
-                    style = MaterialTheme.typography.bodySmall,
-                )
-                OutlinedTextField(
-                    value = recoveryPin,
-                    onValueChange = {
-                        recoveryPin = it.filter(Char::isDigit).take(12)
-                    },
-                    label = { Text("Current PIN") },
-                    visualTransformation = PasswordVisualTransformation(),
-                    keyboardOptions = KeyboardOptions(
-                        keyboardType = KeyboardType.NumberPassword,
-                    ),
-                )
-                OutlinedButton(
-                    enabled = recoveryPin.length >= 4 && !regenerating,
-                    onClick = { confirmRegenerate = true },
-                ) {
-                    Text(
-                        if (regenerating) {
-                            "Creating…"
-                        } else {
-                            "Create new Recovery Key"
-                        },
-                    )
                 }
 
                 Text("Change PIN", style = MaterialTheme.typography.titleSmall)
@@ -1790,7 +1821,7 @@ private fun VaultSettings(
                                             Manifest.permission.CAMERA,
                                         )
                                     }.onFailure { e ->
-                                        vault.endExternalFlow()
+                                        vault.failExternalFlow()
                                         Diagnostics.log(
                                             "vault",
                                             "camera permission launch " +

@@ -93,3 +93,4 @@ overwrite-atomic/case-rename/state-saveable।
 - PIN + Recovery Key দুটোই হারালে Vault আর খুলবে না।
 - Document অন্য অ্যাপে খুললে সেই অ্যাপ নিজের কপি রাখতে পারে।
 - Manifest channel থেকে মুছে ফেললে নতুন ফোনে তালিকা ফিরবে না।
+

@@ -46,7 +46,16 @@ import org.drinkless.tdlib.Client
 import org.drinkless.tdlib.TdApi
 import java.io.File
 
-data class MeInfo(val displayName: String, val isPremium: Boolean, val userId: Long = 0)
+data class MeInfo(
+    val displayName: String,
+    val isPremium: Boolean,
+    val userId: Long = 0,
+    val username: String = "",
+    /** Masked only (Redactor.maskPhone); never the raw number. */
+    val phoneMasked: String = "",
+    /** Local path of the downloaded small profile photo, if any. */
+    val profilePhotoPath: String? = null,
+)
 
 data class TestChat(val chatId: Long, val title: String)
 
@@ -396,7 +405,34 @@ class TelegramRepository(
                     .filter { it.isNotBlank() }.joinToString(" "),
                 isPremium = me.isPremium,
                 userId = me.id,
+                username = me.usernames?.activeUsernames
+                    ?.firstOrNull().orEmpty(),
+                phoneMasked = app.televault.core.Redactor
+                    .maskPhone(me.phoneNumber ?: ""),
             )
+            // Profile photo for the Home avatar; best-effort only,
+            // the initial letter shows until/if it arrives.
+            val photoFileId = me.profilePhoto?.small?.id ?: 0
+            if (photoFileId != 0) {
+                val myId = me.id
+                scope.launch {
+                    runCatching {
+                        val file = downloadFileId(photoFileId)
+                        val path = file?.local?.path
+                        if (!path.isNullOrEmpty()) {
+                            // Atomic: never put one account's photo
+                            // on another account after a switch.
+                            _me.update { cur ->
+                                if (cur?.userId == myId) {
+                                    cur.copy(profilePhotoPath = path)
+                                } else {
+                                    cur
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             handleAccountScope(me.id)
             Diagnostics.log(
                 "auth",

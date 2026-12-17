@@ -785,9 +785,10 @@ private fun MainScreen(viewModel: AppViewModel) {
             // folder) across switches. The Vault tab is excluded on
             // purpose: its sensitive entry state must not be retained.
             // Five nav tabs (Home/Files/Cloud/Search/Tools) plus
-            // Folders (5) and Vault (6), reached from Home rows so
-            // no feature is lost. Vault state is never retained.
-            BackHandler(enabled = tab in 2..5) { tab = 0 }
+            // Folders (5), Vault (6) and Account (7, from the Home
+            // avatar), reached from Home so no feature is lost.
+            // Vault state is never retained.
+            BackHandler(enabled = tab in 2..5 || tab == 7) { tab = 0 }
             if (tab == 6) {
                 VaultScreen(viewModel, onExit = { tab = 0 })
             } else {
@@ -798,6 +799,7 @@ private fun MainScreen(viewModel: AppViewModel) {
                         2 -> GalleryScreen(viewModel)
                         3 -> SearchScreen(viewModel)
                         5 -> FoldersScreen(viewModel)
+                        7 -> SettingsScreen(viewModel, onBack = { tab = 0 })
                         else -> SettingsScreen(viewModel)
                     }
                 }
@@ -925,6 +927,48 @@ private fun ClassyRow(
 }
 
 /**
+ * Round account avatar: the real Telegram profile photo when it
+ * has downloaded, otherwise the name's first letter on black.
+ */
+@Composable
+private fun AccountAvatar(
+    me: app.televault.td.MeInfo?,
+    size: androidx.compose.ui.unit.Dp,
+    onClick: (() -> Unit)? = null,
+) {
+    val bitmap = androidx.compose.runtime.key(me?.userId) {
+        rememberBitmap(me?.profilePhotoPath, maxSize = 256)
+    }
+    Box(
+        Modifier
+            .size(size)
+            .clip(CircleShape)
+            .background(Ink)
+            .then(
+                if (onClick != null) Modifier.clickable { onClick() }
+                else Modifier,
+            ),
+        contentAlignment = Alignment.Center,
+    ) {
+        if (bitmap != null) {
+            Image(
+                bitmap = bitmap.asImageBitmap(),
+                contentDescription = "Account and settings",
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize(),
+            )
+        } else {
+            Text(
+                me?.displayName?.trim()?.take(1)?.uppercase()
+                    ?.takeIf { it.isNotBlank() } ?: "T",
+                color = Color.White,
+                style = MaterialTheme.typography.titleLarge,
+            )
+        }
+    }
+}
+
+/**
  * Home (reference layout): greeting, search bar, black cloud
  * hero card, Private Vault row, Library grouped card and phone
  * storage. Every row goes to a real existing screen; People is
@@ -980,19 +1024,8 @@ private fun HomeScreen(viewModel: AppViewModel, onGo: (Int) -> Unit) {
                     overflow = TextOverflow.Ellipsis,
                 )
             }
-            Box(
-                Modifier
-                    .size(52.dp)
-                    .clip(CircleShape)
-                    .background(Ink),
-                contentAlignment = Alignment.Center,
-            ) {
-                Text(
-                    firstName.take(1).uppercase(),
-                    color = Color.White,
-                    style = MaterialTheme.typography.titleLarge,
-                )
-            }
+            // Avatar opens the account + settings hub.
+            AccountAvatar(me, size = 52.dp) { onGo(7) }
         }
         Surface(
             shape = RoundedCornerShape(32.dp),
@@ -2944,10 +2977,24 @@ internal fun NameDialog(
     )
 }
 
+/**
+ * Account + settings hub. Reached from the Home avatar (with a
+ * back row to Home) and from the Tools tab: account identity,
+ * storage summary, dashboard, trash, accounts (switch/add/
+ * remove), auto backup, API keys and diagnostics — everything
+ * in one place, each form appearing exactly once.
+ */
 @Composable
-private fun SettingsScreen(viewModel: AppViewModel) {
+private fun SettingsScreen(
+    viewModel: AppViewModel,
+    onBack: (() -> Unit)? = null,
+) {
     val me by viewModel.repository.me.collectAsState()
     val connection by viewModel.repository.connection.collectAsState()
+    val filesState by viewModel.files.collectAsState()
+    val foldersState by viewModel.folders.collectAsState()
+    val liveFiles = (filesState ?: emptyList())
+        .filter { it.trashedAtMs == 0L }
     val apiSource by viewModel.apiSource.collectAsState()
     val error by viewModel.setupError.collectAsState()
     var apiId by remember { mutableStateOf("") }
@@ -2958,26 +3005,117 @@ private fun SettingsScreen(viewModel: AppViewModel) {
         modifier = Modifier.verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
+        if (onBack != null) {
+            Row(
+                Modifier
+                    .clip(RoundedCornerShape(32.dp))
+                    .background(Color.White)
+                    .clickable { onBack() }
+                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text("←", style = MaterialTheme.typography.titleMedium)
+                Text("Home", style = MaterialTheme.typography.labelLarge)
+            }
+        }
         Column {
             Text("Settings", style = MaterialTheme.typography.headlineMedium)
             Text(
-                "Storage, backup, trash and settings",
+                "Account, storage, backup, trash and settings",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
         SectionLabel("ACCOUNT")
-        Card(modifier = Modifier.fillMaxWidth()) {
-            Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text("Account", style = MaterialTheme.typography.titleMedium)
-                Text("Account: ${me?.displayName ?: "…"}${if (me?.isPremium == true) " (Premium)" else ""}")
-                Text("Connection: $connection")
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(28.dp),
+        ) {
+            Column(
+                Modifier.padding(18.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(14.dp),
+                ) {
+                    AccountAvatar(me, size = 64.dp)
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            me?.displayName?.takeIf { it.isNotBlank() }
+                                ?: "Telegram account",
+                            style = MaterialTheme.typography.titleLarge,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        val sub = listOfNotNull(
+                            me?.username?.takeIf { it.isNotBlank() }
+                                ?.let { "@$it" },
+                            me?.phoneMasked?.takeIf {
+                                it.isNotBlank() && it != "***"
+                            },
+                        ).joinToString(" · ")
+                        if (sub.isNotBlank()) {
+                            Text(
+                                sub,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme
+                                    .onSurfaceVariant,
+                            )
+                        }
+                        Text(
+                            when {
+                                me == null -> "Loading account…"
+                                me?.isPremium == true -> "Telegram Premium"
+                                else -> "Free account · 2 GB per file"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme
+                                .onSurfaceVariant,
+                        )
+                    }
+                }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Box(
+                        Modifier
+                            .size(8.dp)
+                            .clip(CircleShape)
+                            .background(
+                                if (connection == "Connected") {
+                                    Color(0xFF22C55E)
+                                } else {
+                                    Color(0xFFF59E0B)
+                                },
+                            ),
+                    )
+                    Text(
+                        connection,
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                }
+                Text(
+                    if (filesState == null || foldersState == null) {
+                        "Loading your files…"
+                    } else {
+                        "${liveFiles.size} files · " +
+                            "${foldersState?.size ?: 0} folders · " +
+                            formatBytes(liveFiles.sumOf { it.sizeBytes }) +
+                            " in your TeleVault cloud"
+                    },
+                    style = MaterialTheme.typography.bodyMedium,
+                )
                 Text(
                     "API credentials: " + when (apiSource) {
                         ApiSource.Embedded -> "built into this private build"
                         ApiSource.Own -> "your own"
                         ApiSource.None -> "not set"
                     },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
         }

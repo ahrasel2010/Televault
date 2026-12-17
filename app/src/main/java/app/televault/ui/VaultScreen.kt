@@ -187,7 +187,7 @@ fun VaultScreen(viewModel: AppViewModel, onExit: () -> Unit = {}) {
             is VaultState.Loading -> Column(
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                VaultBackButton("Back to Gallery", onExit)
+                VaultBackButton("Back to Home", onExit)
                 Box(
                     Modifier.fillMaxWidth().padding(24.dp),
                     contentAlignment = Alignment.Center,
@@ -275,7 +275,7 @@ private fun VaultSetup(viewModel: AppViewModel, onExit: () -> Unit) {
         modifier = Modifier.verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        VaultBackButton("Back to Gallery", onExit)
+        VaultBackButton("Back to Home", onExit)
         VaultHero("Private Vault", "Encrypted on this phone, stored in your Telegram")
         Text(
             "Step 1 of 2: choose a PIN. Step 2: you will be shown a " +
@@ -481,7 +481,7 @@ private fun VaultUnlock(
         modifier = Modifier.verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        VaultBackButton("Back to Gallery", onExit)
+        VaultBackButton("Back to Home", onExit)
         VaultHero("Vault locked", "Enter your PIN to open your private files")
         OutlinedTextField(
             value = pin,
@@ -1796,7 +1796,7 @@ private fun VaultSettings(
                     }
                 }
 
-                Text("Auto-lock", style = MaterialTheme.typography.titleSmall)
+                SectionLabel("SECURITY · AUTO-LOCK")
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     listOf(-1, 1, 5, 15, 0).forEach { minutes ->
                         FilterChip(
@@ -1819,7 +1819,7 @@ private fun VaultSettings(
                 }
                 Text(
                     "Immediately locks as soon as you leave the " +
-                        "Vault tab or the app goes to the " +
+                        "Vault or the app goes to the " +
                         "background (an open file picker does not " +
                         "lock it). Other choices lock after that " +
                         "idle time, and the Vault always locks when " +
@@ -1827,7 +1827,7 @@ private fun VaultSettings(
                     style = MaterialTheme.typography.bodySmall,
                 )
 
-                Text("Screenshots", style = MaterialTheme.typography.titleSmall)
+                SectionLabel("SECURITY · SCREENSHOTS")
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Switch(
                         checked = allowScreenshots,
@@ -1858,7 +1858,7 @@ private fun VaultSettings(
                     style = MaterialTheme.typography.bodySmall,
                 )
 
-                Text("Fingerprint", style = MaterialTheme.typography.titleSmall)
+                SectionLabel("SECURITY · FINGERPRINT")
                 if (state.isDecoy && vault.biometricEnabled()) {
                     Text(
                         "Fingerprint unlock tries the real Vault " +

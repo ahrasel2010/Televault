@@ -1045,7 +1045,7 @@ private fun AllFilesAccessPane(
         Button(onClick = onOpenSettings) {
             Text(if (legacy) "Allow storage permission" else "Open settings")
         }
-        OutlinedButton(onClick = onBack) { Text("Back to Gallery") }
+        OutlinedButton(onClick = onBack) { Text("Back to Home") }
         if (!legacy) {
             Text(
                 "After allowing it, come back — this screen continues " +

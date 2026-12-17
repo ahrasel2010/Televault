@@ -65,6 +65,10 @@ import androidx.compose.material.icons.filled.Phone
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Send
+import androidx.compose.material.icons.filled.Build
+import androidx.compose.material.icons.filled.Person
+import androidx.compose.material.icons.filled.Star
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -148,7 +152,10 @@ fun TeleVaultApp(viewModel: AppViewModel) {
                 .padding(horizontal = 16.dp, vertical = 10.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Row(
+            // The main screens carry their own big titles
+            // (Home greeting, Cloud, Tools); the brand header
+            // only tops the setup/login screens.
+            if (authState != AuthState.Ready && !offlineOverride) Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
@@ -777,15 +784,20 @@ private fun MainScreen(viewModel: AppViewModel) {
             // Preserve each tab's state (scroll, filters, file-manager
             // folder) across switches. The Vault tab is excluded on
             // purpose: its sensitive entry state must not be retained.
-            if (tab == 3) {
+            // Five nav tabs (Home/Files/Cloud/Search/Tools) plus
+            // Folders (5) and Vault (6), reached from Home rows so
+            // no feature is lost. Vault state is never retained.
+            BackHandler(enabled = tab in 2..5) { tab = 0 }
+            if (tab == 6) {
                 VaultScreen(viewModel, onExit = { tab = 0 })
             } else {
                 tabStateHolder.SaveableStateProvider(tab) {
                     when (tab) {
-                        0 -> GalleryScreen(viewModel)
-                        1 -> SearchScreen(viewModel)
-                        2 -> FoldersScreen(viewModel)
-                        4 -> FilesTab(viewModel, onExit = { tab = 0 })
+                        0 -> HomeScreen(viewModel, onGo = { tab = it })
+                        1 -> FilesTab(viewModel, onExit = { tab = 0 })
+                        2 -> GalleryScreen(viewModel)
+                        3 -> SearchScreen(viewModel)
+                        5 -> FoldersScreen(viewModel)
                         else -> SettingsScreen(viewModel)
                     }
                 }
@@ -796,52 +808,38 @@ private fun MainScreen(viewModel: AppViewModel) {
 }
 
 /**
- * Pill bottom navigation: the selected tab is a cyan-violet
- * gradient pill with icon + label; the rest are round glass
- * icon buttons on a translucent bar. All six tabs stay reachable - the row
- * scrolls horizontally on narrow screens instead of dropping any.
+ * White pill bottom navigation (reference): selected tab is a
+ * black pill with icon + label, the rest are plain icons.
+ * Folders/Vault are reached from Home, so nothing is dropped.
  */
 @Composable
 private fun PillBottomNav(tab: Int, onSelect: (Int) -> Unit) {
     val items = listOf(
-        "Gallery" to Icons.Filled.Home,
+        "Home" to Icons.Filled.Home,
+        "Files" to Icons.Filled.List,
+        "Cloud" to Icons.Filled.Send,
         "Search" to Icons.Filled.Search,
-        "Folders" to Icons.Filled.List,
-        "Vault" to Icons.Filled.Lock,
-        "Files" to Icons.Filled.Phone,
-        "Settings" to Icons.Filled.Settings,
+        "Tools" to Icons.Filled.Build,
     )
-    val navScroll = rememberScrollState()
-    LaunchedEffect(tab) {
-        // Keep the selected pill visible on narrow screens.
-        navScroll.animateScrollTo((tab * 52).coerceAtLeast(0))
-    }
     Surface(
-        shape = RoundedCornerShape(32.dp),
-        color = Color.White.copy(alpha = 0.08f),
-        shadowElevation = 6.dp,
-        modifier = Modifier
-            .fillMaxWidth()
-            .border(
-                1.dp, Color.White.copy(alpha = 0.14f),
-                RoundedCornerShape(32.dp),
-            ),
+        shape = RoundedCornerShape(40.dp),
+        color = Color.White,
+        shadowElevation = 8.dp,
+        modifier = Modifier.fillMaxWidth(),
     ) {
         Row(
-            Modifier
-                .horizontalScroll(navScroll)
-                .padding(horizontal = 6.dp, vertical = 6.dp),
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            Modifier.padding(horizontal = 8.dp, vertical = 8.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
         ) {
             items.forEachIndexed { index, (title, icon) ->
                 if (tab == index) {
                     Row(
                         Modifier
-                            .clip(RoundedCornerShape(28.dp))
-                            .background(TeleVaultGradient)
+                            .clip(RoundedCornerShape(32.dp))
+                            .background(Ink)
                             .clickable { onSelect(index) }
-                            .padding(horizontal = 13.dp, vertical = 11.dp),
+                            .padding(horizontal = 13.dp, vertical = 12.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(7.dp),
                     ) {
@@ -860,18 +858,330 @@ private fun PillBottomNav(tab: Int, onSelect: (Int) -> Unit) {
                         Modifier
                             .size(44.dp)
                             .clip(CircleShape)
-                            .background(
-                                MaterialTheme.colorScheme.surfaceContainer,
-                            )
                             .clickable { onSelect(index) },
                         contentAlignment = Alignment.Center,
                     ) {
                         Icon(
                             icon, contentDescription = title,
                             tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(22.dp),
+                            modifier = Modifier.size(24.dp),
                         )
                     }
+                }
+            }
+        }
+    }
+}
+
+/** One grouped-card row: grey icon circle, title, subtitle, chevron. */
+@Composable
+private fun ClassyRow(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    title: String,
+    subtitle: String,
+    darkIcon: Boolean = false,
+    onClick: (() -> Unit)? = null,
+) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .then(if (onClick != null) Modifier.clickable { onClick() } else Modifier)
+            .padding(horizontal = 18.dp, vertical = 14.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        Box(
+            Modifier
+                .size(52.dp)
+                .clip(CircleShape)
+                .background(
+                    if (darkIcon) Ink
+                    else MaterialTheme.colorScheme.surfaceVariant,
+                ),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                icon, contentDescription = null,
+                tint = if (darkIcon) Color.White else Ink,
+                modifier = Modifier.size(24.dp),
+            )
+        }
+        Column(Modifier.weight(1f)) {
+            Text(title, style = MaterialTheme.typography.titleMedium)
+            Text(
+                subtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        if (onClick != null) {
+            Text(
+                "›",
+                style = MaterialTheme.typography.headlineSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
+}
+
+/**
+ * Home (reference layout): greeting, search bar, black cloud
+ * hero card, Private Vault row, Library grouped card and phone
+ * storage. Every row goes to a real existing screen; People is
+ * honestly marked coming soon (Phase 5).
+ */
+@Composable
+private fun HomeScreen(viewModel: AppViewModel, onGo: (Int) -> Unit) {
+    val me by viewModel.repository.me.collectAsState()
+    val connection by viewModel.repository.connection.collectAsState()
+    val filesState by viewModel.files.collectAsState()
+    val foldersState by viewModel.folders.collectAsState()
+    val files = (filesState ?: emptyList()).filter { it.trashedAtMs == 0L }
+    val folders = foldersState ?: emptyList()
+    val hour = java.util.Calendar.getInstance()
+        .get(java.util.Calendar.HOUR_OF_DAY)
+    val greeting = when (hour) {
+        in 5..11 -> "Good morning"
+        in 12..16 -> "Good afternoon"
+        in 17..20 -> "Good evening"
+        else -> "Good night"
+    }
+    val firstName = me?.displayName?.trim()?.substringBefore(' ')
+        ?.takeIf { it.isNotBlank() } ?: "there"
+    val storage = remember(filesState) {
+        runCatching {
+            val stat = android.os.StatFs(
+                Environment.getExternalStorageDirectory().absolutePath,
+            )
+            stat.totalBytes to stat.availableBytes
+        }.getOrNull()
+    }
+    Column(
+        Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        Row(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(Modifier.weight(1f)) {
+                Text(
+                    greeting,
+                    style = MaterialTheme.typography.bodyLarge,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Text(
+                    firstName,
+                    style = MaterialTheme.typography.headlineMedium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Box(
+                Modifier
+                    .size(52.dp)
+                    .clip(CircleShape)
+                    .background(Ink),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    firstName.take(1).uppercase(),
+                    color = Color.White,
+                    style = MaterialTheme.typography.titleLarge,
+                )
+            }
+        }
+        Surface(
+            shape = RoundedCornerShape(32.dp),
+            color = Color.White,
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable { onGo(3) },
+        ) {
+            Row(
+                Modifier.padding(horizontal = 20.dp, vertical = 17.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Icon(
+                    Icons.Filled.Search, contentDescription = "Search",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Text(
+                    "Search files, photos, people",
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    style = MaterialTheme.typography.bodyLarge,
+                )
+            }
+        }
+        // Black cloud hero card.
+        Surface(
+            shape = RoundedCornerShape(28.dp),
+            color = Ink,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Column(
+                Modifier.padding(20.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            "TeleVault Cloud",
+                            color = Color.White,
+                            style = MaterialTheme.typography.titleLarge,
+                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            if (connection == "Connected") {
+                                Box(
+                                    Modifier
+                                        .size(8.dp)
+                                        .clip(CircleShape)
+                                        .background(Color(0xFF22C55E)),
+                                )
+                            }
+                            Text(
+                                if (connection == "Connected") {
+                                    "Connected to Telegram"
+                                } else {
+                                    connection
+                                },
+                                color = Color.White.copy(alpha = 0.75f),
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                        }
+                    }
+                    Column(horizontalAlignment = Alignment.End) {
+                        Text(
+                            "${files.size}",
+                            color = Color.White,
+                            style = MaterialTheme.typography.headlineSmall,
+                        )
+                        Text(
+                            "files · ${folders.size} folders",
+                            color = Color.White.copy(alpha = 0.75f),
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
+                }
+                Text(
+                    formatBytes(files.sumOf { it.sizeBytes }) +
+                        " stored in your own Telegram account",
+                    color = Color.White.copy(alpha = 0.75f),
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Button(
+                        onClick = { onGo(2) },
+                        modifier = Modifier.weight(1f),
+                        colors = androidx.compose.material3.ButtonDefaults
+                            .buttonColors(
+                                containerColor = Color.White,
+                                contentColor = Ink,
+                            ),
+                    ) { Text("Upload") }
+                    Button(
+                        onClick = { onGo(5) },
+                        modifier = Modifier.weight(1f),
+                        colors = androidx.compose.material3.ButtonDefaults
+                            .buttonColors(
+                                containerColor = Color(0xFF2A3038),
+                                contentColor = Color.White,
+                            ),
+                    ) { Text("Folder") }
+                }
+            }
+        }
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(28.dp),
+        ) {
+            ClassyRow(
+                Icons.Filled.Lock, "Private Vault",
+                "Encrypted on this phone · PIN",
+                darkIcon = true,
+            ) { onGo(6) }
+        }
+        Text("Library", style = MaterialTheme.typography.titleLarge)
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(28.dp),
+        ) {
+            Column {
+                ClassyRow(
+                    Icons.Filled.Star, "Photos & videos",
+                    "In your TeleVault cloud",
+                ) { onGo(2) }
+                androidx.compose.material3.HorizontalDivider(
+                    Modifier.padding(start = 84.dp, end = 18.dp),
+                )
+                ClassyRow(
+                    Icons.Filled.List, "Cloud folders",
+                    "Each folder is a private Telegram channel",
+                ) { onGo(5) }
+                androidx.compose.material3.HorizontalDivider(
+                    Modifier.padding(start = 84.dp, end = 18.dp),
+                )
+                ClassyRow(
+                    Icons.Filled.Person, "People",
+                    "Grouped by face · Coming soon",
+                )
+                androidx.compose.material3.HorizontalDivider(
+                    Modifier.padding(start = 84.dp, end = 18.dp),
+                )
+                ClassyRow(
+                    Icons.Filled.Phone, "On this phone",
+                    "Browse internal storage",
+                ) { onGo(1) }
+            }
+        }
+        if (storage != null && storage.first > 0) {
+            val used = storage.first - storage.second
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(28.dp),
+            ) {
+                Column(
+                    Modifier.padding(20.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text(
+                            "Phone storage",
+                            style = MaterialTheme.typography.titleMedium,
+                        )
+                        Text(
+                            "${(used * 100 / storage.first)}%",
+                            style = MaterialTheme.typography.titleMedium,
+                        )
+                    }
+                    LinearProgressIndicator(
+                        progress = {
+                            (used.toFloat() / storage.first).coerceIn(0f, 1f)
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        color = Ink,
+                        trackColor = MaterialTheme.colorScheme.surfaceVariant,
+                    )
+                    Text(
+                        "${formatBytes(used)} of " +
+                            "${formatBytes(storage.first)} used",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                 }
             }
         }
@@ -935,7 +1245,7 @@ private fun FilesTab(viewModel: AppViewModel, onExit: () -> Unit = {}) {
                     if (folders.isNullOrEmpty()) {
                         Text(
                             "No TeleVault folder yet — create one in " +
-                                "the Folders tab, or move into the Vault.",
+                                "Home > Cloud folders, or move into the Vault.",
                             style = MaterialTheme.typography.bodySmall,
                         )
                     }
@@ -966,7 +1276,8 @@ private fun FilesTab(viewModel: AppViewModel, onExit: () -> Unit = {}) {
                                 )
                             } else {
                                 viewModel.showNotice(
-                                    "Unlock the Vault tab first, then " +
+                                    "Unlock the Vault first (Home > " +
+                                        "Private Vault), then " +
                                         "move files in. If auto-lock is " +
                                         "set to Immediately, leaving the " +
                                         "Vault locks it again - either " +
@@ -1310,6 +1621,7 @@ private fun GalleryScreen(viewModel: AppViewModel) {
         Modifier.fillMaxSize(),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
+        Text("Cloud", style = MaterialTheme.typography.headlineMedium)
         Row(
             modifier = Modifier.horizontalScroll(rememberScrollState()),
             horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -1427,11 +1739,12 @@ private fun GalleryScreen(viewModel: AppViewModel) {
                                     )
                                     marked = emptySet()
                                     viewModel.showNotice(
-                                        "Moving to Vault — watch the Vault tab.",
+                                        "Moving to Vault — watch it in the Vault.",
                                     )
                                 } else {
                                     viewModel.showNotice(
-                                        "Open the Vault tab and unlock it " +
+                                        "Open the Vault (Home > Private Vault) " +
+                                        "and unlock it " +
                                             "first, then move files in. If " +
                                             "auto-lock is Immediately, " +
                                             "leaving the Vault locks it - " +
@@ -2645,6 +2958,15 @@ private fun SettingsScreen(viewModel: AppViewModel) {
         modifier = Modifier.verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
+        Column {
+            Text("Settings", style = MaterialTheme.typography.headlineMedium)
+            Text(
+                "Storage, backup, trash and settings",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        SectionLabel("ACCOUNT")
         Card(modifier = Modifier.fillMaxWidth()) {
             Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text("Account", style = MaterialTheme.typography.titleMedium)
@@ -2660,14 +2982,19 @@ private fun SettingsScreen(viewModel: AppViewModel) {
             }
         }
 
+        SectionLabel("STORAGE")
         DashboardCard(viewModel)
 
+        SectionLabel("FILE MANAGEMENT")
         TrashCard(viewModel)
 
+        SectionLabel("ACCOUNTS")
         AccountsCard(viewModel)
 
+        SectionLabel("TRANSFERS")
         AutoBackupCard(viewModel)
 
+        SectionLabel("SECURITY")
         Card(modifier = Modifier.fillMaxWidth()) {
             Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(

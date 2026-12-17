@@ -3,11 +3,12 @@ package app.televault.ui
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Shapes
 import androidx.compose.material3.Typography
-import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -19,60 +20,57 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
 /**
- * Dark premium theme (user-approved concept): deep navy-black
- * gradient background, cyan→indigo→violet gradient hero/primary,
- * glass cards (white 8% + hairline border look via translucent
- * containers over the gradient), white text, pill navigation.
- * Applied app-wide through MaterialTheme so every screen, card,
- * chip, button and dialog picks it up without behaviour changes.
+ * Simple classy theme (reference app): light grey background,
+ * near-black and white only, big light-weight titles, white
+ * grouped cards with 28dp corners, black hero card and black
+ * pill navigation. Applied app-wide through MaterialTheme.
  */
-val TeleVaultGradient = Brush.horizontalGradient(
-    listOf(Color(0xFF0284C7), Color(0xFF6366F1), Color(0xFFA855F7)),
-)
+val Ink = Color(0xFF14181D)
+
+/** Solid near-black used where the old gradient hero was. */
+val TeleVaultGradient = Brush.horizontalGradient(listOf(Ink, Ink))
 
 /** Full-screen background gradient behind every screen. */
 val TeleVaultBackgroundGradient = Brush.verticalGradient(
-    listOf(Color(0xFF0B1026), Color(0xFF141B3D), Color(0xFF1D1140)),
+    listOf(Color(0xFFF2F3F5), Color(0xFFE7E9ED)),
 )
 
-private val TeleVaultColors = darkColorScheme(
-    primary = Color(0xFF818CF8),
-    onPrimary = Color(0xFF111430),
-    primaryContainer = Color(0xFF2E3480),
-    onPrimaryContainer = Color(0xFFDBEAFE),
-    secondary = Color(0xFF22D3EE),
-    onSecondary = Color(0xFF04202B),
-    // Selected filter chips are solid white, like the concept.
-    secondaryContainer = Color.White,
-    onSecondaryContainer = Color(0xFF111430),
-    tertiary = Color(0xFFC084FC),
-    onTertiary = Color(0xFF2A0A45),
-    tertiaryContainer = Color(0xFF4A2570),
-    onTertiaryContainer = Color(0xFFF3E8FF),
-    background = Color(0xFF0B1026),
-    onBackground = Color.White,
-    surface = Color(0xFF161D3F),
-    onSurface = Color.White,
-    surfaceVariant = Color(0xFF232A52),
-    onSurfaceVariant = Color(0xFFB9C1EA),
-    surfaceContainerLowest = Color(0xFF0E1430),
-    // Glass: Card defaults to surfaceContainerLow (translucent
-    // white over the gradient). surfaceContainer (DropdownMenu)
-    // and surfaceContainerHigh (dialogs) stay solid so white
-    // text never floats over the list behind them.
-    surfaceContainerLow = Color.White.copy(alpha = 0.08f),
-    surfaceContainer = Color(0xFF1B2249),
-    surfaceContainerHigh = Color(0xFF1E2650),
-    surfaceContainerHighest = Color(0xFF283166),
-    outline = Color(0xFF5B67A8),
-    outlineVariant = Color.White.copy(alpha = 0.28f),
-    error = Color(0xFFFCA5A5),
-    onError = Color(0xFF450A0A),
-    errorContainer = Color(0xFF5B1A24),
-    onErrorContainer = Color(0xFFFECDD3),
-    inverseSurface = Color.White,
-    inverseOnSurface = Color(0xFF111430),
-    inversePrimary = Color(0xFF4338CA),
+private val TeleVaultColors = lightColorScheme(
+    primary = Ink,
+    onPrimary = Color.White,
+    primaryContainer = Color(0xFFE8EAED),
+    onPrimaryContainer = Ink,
+    secondary = Ink,
+    onSecondary = Color.White,
+    // Selected filter chips are solid black, like the reference.
+    secondaryContainer = Ink,
+    onSecondaryContainer = Color.White,
+    tertiary = Color(0xFF3F4650),
+    onTertiary = Color.White,
+    tertiaryContainer = Color(0xFFE8EAED),
+    onTertiaryContainer = Ink,
+    background = Color(0xFFECEEF1),
+    onBackground = Ink,
+    surface = Color.White,
+    onSurface = Ink,
+    surfaceVariant = Color(0xFFF1F2F4),
+    onSurfaceVariant = Color(0xFF565E68),
+    surfaceContainerLowest = Color.White,
+    // Cards are plain white on the light grey background;
+    // menus/dialogs stay solid white so text always reads.
+    surfaceContainerLow = Color.White,
+    surfaceContainer = Color(0xFFF1F2F4),
+    surfaceContainerHigh = Color.White,
+    surfaceContainerHighest = Color(0xFFE8EAED),
+    outline = Color(0xFF9AA1AB),
+    outlineVariant = Color(0xFFE3E6EA),
+    error = Color(0xFFB42318),
+    onError = Color.White,
+    errorContainer = Color(0xFFFDECEA),
+    onErrorContainer = Color(0xFF7A1F16),
+    inverseSurface = Ink,
+    inverseOnSurface = Color.White,
+    inversePrimary = Color.White,
     scrim = Color.Black,
 )
 
@@ -86,16 +84,16 @@ private val TeleVaultShapes = Shapes(
 
 private val TeleVaultTypography = Typography(
     headlineMedium = TextStyle(
-        fontSize = 28.sp, lineHeight = 34.sp, fontWeight = FontWeight.Bold,
+        fontSize = 34.sp, lineHeight = 40.sp, fontWeight = FontWeight.Light,
     ),
     headlineSmall = TextStyle(
-        fontSize = 23.sp, lineHeight = 29.sp, fontWeight = FontWeight.Bold,
+        fontSize = 26.sp, lineHeight = 32.sp, fontWeight = FontWeight.Light,
     ),
     titleLarge = TextStyle(
-        fontSize = 21.sp, lineHeight = 27.sp, fontWeight = FontWeight.SemiBold,
+        fontSize = 20.sp, lineHeight = 26.sp, fontWeight = FontWeight.Medium,
     ),
     titleMedium = TextStyle(
-        fontSize = 17.sp, lineHeight = 23.sp, fontWeight = FontWeight.SemiBold,
+        fontSize = 16.sp, lineHeight = 22.sp, fontWeight = FontWeight.Medium,
     ),
     titleSmall = TextStyle(
         fontSize = 15.sp, lineHeight = 20.sp, fontWeight = FontWeight.SemiBold,
@@ -135,8 +133,21 @@ fun GradientHero(
             .clip(RoundedCornerShape(28.dp))
             .background(TeleVaultGradient)
             .border(
-                1.dp, Color.White.copy(alpha = 0.25f),
+                1.dp, Ink,
                 RoundedCornerShape(28.dp),
             ),
     ) { content() }
+}
+
+/** Small uppercase section label above grouped setting cards. */
+@Composable
+fun SectionLabel(text: String) {
+    androidx.compose.material3.Text(
+        text.uppercase(),
+        style = MaterialTheme.typography.labelMedium.copy(
+            letterSpacing = 1.2.sp,
+        ),
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = Modifier.padding(start = 6.dp, top = 8.dp),
+    )
 }

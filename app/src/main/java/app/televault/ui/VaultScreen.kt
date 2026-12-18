@@ -232,12 +232,17 @@ private fun VaultHero(title: String, subtitle: String) {
                         androidx.compose.ui.graphics.Color.White
                             .copy(alpha = 0.14f),
                     )
-                    .border(2.dp, TeleVaultGradient, CircleShape),
+                    .border(
+                        2.dp,
+                        LocalTeleVaultPalette.current.heroOn
+                            .copy(alpha = 0.7f),
+                        CircleShape,
+                    ),
                 contentAlignment = Alignment.Center,
             ) {
                 Icon(
                     Icons.Filled.Lock, contentDescription = null,
-                    tint = androidx.compose.ui.graphics.Color.White,
+                    tint = LocalTeleVaultPalette.current.heroOn,
                     modifier = Modifier.size(28.dp),
                 )
             }
@@ -245,12 +250,12 @@ private fun VaultHero(title: String, subtitle: String) {
                 Text(
                     title,
                     style = MaterialTheme.typography.titleLarge,
-                    color = androidx.compose.ui.graphics.Color.White,
+                    color = LocalTeleVaultPalette.current.heroOn,
                 )
                 Text(
                     subtitle,
                     style = MaterialTheme.typography.bodySmall,
-                    color = androidx.compose.ui.graphics.Color.White,
+                    color = LocalTeleVaultPalette.current.heroOn,
                 )
             }
         }

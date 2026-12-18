@@ -69,6 +69,9 @@ import androidx.compose.material.icons.filled.Send
 import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Star
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -122,11 +125,19 @@ import java.util.Locale
 
 @Composable
 fun TeleVaultApp(viewModel: AppViewModel) {
-    TeleVaultTheme {
+    val context = LocalContext.current
+    var themeChoice by remember {
+        mutableStateOf(ThemeStore.load(context))
+    }
+    val onThemeChange: (ThemeChoice) -> Unit = { choice ->
+        themeChoice = choice
+        ThemeStore.save(context, choice)
+    }
+    TeleVaultTheme(themeChoice) {
       Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(TeleVaultBackgroundGradient),
+            .background(LocalTeleVaultPalette.current.backgroundBrush),
       ) {
         val hasCredentials by viewModel.hasCredentials.collectAsState()
         val authState by viewModel.repository.authState.collectAsState()
@@ -163,12 +174,14 @@ fun TeleVaultApp(viewModel: AppViewModel) {
                     Modifier
                         .size(42.dp)
                         .clip(CircleShape)
-                        .background(TeleVaultGradient),
+                        .background(
+                            LocalTeleVaultPalette.current.heroBrush,
+                        ),
                     contentAlignment = Alignment.Center,
                 ) {
                     Text(
                         "T",
-                        color = Color.White,
+                        color = LocalTeleVaultPalette.current.heroOn,
                         style = MaterialTheme.typography.titleLarge,
                     )
                 }
@@ -207,7 +220,7 @@ fun TeleVaultApp(viewModel: AppViewModel) {
                         onClick = { offlineOverride = false },
                         modifier = Modifier.fillMaxWidth(),
                     ) { Text("Back to login") }
-                    Box(Modifier.weight(1f)) { MainScreen(viewModel) }
+                    Box(Modifier.weight(1f)) { MainScreen(viewModel, themeChoice, onThemeChange) }
                 }
                 !hasCredentials -> Column(
                     Modifier.verticalScroll(rememberScrollState()),
@@ -236,7 +249,7 @@ fun TeleVaultApp(viewModel: AppViewModel) {
                                         "uploads and downloads wait for connection.",
                                 )
                                 Box(Modifier.weight(1f)) {
-                                    MainScreen(viewModel)
+                                    MainScreen(viewModel, themeChoice, onThemeChange)
                                 }
                             }
                         } else {
@@ -281,7 +294,7 @@ fun TeleVaultApp(viewModel: AppViewModel) {
                         )
                     }
                     AuthState.Ready -> Box(Modifier.weight(1f)) {
-                        MainScreen(viewModel)
+                        MainScreen(viewModel, themeChoice, onThemeChange)
                     }
                     AuthState.LoggingOut -> StatusCard("Logging out…")
                     AuthState.Closing -> StatusCard("Closing…")
@@ -684,12 +697,19 @@ private fun ClosedScreen(viewModel: AppViewModel) {
 }
 
 @Composable
-private fun ResetButton(viewModel: AppViewModel) {
+private fun ResetButton(
+    viewModel: AppViewModel,
+    dangerRow: Boolean = false,
+) {
     var showConfirm by remember { mutableStateOf(false) }
-    OutlinedButton(
-        onClick = { showConfirm = true },
-        modifier = Modifier.fillMaxWidth(),
-    ) { Text("Reset setup") }
+    if (dangerRow) {
+        DangerRow("Reset app") { showConfirm = true }
+    } else {
+        OutlinedButton(
+            onClick = { showConfirm = true },
+            modifier = Modifier.fillMaxWidth(),
+        ) { Text("Reset setup") }
+    }
     if (showConfirm) {
         AlertDialog(
             onDismissRequest = { showConfirm = false },
@@ -732,7 +752,11 @@ private fun AuthStatusWithReset(viewModel: AppViewModel, text: String) {
 // ---- Phase 1 main UI ----
 
 @Composable
-private fun MainScreen(viewModel: AppViewModel) {
+private fun MainScreen(
+    viewModel: AppViewModel,
+    themeChoice: ThemeChoice,
+    onThemeChange: (ThemeChoice) -> Unit,
+) {
     var tab by rememberSaveable { mutableStateOf(0) }
     val tabStateHolder = rememberSaveableStateHolder()
     val connection by viewModel.repository.connection.collectAsState()
@@ -784,9 +808,10 @@ private fun MainScreen(viewModel: AppViewModel) {
             // Preserve each tab's state (scroll, filters, file-manager
             // folder) across switches. The Vault tab is excluded on
             // purpose: its sensitive entry state must not be retained.
-            // Five nav tabs (Home/Files/Cloud/Search/Tools) plus
-            // Folders (5), Vault (6) and Account (7, from the Home
-            // avatar), reached from Home so no feature is lost.
+            // Four nav tabs (Home/Files/Cloud/Search) plus
+            // Folders (5), Vault (6) and Account/Settings (7,
+            // only from the Home avatar), reached from Home so
+            // no feature is lost.
             // Vault state is never retained.
             BackHandler(enabled = tab in 2..5 || tab == 7) { tab = 0 }
             if (tab == 6) {
@@ -799,8 +824,12 @@ private fun MainScreen(viewModel: AppViewModel) {
                         2 -> GalleryScreen(viewModel)
                         3 -> SearchScreen(viewModel)
                         5 -> FoldersScreen(viewModel)
-                        7 -> SettingsScreen(viewModel, onBack = { tab = 0 })
-                        else -> SettingsScreen(viewModel)
+                        7 -> SettingsScreen(
+                            viewModel, themeChoice, onThemeChange,
+                            onBack = { tab = 0 },
+                            onOpenVault = { tab = 6 },
+                        )
+                        else -> HomeScreen(viewModel, onGo = { tab = it })
                     }
                 }
             }
@@ -810,9 +839,9 @@ private fun MainScreen(viewModel: AppViewModel) {
 }
 
 /**
- * White pill bottom navigation (reference): selected tab is a
- * black pill with icon + label, the rest are plain icons.
- * Folders/Vault are reached from Home, so nothing is dropped.
+ * Pill bottom navigation: selected tab is a filled pill with
+ * icon + label, the rest are plain icons. Home/Files/Cloud/
+ * Search only; Settings is in the Home avatar hub.
  */
 @Composable
 private fun PillBottomNav(tab: Int, onSelect: (Int) -> Unit) {
@@ -821,11 +850,12 @@ private fun PillBottomNav(tab: Int, onSelect: (Int) -> Unit) {
         "Files" to Icons.Filled.List,
         "Cloud" to Icons.Filled.Send,
         "Search" to Icons.Filled.Search,
-        "Tools" to Icons.Filled.Build,
+        // No Tools/Settings tab: Settings lives in the "A"
+        // avatar hub on Home (user's instruction, 0.4.8).
     )
     Surface(
         shape = RoundedCornerShape(40.dp),
-        color = Color.White,
+        color = MaterialTheme.colorScheme.surface,
         shadowElevation = 8.dp,
         modifier = Modifier.fillMaxWidth(),
     ) {
@@ -839,7 +869,10 @@ private fun PillBottomNav(tab: Int, onSelect: (Int) -> Unit) {
                     Row(
                         Modifier
                             .clip(RoundedCornerShape(32.dp))
-                            .background(Ink)
+                            .background(
+                                MaterialTheme.colorScheme
+                                    .secondaryContainer,
+                            )
                             .clickable { onSelect(index) }
                             .padding(horizontal = 13.dp, vertical = 12.dp),
                         verticalAlignment = Alignment.CenterVertically,
@@ -847,10 +880,14 @@ private fun PillBottomNav(tab: Int, onSelect: (Int) -> Unit) {
                     ) {
                         Icon(
                             icon, contentDescription = title,
-                            tint = Color.White, modifier = Modifier.size(20.dp),
+                            tint = MaterialTheme.colorScheme
+                                .onSecondaryContainer,
+                            modifier = Modifier.size(20.dp),
                         )
                         Text(
-                            title, color = Color.White,
+                            title,
+                            color = MaterialTheme.colorScheme
+                                .onSecondaryContainer,
                             style = MaterialTheme.typography.labelLarge,
                             maxLines = 1,
                         )
@@ -897,14 +934,18 @@ private fun ClassyRow(
                 .size(52.dp)
                 .clip(CircleShape)
                 .background(
-                    if (darkIcon) Ink
+                    if (darkIcon) MaterialTheme.colorScheme.primary
                     else MaterialTheme.colorScheme.surfaceVariant,
                 ),
             contentAlignment = Alignment.Center,
         ) {
             Icon(
                 icon, contentDescription = null,
-                tint = if (darkIcon) Color.White else Ink,
+                tint = if (darkIcon) {
+                    MaterialTheme.colorScheme.onPrimary
+                } else {
+                    MaterialTheme.colorScheme.onSurface
+                },
                 modifier = Modifier.size(24.dp),
             )
         }
@@ -943,7 +984,7 @@ private fun AccountAvatar(
         Modifier
             .size(size)
             .clip(CircleShape)
-            .background(Ink)
+            .background(MaterialTheme.colorScheme.primary)
             .then(
                 if (onClick != null) Modifier.clickable { onClick() }
                 else Modifier,
@@ -961,7 +1002,7 @@ private fun AccountAvatar(
             Text(
                 me?.displayName?.trim()?.take(1)?.uppercase()
                     ?.takeIf { it.isNotBlank() } ?: "T",
-                color = Color.White,
+                color = MaterialTheme.colorScheme.onPrimary,
                 style = MaterialTheme.typography.titleLarge,
             )
         }
@@ -1029,7 +1070,7 @@ private fun HomeScreen(viewModel: AppViewModel, onGo: (Int) -> Unit) {
         }
         Surface(
             shape = RoundedCornerShape(32.dp),
-            color = Color.White,
+            color = MaterialTheme.colorScheme.surface,
             modifier = Modifier
                 .fillMaxWidth()
                 .clickable { onGo(3) },
@@ -1050,11 +1091,13 @@ private fun HomeScreen(viewModel: AppViewModel, onGo: (Int) -> Unit) {
                 )
             }
         }
-        // Black cloud hero card.
-        Surface(
-            shape = RoundedCornerShape(28.dp),
-            color = Ink,
-            modifier = Modifier.fillMaxWidth(),
+        // Cloud hero card (black / gradient, per theme).
+        val palette = LocalTeleVaultPalette.current
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(28.dp))
+                .background(palette.heroBrush),
         ) {
             Column(
                 Modifier.padding(20.dp),
@@ -1068,7 +1111,7 @@ private fun HomeScreen(viewModel: AppViewModel, onGo: (Int) -> Unit) {
                     Column(Modifier.weight(1f)) {
                         Text(
                             "TeleVault Cloud",
-                            color = Color.White,
+                            color = palette.heroOn,
                             style = MaterialTheme.typography.titleLarge,
                         )
                         Row(
@@ -1089,7 +1132,7 @@ private fun HomeScreen(viewModel: AppViewModel, onGo: (Int) -> Unit) {
                                 } else {
                                     connection
                                 },
-                                color = Color.White.copy(alpha = 0.75f),
+                                color = palette.heroOn.copy(alpha = 0.92f),
                                 style = MaterialTheme.typography.bodySmall,
                             )
                         }
@@ -1097,12 +1140,12 @@ private fun HomeScreen(viewModel: AppViewModel, onGo: (Int) -> Unit) {
                     Column(horizontalAlignment = Alignment.End) {
                         Text(
                             "${files.size}",
-                            color = Color.White,
+                            color = palette.heroOn,
                             style = MaterialTheme.typography.headlineSmall,
                         )
                         Text(
                             "files · ${folders.size} folders",
-                            color = Color.White.copy(alpha = 0.75f),
+                            color = palette.heroOn.copy(alpha = 0.92f),
                             style = MaterialTheme.typography.bodySmall,
                         )
                     }
@@ -1110,7 +1153,7 @@ private fun HomeScreen(viewModel: AppViewModel, onGo: (Int) -> Unit) {
                 Text(
                     formatBytes(files.sumOf { it.sizeBytes }) +
                         " stored in your own Telegram account",
-                    color = Color.White.copy(alpha = 0.75f),
+                    color = palette.heroOn.copy(alpha = 0.92f),
                     style = MaterialTheme.typography.bodySmall,
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -1119,8 +1162,8 @@ private fun HomeScreen(viewModel: AppViewModel, onGo: (Int) -> Unit) {
                         modifier = Modifier.weight(1f),
                         colors = androidx.compose.material3.ButtonDefaults
                             .buttonColors(
-                                containerColor = Color.White,
-                                contentColor = Ink,
+                                containerColor = palette.heroButton,
+                                contentColor = palette.heroButtonOn,
                             ),
                     ) { Text("Upload") }
                     Button(
@@ -1128,8 +1171,8 @@ private fun HomeScreen(viewModel: AppViewModel, onGo: (Int) -> Unit) {
                         modifier = Modifier.weight(1f),
                         colors = androidx.compose.material3.ButtonDefaults
                             .buttonColors(
-                                containerColor = Color(0xFF2A3038),
-                                contentColor = Color.White,
+                                containerColor = palette.heroAltButton,
+                                contentColor = palette.heroAltButtonOn,
                             ),
                     ) { Text("Folder") }
                 }
@@ -1206,7 +1249,7 @@ private fun HomeScreen(viewModel: AppViewModel, onGo: (Int) -> Unit) {
                             (used.toFloat() / storage.first).coerceIn(0f, 1f)
                         },
                         modifier = Modifier.fillMaxWidth(),
-                        color = Ink,
+                        color = MaterialTheme.colorScheme.primary,
                         trackColor = MaterialTheme.colorScheme.surfaceVariant,
                     )
                     Text(
@@ -2978,38 +3021,92 @@ internal fun NameDialog(
 }
 
 /**
- * Account + settings hub. Reached from the Home avatar (with a
- * back row to Home) and from the Tools tab: account identity,
- * storage summary, dashboard, trash, accounts (switch/add/
- * remove), auto backup, API keys and diagnostics — everything
- * in one place, each form appearing exactly once.
+ * Account + settings hub (0.4.8, reorganised). Reached only
+ * from the Home avatar. The main screen is short: profile card
+ * on top, then grouped sections of icon rows; long forms live
+ * on sub-screens that Back returns from. Nothing was removed:
+ * dashboard, trash, offline, restore, auto backup, theme,
+ * vault, accounts, API keys, diagnostics, guide, log out and
+ * reset are all still here.
  */
 @Composable
 private fun SettingsScreen(
     viewModel: AppViewModel,
+    themeChoice: ThemeChoice,
+    onThemeChange: (ThemeChoice) -> Unit,
     onBack: (() -> Unit)? = null,
+    onOpenVault: () -> Unit = {},
 ) {
     val me by viewModel.repository.me.collectAsState()
     val connection by viewModel.repository.connection.collectAsState()
     val filesState by viewModel.files.collectAsState()
     val foldersState by viewModel.folders.collectAsState()
+    val trash by viewModel.trashFiles.collectAsState()
+    val backup by viewModel.backupSettings.collectAsState()
+    val accounts by viewModel.accounts.collectAsState()
+    val vaultState by viewModel.vault.state.collectAsState()
     val liveFiles = (filesState ?: emptyList())
         .filter { it.trashedAtMs == 0L }
-    val apiSource by viewModel.apiSource.collectAsState()
-    val error by viewModel.setupError.collectAsState()
-    var apiId by remember { mutableStateOf("") }
-    var apiHash by remember { mutableStateOf("") }
-    var showReplaceKeys by remember { mutableStateOf(false) }
+    val offlineFiles = liveFiles.filter { it.offline }
+    var page by rememberSaveable { mutableStateOf<String?>(null) }
+    var confirmLogout by remember { mutableStateOf(false) }
+    val context = LocalContext.current
+    val versionName = remember {
+        runCatching {
+            context.packageManager
+                .getPackageInfo(context.packageName, 0).versionName
+        }.getOrNull() ?: ""
+    }
+
+    BackHandler(enabled = page != null) { page = null }
+
+    if (page != null) {
+        SettingsSubScreen(
+            title = when (page) {
+                "dashboard" -> "Storage dashboard"
+                "trash" -> "Trash"
+                "offline" -> "Offline files"
+                "restore" -> "Restore"
+                "backup" -> "Auto Backup"
+                "theme" -> "Theme"
+                "accounts" -> "Accounts"
+                "apikeys" -> "API keys"
+                "diagnostics" -> "Diagnostics"
+                "guide" -> "Guide"
+                else -> "Settings"
+            },
+            onBack = { page = null },
+        ) {
+            when (page) {
+                "dashboard" -> DashboardCard(viewModel)
+                "trash" -> TrashCard(viewModel)
+                "offline" -> OfflineFilesCard(offlineFiles)
+                "restore" -> RestoreCard(viewModel)
+                "backup" -> AutoBackupCard(viewModel)
+                "theme" -> ThemePickerCard(themeChoice, onThemeChange)
+                "accounts" -> AccountsCard(viewModel)
+                "apikeys" -> ApiKeysCard(viewModel)
+                "diagnostics" -> DiagnosticsCard()
+                "guide" -> GuideCard()
+            }
+        }
+        return
+    }
 
     Column(
-        modifier = Modifier.verticalScroll(rememberScrollState()),
+        modifier = Modifier.verticalScroll(
+            rememberSaveable(saver = androidx.compose.foundation
+                .ScrollState.Saver) {
+                androidx.compose.foundation.ScrollState(0)
+            },
+        ),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         if (onBack != null) {
             Row(
                 Modifier
                     .clip(RoundedCornerShape(32.dp))
-                    .background(Color.White)
+                    .background(MaterialTheme.colorScheme.surface)
                     .clickable { onBack() }
                     .padding(horizontal = 16.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -3019,15 +3116,9 @@ private fun SettingsScreen(
                 Text("Home", style = MaterialTheme.typography.labelLarge)
             }
         }
-        Column {
-            Text("Settings", style = MaterialTheme.typography.headlineMedium)
-            Text(
-                "Account, storage, backup, trash and settings",
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
-        SectionLabel("ACCOUNT")
+        Text("Settings", style = MaterialTheme.typography.headlineMedium)
+
+        // ---- Profile ----
         Card(
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(28.dp),
@@ -3108,66 +3199,397 @@ private fun SettingsScreen(
                     },
                     style = MaterialTheme.typography.bodyMedium,
                 )
+            }
+        }
+
+        // ---- Storage ----
+        SectionLabel("STORAGE")
+        SettingsGroup {
+            ClassyRow(
+                Icons.Filled.Star, "Storage dashboard",
+                if (filesState == null) {
+                    "Loading…"
+                } else {
+                    formatBytes(liveFiles.sumOf { it.sizeBytes }) +
+                        " · ${liveFiles.size} files"
+                },
+            ) { page = "dashboard" }
+            SettingsDivider()
+            ClassyRow(
+                Icons.Filled.Delete, "Trash",
+                "${trash.size} file(s) · kept 30 days",
+            ) { page = "trash" }
+            SettingsDivider()
+            ClassyRow(
+                Icons.Filled.Phone, "Offline files",
+                "${offlineFiles.size} file(s) · " +
+                    formatBytes(offlineFiles.sumOf { it.sizeBytes }) +
+                    " on this phone",
+            ) { page = "offline" }
+            SettingsDivider()
+            ClassyRow(
+                Icons.Filled.Refresh, "Restore All",
+                "Rebuild this phone from your Telegram folders",
+            ) { page = "restore" }
+        }
+
+        // ---- Backup ----
+        SectionLabel("BACKUP")
+        SettingsGroup {
+            ClassyRow(
+                Icons.Filled.Send, "Auto Backup",
+                if (backup.enabled) {
+                    "On · ${backup.schedule.label} · " +
+                        backup.network.label +
+                        if (backup.chargingOnly) " · charging only" else ""
+                } else {
+                    "Off · tap to set up"
+                },
+            ) { page = "backup" }
+            SettingsDivider()
+            ClassyRow(
+                Icons.Filled.List, "Folders to back up",
+                "Choose which phone folders back up",
+            ) { page = "backup" }
+        }
+
+        // ---- Appearance ----
+        SectionLabel("APPEARANCE")
+        SettingsGroup {
+            ClassyRow(
+                Icons.Filled.Star, "Theme",
+                themeChoice.label,
+            ) { page = "theme" }
+        }
+
+        // ---- Security ----
+        SectionLabel("SECURITY")
+        SettingsGroup {
+            ClassyRow(
+                Icons.Filled.Lock, "Private Vault",
+                when (vaultState) {
+                    is app.televault.vault.VaultState.NotSetup ->
+                        "Not set up yet"
+                    is app.televault.vault.VaultState.Unlocked ->
+                        "Unlocked"
+                    is app.televault.vault.VaultState.Locked ->
+                        "Locked · PIN protected"
+                    else -> "Encrypted on this phone · PIN"
+                },
+                darkIcon = true,
+            ) { onOpenVault() }
+            SettingsDivider()
+            ClassyRow(
+                Icons.Filled.Lock, "Recovery Key",
+                "Kept on paper by you · manage inside the Vault",
+            ) { onOpenVault() }
+        }
+
+        // ---- Accounts ----
+        SectionLabel("ACCOUNTS")
+        SettingsGroup {
+            ClassyRow(
+                Icons.Filled.Person, "Accounts",
+                accounts.firstOrNull { it.isActive }?.displayName
+                    ?.takeIf { it.isNotBlank() }
+                    ?.let { "Active: $it · ${accounts.size} account(s)" }
+                    ?: "${accounts.size} account(s) · switch or add",
+            ) { page = "accounts" }
+            SettingsDivider()
+            ClassyRow(
+                Icons.Filled.Settings, "API keys",
+                "Your own api_id / api_hash for this account",
+            ) { page = "apikeys" }
+        }
+
+        // ---- About ----
+        SectionLabel("ABOUT")
+        SettingsGroup {
+            ClassyRow(
+                Icons.Filled.Info, "Version",
+                "TeleVault $versionName",
+            )
+            SettingsDivider()
+            ClassyRow(
+                Icons.Filled.Build, "Diagnostics",
+                "Safe log for fixing problems",
+            ) { page = "diagnostics" }
+            SettingsDivider()
+            ClassyRow(
+                Icons.Filled.List, "Guide",
+                "How TeleVault works, in short",
+            ) { page = "guide" }
+        }
+
+        // ---- Danger zone ----
+        SettingsGroup {
+            DangerRow("Log out") { confirmLogout = true }
+            SettingsDivider()
+            ResetButton(viewModel, dangerRow = true)
+        }
+        Spacer(Modifier.height(8.dp))
+    }
+
+    if (confirmLogout) {
+        AlertDialog(
+            onDismissRequest = { confirmLogout = false },
+            title = { Text("Log out?") },
+            text = {
                 Text(
-                    "API credentials: " + when (apiSource) {
-                        ApiSource.Embedded -> "built into this private build"
-                        ApiSource.Own -> "your own"
-                        ApiSource.None -> "not set"
-                    },
+                    "Your files stay on Telegram. Log in again " +
+                        "any time to get them back.",
+                )
+            },
+            confirmButton = {
+                Button(onClick = {
+                    confirmLogout = false
+                    viewModel.repository.logOut()
+                }) { Text("Log out") }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmLogout = false }) {
+                    Text("Cancel")
+                }
+            },
+        )
+    }
+}
+
+/** Grouped white card holding setting rows. */
+@Composable
+private fun SettingsGroup(content: @Composable () -> Unit) {
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(28.dp),
+    ) {
+        Column { content() }
+    }
+}
+
+@Composable
+private fun SettingsDivider() {
+    androidx.compose.material3.HorizontalDivider(
+        Modifier.padding(start = 84.dp, end = 18.dp),
+    )
+}
+
+/** Red row at the bottom of Settings (log out / reset). */
+@Composable
+private fun DangerRow(label: String, onClick: () -> Unit) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .clickable { onClick() }
+            .padding(horizontal = 18.dp, vertical = 16.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            label,
+            style = MaterialTheme.typography.titleMedium,
+            color = MaterialTheme.colorScheme.error,
+        )
+    }
+}
+
+/** Sub-screen shell: back pill + title + scrollable content. */
+@Composable
+private fun SettingsSubScreen(
+    title: String,
+    onBack: () -> Unit,
+    content: @Composable () -> Unit,
+) {
+    Column(
+        modifier = Modifier.verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Row(
+            Modifier
+                .clip(RoundedCornerShape(32.dp))
+                .background(MaterialTheme.colorScheme.surface)
+                .clickable { onBack() }
+                .padding(horizontal = 16.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text("←", style = MaterialTheme.typography.titleMedium)
+            Text("Settings", style = MaterialTheme.typography.labelLarge)
+        }
+        Text(title, style = MaterialTheme.typography.headlineSmall)
+        content()
+        Spacer(Modifier.height(8.dp))
+    }
+}
+
+/** Files kept on this phone for offline use. */
+@Composable
+private fun OfflineFilesCard(offlineFiles: List<FileEntity>) {
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(28.dp),
+    ) {
+        Column(
+            Modifier.padding(18.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                "${offlineFiles.size} file(s) · " +
+                    formatBytes(offlineFiles.sumOf { it.sizeBytes }),
+                style = MaterialTheme.typography.titleMedium,
+            )
+            Text(
+                "These files open without internet. To add or " +
+                    "remove one, long-press it in Cloud or Search " +
+                    "and choose \"Offline on/off\". Turning it off " +
+                    "deletes only the copy on this phone; the " +
+                    "Telegram copy stays.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            offlineFiles.take(50).forEach { file ->
+                Text(
+                    "• ${file.name} (${formatBytes(file.sizeBytes)})",
+                    style = MaterialTheme.typography.bodyMedium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            if (offlineFiles.size > 50) {
+                Text(
+                    "…and ${offlineFiles.size - 50} more",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
         }
+    }
+}
 
-        SectionLabel("STORAGE")
-        DashboardCard(viewModel)
-
-        SectionLabel("FILE MANAGEMENT")
-        TrashCard(viewModel)
-
-        SectionLabel("ACCOUNTS")
-        AccountsCard(viewModel)
-
-        SectionLabel("TRANSFERS")
-        AutoBackupCard(viewModel)
-
-        SectionLabel("SECURITY")
-        Card(modifier = Modifier.fillMaxWidth()) {
-            Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+/** Restore All (also inside Accounts; same actions). */
+@Composable
+private fun RestoreCard(viewModel: AppViewModel) {
+    val restoreProgress by viewModel.restoreProgress.collectAsState()
+    var confirmDownloadAll by remember { mutableStateOf(false) }
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(28.dp),
+    ) {
+        Column(
+            Modifier.padding(18.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Text(
+                "Rebuild this phone's index from your Telegram " +
+                    "folders — for example on a new phone. Your " +
+                    "files stay on Telegram either way.",
+                style = MaterialTheme.typography.bodyMedium,
+            )
+            if (restoreProgress != null) {
+                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
                 Text(
-                    "Current account's API keys",
-                    style = MaterialTheme.typography.titleMedium,
-                )
-                Text(
-                    "This only changes the api_id/api_hash of the " +
-                        "account you are using now. To add a different " +
-                        "Telegram account, use \"Add a new account\" " +
-                        "in the Accounts card above.",
+                    restoreProgress!!,
                     style = MaterialTheme.typography.bodySmall,
                 )
-                if (!showReplaceKeys) {
-                    OutlinedButton(
-                        onClick = { showReplaceKeys = true },
-                        modifier = Modifier.fillMaxWidth(),
-                    ) { Text("Replace current account's API keys…") }
-                } else {
+            }
+            OutlinedButton(
+                onClick = { viewModel.restoreAll(false) },
+                enabled = restoreProgress == null,
+                modifier = Modifier.fillMaxWidth(),
+            ) { Text("Restore index") }
+            OutlinedButton(
+                onClick = { confirmDownloadAll = true },
+                enabled = restoreProgress == null,
+                modifier = Modifier.fillMaxWidth(),
+            ) { Text("Restore + download all") }
+        }
+    }
+    if (confirmDownloadAll) {
+        AlertDialog(
+            onDismissRequest = { confirmDownloadAll = false },
+            title = { Text("Download everything?") },
+            text = {
                 Text(
-                    "TeleVault works with your own api_id/api_hash from my.telegram.org " +
-                        "(never share your api_hash). Replacing them signs you out locally; " +
-                        "log in again afterwards. Your files stay on Telegram.",
+                    "Every file in this account will download to " +
+                        "this phone. That can take a long time and " +
+                        "a lot of space and data.",
+                )
+            },
+            confirmButton = {
+                Button(onClick = {
+                    confirmDownloadAll = false
+                    viewModel.restoreAll(true)
+                }) { Text("Download all") }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmDownloadAll = false }) {
+                    Text("Cancel")
+                }
+            },
+        )
+    }
+}
+
+/** Current account's API keys (collapsed form). */
+@Composable
+private fun ApiKeysCard(viewModel: AppViewModel) {
+    val apiSource by viewModel.apiSource.collectAsState()
+    val error by viewModel.setupError.collectAsState()
+    var apiId by remember { mutableStateOf("") }
+    var apiHash by remember { mutableStateOf("") }
+    var showReplaceKeys by remember { mutableStateOf(false) }
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(28.dp),
+    ) {
+        Column(
+            Modifier.padding(18.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                "API credentials: " + when (apiSource) {
+                    ApiSource.Embedded -> "built into this private build"
+                    ApiSource.Own -> "your own"
+                    ApiSource.None -> "not set"
+                },
+                style = MaterialTheme.typography.bodyMedium,
+            )
+            Text(
+                "This only changes the api_id/api_hash of the " +
+                    "account you are using now. To add a different " +
+                    "Telegram account, use Accounts.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            if (!showReplaceKeys) {
+                OutlinedButton(
+                    onClick = { showReplaceKeys = true },
+                    modifier = Modifier.fillMaxWidth(),
+                ) { Text("Replace current account's API keys…") }
+            } else {
+                Text(
+                    "TeleVault works with your own api_id/api_hash " +
+                        "from my.telegram.org (never share your " +
+                        "api_hash). Replacing them signs you out " +
+                        "locally; log in again afterwards. Your " +
+                        "files stay on Telegram.",
+                    style = MaterialTheme.typography.bodySmall,
                 )
                 OutlinedTextField(
                     value = apiId,
-                    onValueChange = { apiId = ApiCredentials.cleanApiIdInput(it) },
+                    onValueChange = {
+                        apiId = ApiCredentials.cleanApiIdInput(it)
+                    },
                     label = { Text("api_id (number)") },
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    keyboardOptions = KeyboardOptions(
+                        keyboardType = KeyboardType.Number,
+                    ),
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
                 OutlinedTextField(
                     value = apiHash,
-                    onValueChange = { apiHash = ApiCredentials.cleanApiHashInput(it) },
+                    onValueChange = {
+                        apiHash = ApiCredentials.cleanApiHashInput(it)
+                    },
                     label = { Text("api_hash (32 characters)") },
                     visualTransformation = PasswordVisualTransformation(),
                     singleLine = true,
@@ -3179,8 +3601,18 @@ private fun SettingsScreen(
                 Button(
                     onClick = { viewModel.switchToOwnApi(apiId, apiHash) },
                     modifier = Modifier.fillMaxWidth(),
-                ) { Text(if (viewModel.hasEmbeddedApi) "Switch to my API keys" else "Replace my API keys") }
-                if (viewModel.hasEmbeddedApi && apiSource != ApiSource.Embedded) {
+                ) {
+                    Text(
+                        if (viewModel.hasEmbeddedApi) {
+                            "Switch to my API keys"
+                        } else {
+                            "Replace my API keys"
+                        },
+                    )
+                }
+                if (viewModel.hasEmbeddedApi &&
+                    apiSource != ApiSource.Embedded
+                ) {
                     OutlinedButton(
                         onClick = { viewModel.switchToEmbeddedApi() },
                         modifier = Modifier.fillMaxWidth(),
@@ -3194,16 +3626,53 @@ private fun SettingsScreen(
                     },
                     modifier = Modifier.fillMaxWidth(),
                 ) { Text("Cancel") }
+            }
+        }
+    }
+}
+
+/** Short in-app guide. */
+@Composable
+private fun GuideCard() {
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(28.dp),
+    ) {
+        Column(
+            Modifier.padding(18.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            listOf(
+                "Folders" to "Each folder is a private channel in " +
+                    "your own Telegram account. Nobody else can " +
+                    "see it unless you share it.",
+                "Upload" to "Photos, videos and files upload in " +
+                    "original quality. Files over 2 GB upload in " +
+                    "parts and join back together on download.",
+                "Auto Backup" to "Turn it on in Settings and your " +
+                    "phone photos/videos back up by themselves, " +
+                    "only new ones each time.",
+                "Private Vault" to "Truly private files go in the " +
+                    "Vault: encrypted on this phone with your PIN " +
+                    "before upload, so Telegram only sees code. " +
+                    "Keep the Recovery Key on paper — without PIN " +
+                    "and Recovery Key nobody can open the Vault.",
+                "Trash" to "Deleted files wait in Trash for 30 " +
+                    "days, then delete permanently.",
+                "Your API keys" to "Everyone uses their own " +
+                    "api_id/api_hash from my.telegram.org. Never " +
+                    "share your api_hash with anyone.",
+            ).forEach { (title, body) ->
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(title, style = MaterialTheme.typography.titleSmall)
+                    Text(
+                        body,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                 }
             }
         }
-
-        OutlinedButton(
-            onClick = { viewModel.repository.logOut() },
-            modifier = Modifier.fillMaxWidth(),
-        ) { Text("Log out") }
-        ResetButton(viewModel)
-        DiagnosticsCard()
     }
 }
 
@@ -3293,5 +3762,151 @@ internal fun formatDuration(totalSeconds: Int): String {
         "%d:%02d:%02d".format(h, m, s)
     } else {
         "%d:%02d".format(m, s)
+    }
+}
+
+/**
+ * APPEARANCE section: one preview card per theme. Tapping
+ * applies the theme to the whole app immediately and saves it
+ * (ThemeStore), so it survives restarts.
+ */
+@Composable
+private fun ThemePickerCard(
+    themeChoice: ThemeChoice,
+    onThemeChange: (ThemeChoice) -> Unit,
+) {
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(28.dp),
+    ) {
+        Column(
+            Modifier.padding(18.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Text("Theme", style = MaterialTheme.typography.titleMedium)
+            ThemeChoice.entries.chunked(2).forEach { rowChoices ->
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    rowChoices.forEach { choice ->
+                        ThemePreview(
+                            choice = choice,
+                            selected = choice == themeChoice,
+                            modifier = Modifier.weight(1f),
+                        ) { onThemeChange(choice) }
+                    }
+                    if (rowChoices.size == 1) {
+                        Spacer(Modifier.weight(1f))
+                    }
+                }
+            }
+            Text(
+                "The theme applies everywhere at once and stays " +
+                    "saved on this phone.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
+}
+
+@Composable
+private fun ThemePreview(
+    choice: ThemeChoice,
+    selected: Boolean,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
+    // System preview: half Classy, half Dark Premium.
+    val (colors, palette) = paletteFor(
+        if (choice == ThemeChoice.SYSTEM) {
+            ThemeChoice.CLASSY
+        } else {
+            choice
+        },
+    )
+    val darkColors = paletteFor(ThemeChoice.DARK_PREMIUM).first
+    Column(
+        modifier
+            .clip(RoundedCornerShape(20.dp))
+            .border(
+                if (selected) 2.5.dp else 1.dp,
+                if (selected) {
+                    MaterialTheme.colorScheme.primary
+                } else {
+                    MaterialTheme.colorScheme.outlineVariant
+                },
+                RoundedCornerShape(20.dp),
+            )
+            .clickable { onClick() }
+            .padding(10.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        // Mini phone mock: background, hero strip, card lines.
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .height(64.dp)
+                .clip(RoundedCornerShape(14.dp))
+                .background(palette.backgroundBrush),
+        ) {
+            if (choice == ThemeChoice.SYSTEM) {
+                Box(
+                    Modifier
+                        .fillMaxSize()
+                        .padding(start = 60.dp)
+                        .background(darkColors.background),
+                )
+            }
+            Column(
+                Modifier.padding(8.dp),
+                verticalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+                Box(
+                    Modifier
+                        .fillMaxWidth(0.72f)
+                        .height(16.dp)
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(palette.heroBrush),
+                )
+                Box(
+                    Modifier
+                        .fillMaxWidth(0.9f)
+                        .height(10.dp)
+                        .clip(RoundedCornerShape(5.dp))
+                        .background(colors.surface),
+                )
+                Box(
+                    Modifier
+                        .fillMaxWidth(0.55f)
+                        .height(10.dp)
+                        .clip(RoundedCornerShape(5.dp))
+                        .background(colors.surfaceVariant),
+                )
+            }
+        }
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Column(Modifier.weight(1f)) {
+                Text(
+                    choice.label,
+                    style = MaterialTheme.typography.labelLarge,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    choice.description,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            if (selected) {
+                Text(
+                    "✓",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+            }
+        }
     }
 }

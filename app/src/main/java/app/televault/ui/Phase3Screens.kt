@@ -528,24 +528,24 @@ internal fun DashboardCard(viewModel: AppViewModel) {
                     Text(
                         "Storage",
                         style = MaterialTheme.typography.titleMedium,
-                        color = androidx.compose.ui.graphics.Color.White,
+                        color = LocalTeleVaultPalette.current.heroOn,
                     )
                     if (indexLoading) {
                         Text(
                             "Loading your files…",
-                            color = androidx.compose.ui.graphics.Color.White,
+                            color = LocalTeleVaultPalette.current.heroOn,
                         )
                     } else {
                         Text(
                             Phase3Logic.formatGb(stats.totalBytes),
                             style = MaterialTheme.typography.headlineMedium,
-                            color = androidx.compose.ui.graphics.Color.White,
+                            color = LocalTeleVaultPalette.current.heroOn,
                         )
                         Text(
                             "${stats.fileCount} file(s) in " +
                                 "${folders.size} folder(s) on Telegram",
                             style = MaterialTheme.typography.bodySmall,
-                            color = androidx.compose.ui.graphics.Color.White,
+                            color = LocalTeleVaultPalette.current.heroOn,
                         )
                         // Concept-style storage bar: backed-up share
                         // of backed-up + phone free space.
@@ -559,10 +559,11 @@ internal fun DashboardCard(viewModel: AppViewModel) {
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .padding(top = 6.dp),
-                                color = androidx.compose.ui.graphics
-                                    .Color.White,
-                                trackColor = androidx.compose.ui.graphics
-                                    .Color.White.copy(alpha = 0.25f),
+                                color = LocalTeleVaultPalette.current
+                                    .heroOn,
+                                trackColor = LocalTeleVaultPalette
+                                    .current.heroOn
+                                    .copy(alpha = 0.25f),
                             )
                         }
                     }

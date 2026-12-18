@@ -80,6 +80,31 @@ object TransferLogic {
     fun retryDelaySeconds(floodWaitSeconds: Int, attempt: Int): Int =
         floodWaitSeconds + minOf(30, 5 * attempt.coerceAtLeast(1))
 
+    /**
+     * Minimum gap between progress updates pushed to the UI. TDLib can
+     * report many small files' progress far faster than the eye needs;
+     * updating the transfer card on every tick recomposes it constantly
+     * and (with the old variable-height card) made the whole screen
+     * jump. ~4 updates/sec still looks live.
+     */
+    const val PROGRESS_UI_INTERVAL_MS = 250L
+
+    /**
+     * Whether a progress tick should be shown now. [force] is for the
+     * final/ready tick (100%, download completed): it is never dropped,
+     * so the card always reaches the true end state. A never-shown
+     * transfer ([lastShownAtMs] <= 0) shows immediately. Clock going
+     * backwards also shows, rather than freezing the card.
+     */
+    fun shouldEmitProgressUi(
+        nowMs: Long,
+        lastShownAtMs: Long,
+        force: Boolean,
+        intervalMs: Long = PROGRESS_UI_INTERVAL_MS,
+    ): Boolean =
+        force || lastShownAtMs <= 0 || nowMs < lastShownAtMs ||
+            nowMs - lastShownAtMs >= intervalMs
+
     fun isStalled(lastProgressAtMs: Long, nowMs: Long, timeoutMs: Long = STALL_TIMEOUT_MS): Boolean =
         lastProgressAtMs > 0 && nowMs - lastProgressAtMs >= timeoutMs
 }

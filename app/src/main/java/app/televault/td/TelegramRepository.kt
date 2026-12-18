@@ -189,6 +189,12 @@ class TelegramRepository(
     private var retryJob: Job? = null
     private var lastProgressBytes = -1L
     private var lastProgressAtMs = 0L
+    // Last time a progress tick was pushed to the UI state. Progress
+    // ticks are throttled to ~4/sec (TransferLogic.PROGRESS_UI_INTERVAL_MS)
+    // so a queue of small files cannot recompose the transfer card
+    // constantly; the watchdog's lastProgressAtMs above still updates
+    // on every tick. Final/ready ticks always go through.
+    private var lastProgressUiAtMs = 0L
     private var readyHandled = false
     private var verifying = false
     private var uploadChatId: Long = 0
@@ -930,6 +936,7 @@ class TelegramRepository(
             floodAttempts = 0
             lastProgressBytes = -1
             lastProgressAtMs = System.currentTimeMillis()
+            lastProgressUiAtMs = 0L
             watchdogJob?.cancel()
             retryJob?.cancel()
             speedMeter.reset()
@@ -1446,12 +1453,18 @@ class TelegramRepository(
         val ready = TransferLogic.readyToSend(
             done, meta.sizeBytes, file.remote?.isUploadingCompleted == true,
         )
-        _transfer.update {
-            it.copy(
-                doneBytes = done,
-                speedBps = if (ready) 0 else speed,
-                message = if (ready) "Upload complete, sending message…" else it.message,
-            )
+        // Throttle UI ticks to ~4/sec; the ready (100%) tick always
+        // goes through so the card reaches the true end state. The
+        // watchdog timestamps above already updated for this tick.
+        if (TransferLogic.shouldEmitProgressUi(now, lastProgressUiAtMs, force = ready)) {
+            lastProgressUiAtMs = now
+            _transfer.update {
+                it.copy(
+                    doneBytes = done,
+                    speedBps = if (ready) 0 else speed,
+                    message = if (ready) "Upload complete, sending message…" else it.message,
+                )
+            }
         }
         if (ready && !sendTriggered) {
             sendTriggered = true
@@ -1549,6 +1562,7 @@ class TelegramRepository(
         floodAttempts = 0
         lastProgressBytes = -1
         lastProgressAtMs = System.currentTimeMillis()
+        lastProgressUiAtMs = 0L
         watchdogJob?.cancel()
         retryJob?.cancel()
         speedMeter.reset()
@@ -1701,6 +1715,7 @@ class TelegramRepository(
     fun downloadAndVerify() {
         val uploaded = _lastUpload.value ?: return
         speedMeter.reset()
+        lastProgressUiAtMs = 0L
         _transfer.value = TransferState(
             phase = TransferPhase.Downloading,
             fileName = uploaded.meta.name,
@@ -1748,9 +1763,19 @@ class TelegramRepository(
             }
             TransferPhase.Downloading -> {
                 val done = file.local?.downloadedSize ?: 0
-                val speed = speedMeter.add(System.currentTimeMillis(), done)
-                _transfer.update { it.copy(doneBytes = done, speedBps = speed) }
-                if (file.local?.isDownloadingCompleted == true) {
+                val now = System.currentTimeMillis()
+                val speed = speedMeter.add(now, done)
+                val completed = file.local?.isDownloadingCompleted == true
+                // Same ~4/sec UI throttle as upload; the completed
+                // tick always goes through (verify then sets 100%).
+                if (TransferLogic.shouldEmitProgressUi(
+                        now, lastProgressUiAtMs, force = completed,
+                    )
+                ) {
+                    lastProgressUiAtMs = now
+                    _transfer.update { it.copy(doneBytes = done, speedBps = speed) }
+                }
+                if (completed) {
                     val meta = _lastUpload.value?.meta
                     if (meta != null) scope.launch { verifyDownloaded(file, meta) }
                 }

@@ -89,12 +89,14 @@ import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.KeyboardType
@@ -786,27 +788,13 @@ private fun MainScreen(
                 )
             }
         }
-        if (channelOpStatus != null) {
-            Card(modifier = Modifier.fillMaxWidth()) {
-                Text(
-                    channelOpStatus!!,
-                    modifier = Modifier.padding(12.dp),
-                    style = MaterialTheme.typography.bodySmall,
-                )
-            }
-        }
-        if (notice != null) {
-            Card(modifier = Modifier.fillMaxWidth()) {
-                Row(
-                    Modifier.padding(12.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(notice!!, modifier = Modifier.weight(1f))
-                    TextButton(onClick = { viewModel.clearNotice() }) { Text("OK") }
-                }
-            }
-        }
+        // Notice / channel-op banners are NOT in this Column: they
+        // appear and disappear while an upload queue runs (queued
+        // notice at pick time, folder create between groups), and in
+        // flow each appearance shoved the whole screen down/up. They
+        // overlay the tab content instead (below), so they never
+        // move anything. The offline banner stays in flow: it can
+        // persist, and overlaying it would cover tab headers.
         TransferCard(viewModel)
         Box(Modifier.weight(1f)) {
             // Preserve each tab's state (scroll, filters, file-manager
@@ -835,6 +823,42 @@ private fun MainScreen(
                             onOpenVault = { tab = 6 },
                         )
                         else -> HomeScreen(viewModel, onGo = { tab = it })
+                    }
+                }
+            }
+            // Overlay banners (see note above TransferCard): drawn
+            // over the tab content, zero layout shift when they come
+            // or go mid-upload. Notice stays until OK is tapped.
+            if (channelOpStatus != null || notice != null) {
+                Column(
+                    Modifier
+                        .align(Alignment.TopCenter)
+                        .fillMaxWidth()
+                        .padding(horizontal = 8.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    if (channelOpStatus != null) {
+                        Card(modifier = Modifier.fillMaxWidth()) {
+                            Text(
+                                channelOpStatus!!,
+                                modifier = Modifier.padding(12.dp),
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                        }
+                    }
+                    if (notice != null) {
+                        Card(modifier = Modifier.fillMaxWidth()) {
+                            Row(
+                                Modifier.padding(12.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(notice!!, modifier = Modifier.weight(1f))
+                                TextButton(onClick = { viewModel.clearNotice() }) {
+                                    Text("OK")
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -1477,6 +1501,31 @@ private fun TransferCard(viewModel: AppViewModel) {
             viewModel.dismissTransfer()
         }
     }
+    // FIXED HEIGHT in every phase. This card sits above the tab
+    // content, so any height change moves the whole screen. With a
+    // queue of small files the phase cycles Uploading -> Sent ->
+    // Uploading per file, and the old card changed height each time
+    // (button row present/absent, Close button appearing in the
+    // title row, message wrapping to a different line count), so
+    // the screen jumped constantly and text ghosted/overlapped.
+    // Now every slot is always composed at the same size:
+    //  - title row always includes the Close button slot (invisible
+    //    and disabled until a terminal phase),
+    //  - bytes/speed is always exactly one line,
+    //  - message always reserves exactly two lines (tap a long
+    //    message to expand it in full; that shift is user-initiated
+    //    and only matters for reading a failure reason),
+    //  - the button row always has two equal slots (invisible
+    //    placeholders where a phase has no button), so it is the
+    //    same height at any font scale and never clips on narrow
+    //    screens.
+    // The card appearing (first file) and disappearing (dismiss /
+    // auto-dismiss) still shifts content once; nothing shifts while
+    // a queue is running.
+    var messageExpanded by remember(
+        transfer.fileName, transfer.phase,
+    ) { mutableStateOf(false) }
+    val messageLong = transfer.message.length > 60
     Card(modifier = Modifier.fillMaxWidth()) {
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Row(
@@ -1490,10 +1539,16 @@ private fun TransferCard(viewModel: AppViewModel) {
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
                 )
-                if (transfer.isTerminal) {
-                    TextButton(onClick = { viewModel.dismissTransfer() }) {
-                        Text("✕ Close")
-                    }
+                TextButton(
+                    onClick = { viewModel.dismissTransfer() },
+                    enabled = transfer.isTerminal,
+                    modifier = if (transfer.isTerminal) {
+                        Modifier
+                    } else {
+                        Modifier.alpha(0f).clearAndSetSemantics { }
+                    },
+                ) {
+                    Text("✕ Close", maxLines = 1)
                 }
             }
             LinearProgressIndicator(
@@ -1503,43 +1558,39 @@ private fun TransferCard(viewModel: AppViewModel) {
             Text(
                 "${formatBytes(transfer.doneBytes)} / ${formatBytes(transfer.totalBytes)}" +
                     "  •  ${formatSpeed(transfer.speedBps)}",
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
             )
-            if (transfer.message.isNotBlank()) Text(transfer.message)
+            Text(
+                transfer.message.ifBlank { " " },
+                style = MaterialTheme.typography.bodyMedium,
+                minLines = 2,
+                maxLines = if (messageExpanded) Int.MAX_VALUE else 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = if (messageLong) {
+                    Modifier.clickable { messageExpanded = !messageExpanded }
+                } else {
+                    Modifier
+                },
+            )
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                // Slot 1: Pause / Resume / Retry, or an invisible
+                // placeholder of identical size.
                 when (transfer.phase) {
-                    TransferPhase.Uploading -> {
-                        OutlinedButton(
-                            onClick = {
-                                if (backupRunning) {
-                                    viewModel.pauseBackup()
-                                } else {
-                                    viewModel.repository.pauseUpload()
-                                }
-                            },
-                        ) { Text("Pause") }
-                        OutlinedButton(
-                            onClick = {
-                                if (backupRunning) {
-                                    viewModel.cancelBackup()
-                                } else {
-                                    viewModel.repository.cancelUpload()
-                                }
-                            },
-                        ) { Text("Cancel") }
-                    }
-                    TransferPhase.RateLimited -> {
-                        OutlinedButton(
-                            onClick = {
-                                if (backupRunning) {
-                                    viewModel.cancelBackup()
-                                } else {
-                                    viewModel.repository.cancelUpload()
-                                }
-                            },
-                        ) { Text("Cancel") }
-                    }
+                    TransferPhase.Uploading -> OutlinedButton(
+                        onClick = {
+                            if (backupRunning) {
+                                viewModel.pauseBackup()
+                            } else {
+                                viewModel.repository.pauseUpload()
+                            }
+                        },
+                        modifier = Modifier.weight(1f),
+                    ) { Text("Pause", maxLines = 1, overflow = TextOverflow.Ellipsis) }
                     TransferPhase.Paused, TransferPhase.Failed -> {
-                        if (transfer.phase == TransferPhase.Paused || transfer.retryableUpload) {
+                        if (transfer.phase == TransferPhase.Paused ||
+                            transfer.retryableUpload
+                        ) {
                             Button(
                                 onClick = {
                                     if (backupRunning) {
@@ -1548,6 +1599,7 @@ private fun TransferCard(viewModel: AppViewModel) {
                                         viewModel.repository.resumeUpload()
                                     }
                                 },
+                                modifier = Modifier.weight(1f),
                             ) {
                                 Text(
                                     if (transfer.phase == TransferPhase.Paused) {
@@ -1555,24 +1607,51 @@ private fun TransferCard(viewModel: AppViewModel) {
                                     } else {
                                         "Retry upload"
                                     },
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
                                 )
                             }
+                        } else {
+                            TransferPlaceholderButton(Modifier.weight(1f))
                         }
-                        OutlinedButton(
-                            onClick = {
-                                if (backupRunning) {
-                                    viewModel.cancelBackup()
-                                } else {
-                                    viewModel.repository.cancelUpload()
-                                }
-                            },
-                        ) { Text("Cancel") }
                     }
-                    else -> Unit
+                    else -> TransferPlaceholderButton(Modifier.weight(1f))
+                }
+                // Slot 2: Cancel while the transfer can be cancelled,
+                // otherwise an invisible placeholder.
+                when (transfer.phase) {
+                    TransferPhase.Uploading, TransferPhase.RateLimited,
+                    TransferPhase.Paused, TransferPhase.Failed,
+                    -> OutlinedButton(
+                        onClick = {
+                            if (backupRunning) {
+                                viewModel.cancelBackup()
+                            } else {
+                                viewModel.repository.cancelUpload()
+                            }
+                        },
+                        modifier = Modifier.weight(1f),
+                    ) { Text("Cancel", maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                    else -> TransferPlaceholderButton(Modifier.weight(1f))
                 }
             }
         }
     }
+}
+
+/**
+ * Invisible, disabled button occupying exactly one transfer-card
+ * button slot, so phases without that button keep the card the
+ * same height. Removed from semantics so screen readers and focus
+ * never land on it.
+ */
+@Composable
+private fun TransferPlaceholderButton(modifier: Modifier = Modifier) {
+    OutlinedButton(
+        onClick = {},
+        enabled = false,
+        modifier = modifier.alpha(0f).clearAndSetSemantics { },
+    ) { Text("Pause", maxLines = 1, overflow = TextOverflow.Ellipsis) }
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -1614,6 +1693,15 @@ private fun GalleryScreen(viewModel: AppViewModel) {
     var pendingMediaItems by remember {
         mutableStateOf<List<ScannedMedia>>(emptyList())
     }
+    // Files ticked in the in-app sheet before switching to the
+    // phone picker: they upload together with the phone-picked
+    // files (and any marked media) in one routed batch.
+    var pendingLocalFiles by remember {
+        mutableStateOf<List<File>>(emptyList())
+    }
+    // Shown inside the upload sheet (a global notice would hide
+    // behind the dialog window).
+    var phonePickerNotice by remember { mutableStateOf<String?>(null) }
     var downloadingSelection by remember { mutableStateOf(false) }
 
     fun fileKey(file: FileEntity) = "${file.chatId}:${file.messageId}"
@@ -1626,22 +1714,30 @@ private fun GalleryScreen(viewModel: AppViewModel) {
         OpenAnyDocuments(),
     ) { uris ->
         if (uris.isNotEmpty()) {
+            showDocumentPicker = false
             showMediaPicker = false
             viewModel.onMixedPickedForUpload(
                 media = pendingMediaItems,
+                localFiles = pendingLocalFiles,
                 systemUris = uris,
             )
             pendingMediaItems = emptyList()
+            pendingLocalFiles = emptyList()
+            phonePickerNotice = null
         } else if (uris.isEmpty() &&
             System.currentTimeMillis() - documentPickerLaunchedAt < 1_500
         ) {
             // HyperOS DocumentsUI can close instantly without ever
-            // showing (0.4.3 Vault test) — say so, never fail silently.
-            viewModel.showNotice(
-                "The system picker closed without opening. " +
-                    "Your marked photos/videos are still here — " +
-                    "tap Files to browse inside TeleVault instead.",
-            )
+            // showing (0.4.3 Vault test) — say so, never fail
+            // silently. The in-app sheet stayed open underneath,
+            // so the ticked selection is still there to use.
+            // (A slower empty return is the user cancelling: the
+            // sheet is simply still there, nothing to say.)
+            phonePickerNotice =
+                "The phone picker closed without opening. " +
+                    "Nothing was uploaded — your selection in " +
+                    "this sheet is still here; tick files here " +
+                    "and tap Upload instead."
         }
     }
     val folderPicker = rememberLauncherForActivityResult(
@@ -2014,11 +2110,14 @@ private fun GalleryScreen(viewModel: AppViewModel) {
             },
             confirmLabel = "Upload",
             sourceRouting = true,
+            externalNotice = phonePickerNotice,
             onDismiss = {
                 // Back to the media picker underneath (marked
                 // photos/videos still selected), or to Cloud.
                 showDocumentPicker = false
                 pendingMediaItems = emptyList()
+                pendingLocalFiles = emptyList()
+                phonePickerNotice = null
             },
             onPicked = { files ->
                 showDocumentPicker = false
@@ -2028,9 +2127,16 @@ private fun GalleryScreen(viewModel: AppViewModel) {
                     localFiles = files,
                 )
                 pendingMediaItems = emptyList()
+                pendingLocalFiles = emptyList()
+                phonePickerNotice = null
             },
-            onUseSystemPicker = {
-                showDocumentPicker = false
+            onUseSystemPicker = { tickedFiles ->
+                // Keep this sheet open underneath the phone
+                // picker: cancelling there returns here with the
+                // ticked selection intact. Ticked files upload
+                // together with the phone-picked ones.
+                pendingLocalFiles = tickedFiles
+                phonePickerNotice = null
                 documentPickerLaunchedAt =
                     System.currentTimeMillis()
                 runCatching {
@@ -2042,10 +2148,11 @@ private fun GalleryScreen(viewModel: AppViewModel) {
                             "${e.javaClass.simpleName}: " +
                             "${e.message}",
                     )
-                    viewModel.showNotice(
-                        "The file picker could not open. " +
-                            "Nothing was uploaded — try again.",
-                    )
+                    phonePickerNotice =
+                        "The phone picker could not open. " +
+                            "Nothing was uploaded — your " +
+                            "selection in this sheet is still " +
+                            "here; tick files here instead."
                 }
             },
         )

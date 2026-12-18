@@ -14,6 +14,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -25,7 +26,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -50,6 +50,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
 import androidx.core.content.ContextCompat
 import app.televault.core.Diagnostics
 import app.televault.core.formatBytes
@@ -71,7 +72,12 @@ import kotlinx.coroutines.withContext
  * has All files access for its Files tab, so picking documents inside
  * the app always opens, works the same in the Vault and the Gallery,
  * and never backgrounds the app (so the Vault cannot lock mid-pick).
- * The system picker stays available as a fallback button.
+ * The phone's built-in picker stays available as a clearly
+ * visible button at the bottom of the sheet, next to
+ * Cancel/confirm. The sheet stays open underneath while it
+ * runs, so cancelling it returns here with ticked files
+ * intact, and ticked files upload together with whatever
+ * the phone picker returns.
  *
  * Selection is kept across folders, so files from several folders can
  * be picked in one go. Cancel returns to the exact screen that opened
@@ -83,7 +89,8 @@ fun InAppFilePickerDialog(
     confirmLabel: String,
     onDismiss: () -> Unit,
     onPicked: (List<File>) -> Unit,
-    onUseSystemPicker: () -> Unit,
+    /** Ticked in-app files, so they can upload with the phone pick. */
+    onUseSystemPicker: (List<File>) -> Unit,
     /** Called before leaving for system Settings (Vault grace). */
     onLeaveForSettings: () -> Unit = {},
     /**
@@ -92,6 +99,12 @@ fun InAppFilePickerDialog(
      * destinations of the current selection.
      */
     sourceRouting: Boolean = false,
+    /**
+     * Message shown inside the sheet above the phone-picker
+     * button (e.g. the phone picker closed without opening).
+     * A global notice would hide behind this dialog window.
+     */
+    externalNotice: String? = null,
 ) {
     val context = LocalContext.current
     val root = remember {
@@ -169,11 +182,32 @@ fun InAppFilePickerDialog(
     val selectedCount = selectedPaths.size
     val selectedBytes = selectedSizes.values.sum()
 
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text(title) },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+    // Custom dialog (not AlertDialog) so the bottom action area —
+    // "Use phone picker" plus Cancel/confirm — is always visible.
+    // In an AlertDialog the phone-picker button sat inside the
+    // scrolling text area below the file list and was off-screen
+    // on the owner's phone (0.5.0 screenshot): effectively hidden.
+    Dialog(onDismissRequest = onDismiss) {
+        Card(
+            shape = RoundedCornerShape(28.dp),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Column(
+                modifier = Modifier
+                    .heightIn(max = 680.dp)
+                    .padding(24.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Text(
+                    title,
+                    style = MaterialTheme.typography.headlineSmall,
+                )
+                Column(
+                    modifier = Modifier
+                        .weight(1f, fill = false)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
                 if (sourceRouting) {
                     Text(
                         "Each file goes to a TeleVault folder named " +
@@ -190,7 +224,7 @@ fun InAppFilePickerDialog(
                     Text(
                         "To browse documents inside TeleVault, allow " +
                             "\"All files access\" for TeleVault. Or use " +
-                            "the system picker below.",
+                            "the phone picker below.",
                     )
                     OutlinedButton(
                         modifier = Modifier.fillMaxWidth(),
@@ -331,30 +365,54 @@ fun InAppFilePickerDialog(
                         style = MaterialTheme.typography.bodySmall,
                     )
                 }
+                }
+                // Always visible at the bottom, next to
+                // Cancel/confirm. The caller keeps this sheet open
+                // underneath the system picker: cancelling there
+                // returns here with the ticked selection intact,
+                // and ticked files are passed along so they upload
+                // together with the phone-picked files.
+                if (externalNotice != null) {
+                    Text(
+                        externalNotice,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
                 OutlinedButton(
                     modifier = Modifier.fillMaxWidth(),
-                    onClick = onUseSystemPicker,
-                ) { Text("Use system picker instead") }
+                    onClick = {
+                        onUseSystemPicker(
+                            selectedPaths.map { File(it) }
+                                .filter { it.isFile },
+                        )
+                    },
+                ) { Text("Use phone picker") }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(
+                        8.dp, Alignment.End,
+                    ),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    TextButton(onClick = onDismiss) { Text("Cancel") }
+                    Button(
+                        enabled = selectedCount > 0,
+                        onClick = {
+                            val files = selectedPaths.map { File(it) }
+                                .filter { it.isFile }
+                            Diagnostics.log(
+                                "picker",
+                                "in-app picker confirmed " +
+                                    "${files.size} file(s)",
+                            )
+                            onPicked(files)
+                        },
+                    ) { Text("$confirmLabel ($selectedCount)") }
+                }
             }
-        },
-        confirmButton = {
-            Button(
-                enabled = selectedCount > 0,
-                onClick = {
-                    val files = selectedPaths.map { File(it) }
-                        .filter { it.isFile }
-                    Diagnostics.log(
-                        "picker",
-                        "in-app picker confirmed ${files.size} file(s)",
-                    )
-                    onPicked(files)
-                },
-            ) { Text("$confirmLabel ($selectedCount)") }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) { Text("Cancel") }
-        },
-    )
+        }
+    }
 }
 
 @Composable

@@ -707,6 +707,14 @@ private fun VaultContent(
     var showMediaPicker by remember { mutableStateOf(false) }
     var showDocumentPicker by remember { mutableStateOf(false) }
     var documentPickerLaunchedAt by remember { mutableStateOf(0L) }
+    // Files ticked in the in-app sheet before switching to the
+    // phone picker; they import together with the phone pick.
+    // The sheet stays open underneath, so cancelling the phone
+    // picker returns with the ticked selection intact.
+    var pendingVaultLocalFiles by remember {
+        mutableStateOf<List<java.io.File>>(emptyList())
+    }
+    var phonePickerNotice by remember { mutableStateOf<String?>(null) }
     var albumFilter by remember { mutableStateOf<String?>(null) }
     var albumName by remember { mutableStateOf("") }
     var showAlbumField by remember { mutableStateOf(false) }
@@ -731,16 +739,43 @@ private fun VaultContent(
             System.currentTimeMillis() - documentPickerLaunchedAt < 1_500
         ) {
             // HyperOS DocumentsUI can close instantly without ever
-            // showing (0.4.3 test) — that is not a user cancel, say so
-            // instead of failing silently.
-            viewModel.showNotice(
-                "The system picker closed without opening. " +
-                    "Use \"Add documents\" — it browses inside " +
-                    "TeleVault and always opens.",
-            )
+            // showing (0.4.3 test) — that is not a user cancel, say
+            // so instead of failing silently. The sheet stayed
+            // open underneath with its selection intact; the
+            // message goes inside it (a global notice would hide
+            // behind the dialog). A slower empty return is the
+            // user cancelling: sheet simply still there.
+            phonePickerNotice =
+                "The phone picker closed without opening. " +
+                    "Nothing was moved — your selection in " +
+                    "this sheet is still here; tick files " +
+                    "here instead."
         }
         if (uris.isNotEmpty()) {
+            showDocumentPicker = false
+            phonePickerNotice = null
+            val tickedFiles = pendingVaultLocalFiles
+            pendingVaultLocalFiles = emptyList()
             if (vault.isUnlocked) {
+                // Ticked in-app files import too (batches are
+                // serialized inside VaultManager).
+                if (tickedFiles.isNotEmpty()) {
+                    runCatching {
+                        vault.importLocalFiles(
+                            tickedFiles, albumName.trim(),
+                        )
+                    }.onFailure { e ->
+                        Diagnostics.log(
+                            "vault",
+                            "document import failed to start: " +
+                                "${e.javaClass.simpleName}: ${e.message}",
+                        )
+                        viewModel.showNotice(
+                            "The Vault import could not start. " +
+                                "Nothing was moved; try again.",
+                        )
+                    }
+                }
                 runCatching { vault.importUris(uris, albumName.trim()) }
                     .onFailure { e ->
                         Diagnostics.log(
@@ -798,11 +833,11 @@ private fun VaultContent(
                     "document picker launch failed: " +
                         "${e.javaClass.simpleName}: ${e.message}",
                 )
-                viewModel.showNotice(
-                    "The file picker could not open. Nothing " +
-                        "was moved — try again, or use " +
-                        "\"Add photos/videos\".",
-                )
+                phonePickerNotice =
+                    "The phone picker could not open. Nothing " +
+                        "was moved — your selection in this " +
+                        "sheet is still here; tick files " +
+                        "here instead."
             }
     }
 
@@ -1198,9 +1233,17 @@ private fun VaultContent(
         InAppFilePickerDialog(
             title = "Add documents to Vault",
             confirmLabel = "Move into Vault",
-            onDismiss = { vault.touch(); showDocumentPicker = false },
+            externalNotice = phonePickerNotice,
+            onDismiss = {
+                vault.touch()
+                showDocumentPicker = false
+                pendingVaultLocalFiles = emptyList()
+                phonePickerNotice = null
+            },
             onPicked = { files ->
                 showDocumentPicker = false
+                pendingVaultLocalFiles = emptyList()
+                phonePickerNotice = null
                 vault.touch()
                 if (files.isNotEmpty()) {
                     if (!vault.isUnlocked) {
@@ -1227,8 +1270,11 @@ private fun VaultContent(
                     }
                 }
             },
-            onUseSystemPicker = {
-                showDocumentPicker = false
+            onUseSystemPicker = { tickedFiles ->
+                // Sheet stays open underneath the phone picker:
+                // cancelling returns with the selection intact.
+                pendingVaultLocalFiles = tickedFiles
+                phonePickerNotice = null
                 launchDocumentPicker()
             },
             onLeaveForSettings = { vault.beginExternalFlow() },

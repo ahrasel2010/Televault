@@ -158,6 +158,23 @@ class TransferLogicTest {
     }
 
     @Test
+    fun progressUiThrottle() {
+        val logic = app.televault.core.TransferLogic
+        // First tick of a transfer shows immediately.
+        assertTrue(logic.shouldEmitProgressUi(1_000, 0, force = false))
+        // Inside the 250ms window: dropped.
+        assertTrue(!logic.shouldEmitProgressUi(1_100, 1_000, force = false))
+        assertTrue(!logic.shouldEmitProgressUi(1_249, 1_000, force = false))
+        // Window elapsed: shown again (progress never sticks).
+        assertTrue(logic.shouldEmitProgressUi(1_250, 1_000, force = false))
+        assertTrue(logic.shouldEmitProgressUi(5_000, 1_000, force = false))
+        // Final/ready tick is never dropped, even inside the window.
+        assertTrue(logic.shouldEmitProgressUi(1_010, 1_000, force = true))
+        // Clock moving backwards must not freeze the card.
+        assertTrue(logic.shouldEmitProgressUi(900, 1_000, force = false))
+    }
+
+    @Test
     fun stallDetection() {
         assertTrue(!app.televault.core.TransferLogic.isStalled(1_000, 60_000))
         assertTrue(app.televault.core.TransferLogic.isStalled(1_000, 121_000))

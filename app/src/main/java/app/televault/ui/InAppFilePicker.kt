@@ -9,6 +9,8 @@ import android.os.Build
 import android.os.Environment
 import android.provider.Settings
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
@@ -20,10 +22,13 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
@@ -39,13 +44,18 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import app.televault.core.Diagnostics
 import app.televault.core.formatBytes
+import app.televault.core.mediaKindOf
+import app.televault.core.sourceFolderNameFromParentPath
+import app.televault.core.uploadFolderNameFor
 import java.io.File
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -76,6 +86,12 @@ fun InAppFilePickerDialog(
     onUseSystemPicker: () -> Unit,
     /** Called before leaving for system Settings (Vault grace). */
     onLeaveForSettings: () -> Unit = {},
+    /**
+     * Cloud Upload routing: explain that each file lands in the
+     * TeleVault folder named after its phone folder, and show the
+     * destinations of the current selection.
+     */
+    sourceRouting: Boolean = false,
 ) {
     val context = LocalContext.current
     val root = remember {
@@ -158,6 +174,18 @@ fun InAppFilePickerDialog(
         title = { Text(title) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (sourceRouting) {
+                    Text(
+                        "Each file goes to a TeleVault folder named " +
+                            "after the phone folder it is in — photos " +
+                            "and videos get (Photos)/(Videos), other " +
+                            "files keep the folder name. Tick files " +
+                            "from several folders and each goes to " +
+                            "its own.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
                 if (!hasAccess) {
                     Text(
                         "To browse documents inside TeleVault, allow " +
@@ -246,6 +274,8 @@ fun InAppFilePickerDialog(
                             )
                             else -> LazyColumn(
                                 modifier = Modifier.fillMaxWidth(),
+                                verticalArrangement =
+                                    Arrangement.spacedBy(8.dp),
                             ) {
                                 items(visible, key = { it.absolutePath }) { file ->
                                     PickerRow(
@@ -274,11 +304,29 @@ fun InAppFilePickerDialog(
                         }
                     }
                     Text(
-                        if (selectedCount == 0) {
-                            "Tap a folder to open it, tick files to select."
-                        } else {
-                            "$selectedCount file(s) selected • " +
-                                formatBytes(selectedBytes)
+                        when {
+                            selectedCount == 0 ->
+                                "Tap a folder to open it, tick files " +
+                                    "to select."
+                            sourceRouting -> {
+                                val byFolder = selectedPaths.groupBy {
+                                    val file = File(it)
+                                    uploadFolderNameFor(
+                                        sourceFolderNameFromParentPath(
+                                            file.parentFile?.absolutePath,
+                                        ),
+                                        mediaKindOf("", file.name),
+                                    )
+                                }
+                                "$selectedCount file(s) selected • " +
+                                    formatBytes(selectedBytes) + " → " +
+                                    byFolder.entries.joinToString(", ") {
+                                        "${it.key} (${it.value.size})"
+                                    }
+                            }
+                            else ->
+                                "$selectedCount file(s) selected • " +
+                                    formatBytes(selectedBytes)
                         },
                         style = MaterialTheme.typography.bodySmall,
                     )
@@ -311,38 +359,102 @@ fun InAppFilePickerDialog(
 
 @Composable
 private fun PickerRow(file: File, checked: Boolean, onClick: () -> Unit) {
-    Row(
-        verticalAlignment = Alignment.CenterVertically,
+    // Same rounded-card style as the Files screen.
+    val contentColor = if (checked) {
+        MaterialTheme.colorScheme.onPrimaryContainer
+    } else {
+        MaterialTheme.colorScheme.onSurface
+    }
+    val metaColor = if (checked) {
+        MaterialTheme.colorScheme.onPrimaryContainer
+    } else {
+        MaterialTheme.colorScheme.onSurfaceVariant
+    }
+    Card(
+        shape = RoundedCornerShape(18.dp),
+        colors = CardDefaults.cardColors(
+            containerColor = if (checked) {
+                MaterialTheme.colorScheme.primaryContainer
+            } else {
+                MaterialTheme.colorScheme.surface
+            },
+            contentColor = contentColor,
+        ),
+        border = BorderStroke(
+            1.dp,
+            if (checked) {
+                MaterialTheme.colorScheme.primary
+            } else {
+                MaterialTheme.colorScheme.outlineVariant
+            },
+        ),
+        elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(onClick = onClick)
-            .padding(vertical = 6.dp),
+            .clickable(onClick = onClick),
     ) {
-        if (file.isDirectory) {
-            Text(
-                "Folder",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.padding(horizontal = 8.dp),
-            )
-        } else {
-            Checkbox(checked = checked, onCheckedChange = { onClick() })
-        }
-        Column(modifier = Modifier.weight(1f)) {
-            Text(
-                file.name,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            if (!file.isDirectory) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+        ) {
+            if (file.isDirectory) {
+                Box(
+                    modifier = Modifier
+                        .size(width = 48.dp, height = 40.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(
+                            MaterialTheme.colorScheme.primaryContainer,
+                        ),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        "DIR",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme
+                            .onPrimaryContainer,
+                    )
+                }
+            } else {
+                Checkbox(checked = checked, onCheckedChange = { onClick() })
+            }
+            Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    formatBytes(file.length()),
+                    file.name,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    style = MaterialTheme.typography.titleSmall,
+                    color = contentColor,
+                )
+                Text(
+                    buildString {
+                        if (file.isDirectory) {
+                            append("Folder")
+                        } else {
+                            append(formatBytes(file.length()))
+                        }
+                        val modified = file.lastModified()
+                        if (modified > 0) {
+                            append(" • ")
+                            append(
+                                java.text.SimpleDateFormat(
+                                    "yyyy-MM-dd",
+                                    java.util.Locale.US,
+                                ).format(java.util.Date(modified)),
+                            )
+                        }
+                    },
                     style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    color = metaColor,
+                    maxLines = 1,
                 )
             }
+            if (file.isDirectory) {
+                Text("›", color = metaColor)
+            }
         }
-        if (file.isDirectory) Text("›")
     }
 }
 

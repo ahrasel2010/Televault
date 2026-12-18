@@ -11,6 +11,7 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.border
@@ -45,7 +46,9 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -102,6 +105,7 @@ import androidx.compose.ui.unit.sp
 import androidx.core.content.FileProvider
 import app.televault.backup.BackupPermissions
 import app.televault.backup.MediaAccess
+import app.televault.backup.ScannedMedia
 import app.televault.core.Diagnostics
 import app.televault.core.documentPickerMimeTypes
 import app.televault.core.GalleryLogic
@@ -813,7 +817,7 @@ private fun MainScreen(
             // only from the Home avatar), reached from Home so
             // no feature is lost.
             // Vault state is never retained.
-            BackHandler(enabled = tab in 2..5 || tab == 7) { tab = 0 }
+            BackHandler(enabled = tab in 2..5 || tab == 7 || tab == 8) { tab = 0 }
             if (tab == 6) {
                 VaultScreen(viewModel, onExit = { tab = 0 })
             } else {
@@ -822,7 +826,8 @@ private fun MainScreen(
                         0 -> HomeScreen(viewModel, onGo = { tab = it })
                         1 -> FilesTab(viewModel, onExit = { tab = 0 })
                         2 -> GalleryScreen(viewModel)
-                        3 -> SearchScreen(viewModel)
+                        3 -> SearchScreen(viewModel, onOpenPeople = { tab = 8 })
+                        8 -> PeopleScreen(viewModel, onBack = { tab = 0 })
                         5 -> FoldersScreen(viewModel)
                         7 -> SettingsScreen(
                             viewModel, themeChoice, onThemeChange,
@@ -1012,8 +1017,7 @@ private fun AccountAvatar(
 /**
  * Home (reference layout): greeting, search bar, black cloud
  * hero card, Private Vault row, Library grouped card and phone
- * storage. Every row goes to a real existing screen; People is
- * honestly marked coming soon (Phase 5).
+ * storage. Every row goes to a real existing screen.
  */
 @Composable
 private fun HomeScreen(viewModel: AppViewModel, onGo: (Int) -> Unit) {
@@ -1210,8 +1214,8 @@ private fun HomeScreen(viewModel: AppViewModel, onGo: (Int) -> Unit) {
                 )
                 ClassyRow(
                     Icons.Filled.Person, "People",
-                    "Grouped by face · Coming soon",
-                )
+                    "Grouped by face on this phone",
+                ) { onGo(8) }
                 androidx.compose.material3.HorizontalDivider(
                     Modifier.padding(start = 84.dp, end = 18.dp),
                 )
@@ -1308,7 +1312,7 @@ private fun FilesTab(viewModel: AppViewModel, onExit: () -> Unit = {}) {
     if (uploadFiles != null) {
         AlertDialog(
             onDismissRequest = { uploadFiles = null },
-            title = { Text("Upload to which folder?") },
+            title = { Text("Upload files") },
             text = {
                 Column(
                     modifier = Modifier.verticalScroll(rememberScrollState()),
@@ -1318,10 +1322,28 @@ private fun FilesTab(viewModel: AppViewModel, onExit: () -> Unit = {}) {
                         "${uploadFiles!!.size} file(s) selected.",
                         style = MaterialTheme.typography.bodySmall,
                     )
+                    // Same rule as Cloud Upload: each file goes to
+                    // the TeleVault folder named after its phone
+                    // folder (created if missing). Choosing a
+                    // folder by hand, or the Vault, stays below.
+                    Button(
+                        modifier = Modifier.fillMaxWidth(),
+                        onClick = {
+                            viewModel.onLocalFilesPickedForUpload(
+                                uploadFiles!!,
+                            )
+                            uploadFiles = null
+                        },
+                    ) { Text("Upload by source folder (automatic)") }
+                    Text(
+                        "Or choose a folder:",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
                     if (folders.isNullOrEmpty()) {
                         Text(
-                            "No TeleVault folder yet — create one in " +
-                                "Home > Cloud folders, or move into the Vault.",
+                            "No TeleVault folder yet — the automatic " +
+                                "option above makes one from the " +
+                                "phone folder, or move into the Vault.",
                             style = MaterialTheme.typography.bodySmall,
                         )
                     }
@@ -1566,11 +1588,17 @@ private fun GalleryScreen(viewModel: AppViewModel) {
     val folders = foldersState ?: emptyList()
     val files = filesState ?: emptyList()
     val preparing by viewModel.preparing.collectAsState()
-    var kind by remember { mutableStateOf(MediaKind.Photo) }
-    var folderFilter by remember { mutableStateOf<Long?>(null) }
+    // Saveable so returning to Cloud (tab switch / process restart)
+    // restores the same view instead of resetting to Photos/All,
+    // which also used to yank the grid back to the top.
+    var kindName by rememberSaveable {
+        mutableStateOf(MediaKind.Photo.name)
+    }
+    val kind = runCatching { MediaKind.valueOf(kindName) }
+        .getOrDefault(MediaKind.Photo)
+    var folderFilter by rememberSaveable { mutableStateOf<Long?>(null) }
     var selected by remember { mutableStateOf<FileEntity?>(null) }
-    var uploadFolder by remember { mutableStateOf<FolderEntity?>(null) }
-    var chooseFolderForUpload by remember { mutableStateOf(false) }
+    var showNewFolder by remember { mutableStateOf(false) }
     // Long-press marking (multi-select).
     var marked by remember { mutableStateOf<Set<String>>(emptySet()) }
     var showDeleteConfirm by remember { mutableStateOf(false) }
@@ -1581,6 +1609,11 @@ private fun GalleryScreen(viewModel: AppViewModel) {
     var showMediaPicker by remember { mutableStateOf(false) }
     var showDocumentPicker by remember { mutableStateOf(false) }
     var documentPickerLaunchedAt by remember { mutableStateOf(0L) }
+    // Photos/videos marked before switching to Files: they upload
+    // together with the files, in one routed batch.
+    var pendingMediaItems by remember {
+        mutableStateOf<List<ScannedMedia>>(emptyList())
+    }
     var downloadingSelection by remember { mutableStateOf(false) }
 
     fun fileKey(file: FileEntity) = "${file.chatId}:${file.messageId}"
@@ -1592,9 +1625,13 @@ private fun GalleryScreen(viewModel: AppViewModel) {
     val picker = rememberLauncherForActivityResult(
         OpenAnyDocuments(),
     ) { uris ->
-        val folder = uploadFolder
-        if (uris.isNotEmpty() && folder != null) {
-            viewModel.onFilesPicked(uris, folder.chatId)
+        if (uris.isNotEmpty()) {
+            showMediaPicker = false
+            viewModel.onMixedPickedForUpload(
+                media = pendingMediaItems,
+                systemUris = uris,
+            )
+            pendingMediaItems = emptyList()
         } else if (uris.isEmpty() &&
             System.currentTimeMillis() - documentPickerLaunchedAt < 1_500
         ) {
@@ -1602,8 +1639,8 @@ private fun GalleryScreen(viewModel: AppViewModel) {
             // showing (0.4.3 Vault test) — say so, never fail silently.
             viewModel.showNotice(
                 "The system picker closed without opening. " +
-                    "Use \"Choose files / documents instead\" — " +
-                    "it browses inside TeleVault and always opens.",
+                    "Your marked photos/videos are still here — " +
+                    "tap Files to browse inside TeleVault instead.",
             )
         }
     }
@@ -1620,8 +1657,10 @@ private fun GalleryScreen(viewModel: AppViewModel) {
         showMediaPicker = true
     }
 
-    fun openUploadPicker(folder: FolderEntity) {
-        uploadFolder = folder
+    // Upload opens the picker directly. There is no destination
+    // dialog first: each picked file is routed to the TeleVault
+    // folder named after its phone folder (created if missing).
+    fun openUploadPicker() {
         if (BackupPermissions.mediaAccess(context) == MediaAccess.None) {
             runCatching {
                 mediaPermission.launch(
@@ -1656,8 +1695,26 @@ private fun GalleryScreen(viewModel: AppViewModel) {
         }
     }
     val galleryGridState = rememberLazyGridState()
+    // First-composition guard: only a real kind/folder change made
+    // on this screen scrolls to the top. Coming back to Cloud must
+    // keep the restored scroll position, not reset it.
+    var galleryFirstComposition by remember { mutableStateOf(true) }
     LaunchedEffect(kind, folderFilter) {
-        galleryGridState.scrollToItem(0)
+        if (galleryFirstComposition) {
+            galleryFirstComposition = false
+        } else {
+            galleryGridState.scrollToItem(0)
+        }
+    }
+    // A saved folder filter whose folder was deleted must not
+    // strand Cloud on an empty grid with no chip selected.
+    LaunchedEffect(foldersState, folderFilter) {
+        if (foldersState != null && folderFilter != null &&
+            folders.none { it.chatId == folderFilter }
+        ) {
+            folderFilter = null
+            marked = emptySet()
+        }
     }
     val grouped = remember(visible) {
         visible.groupBy {
@@ -1724,27 +1781,21 @@ private fun GalleryScreen(viewModel: AppViewModel) {
                 .forEach { (k, label) ->
                     FilterChip(
                         selected = kind == k,
-                        onClick = { kind = k; marked = emptySet() },
+                        onClick = { kindName = k.name; marked = emptySet() },
                         label = { Text(label) },
                     )
                 }
             Button(
-                onClick = {
-                    val target = folders.firstOrNull { it.chatId == folderFilter }
-                    if (target != null) {
-                        openUploadPicker(target)
-                    } else if (folders.size == 1) {
-                        openUploadPicker(folders.first())
-                    } else {
-                        chooseFolderForUpload = true
-                    }
-                },
-                enabled = folders.isNotEmpty() && !preparing,
+                onClick = { openUploadPicker() },
+                enabled = !preparing,
             ) { Text(if (preparing) "Preparing…" else "Upload") }
             OutlinedButton(
                 onClick = { showFolderBrowser = true },
                 enabled = !preparing,
             ) { Text("Upload folder") }
+            OutlinedButton(
+                onClick = { showNewFolder = true },
+            ) { Text("New folder") }
         }
 
         if (markedFiles.isNotEmpty()) {
@@ -1849,7 +1900,10 @@ private fun GalleryScreen(viewModel: AppViewModel) {
             Text(
                 when {
                     indexLoading -> "Loading your files…"
-                    folders.isEmpty() -> "Setting up your folders…"
+                    folders.isEmpty() ->
+                        "No folders yet. Tap Upload — folders are " +
+                            "made from your phone folders — or tap " +
+                            "New folder to make one by name."
                     kind == MediaKind.Photo -> "No photos yet. Tap Upload to add some."
                     kind == MediaKind.Video -> "No videos yet. Tap Upload to add some."
                     else -> "No files yet. Tap Upload to add some."
@@ -1859,8 +1913,8 @@ private fun GalleryScreen(viewModel: AppViewModel) {
             LazyVerticalGrid(
                 columns = GridCells.Fixed(3),
                 state = galleryGridState,
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
                 // weight(1f), not fillMaxSize: the grid takes the
                 // remaining space instead of squeezing the cards
                 // and filter rows above it.
@@ -1896,92 +1950,105 @@ private fun GalleryScreen(viewModel: AppViewModel) {
         }
     }
 
-    if (chooseFolderForUpload) {
-        AlertDialog(
-            onDismissRequest = { chooseFolderForUpload = false },
-            title = { Text("Upload to folder") },
-            text = {
-                Column(
-                    modifier = Modifier
-                        .heightIn(max = 420.dp)
-                        .verticalScroll(rememberScrollState()),
-                ) {
-                    folders.forEach { folder ->
-                        TextButton(onClick = {
-                            chooseFolderForUpload = false
-                            openUploadPicker(folder)
-                        }) { Text(folder.name) }
+    if (showNewFolder) {
+        NameDialog(
+            title = "New folder",
+            initial = "",
+            confirmLabel = "Create",
+            validate = { name ->
+                if (folders.any {
+                        it.name.equals(name.trim(), ignoreCase = true)
                     }
+                ) {
+                    "A folder with that name already exists."
+                } else {
+                    null
                 }
             },
-            confirmButton = {},
-            dismissButton = {
-                TextButton(onClick = { chooseFolderForUpload = false }) { Text("Cancel") }
+            onDismiss = { showNewFolder = false },
+            onConfirm = { name ->
+                showNewFolder = false
+                viewModel.repository.createFolder(name)
+                viewModel.showNotice(
+                    "Creating folder '${name.trim()}'…",
+                )
             },
         )
     }
 
     if (showMediaPicker) {
-        val destination = uploadFolder
-        if (destination != null) {
-            MediaPickerDialog(
-                viewModel = viewModel,
-                destinationFolderName = destination.name,
-                onDismiss = { showMediaPicker = false },
-                onUpload = { uris ->
-                    showMediaPicker = false
-                    if (uris.isNotEmpty()) {
-                        viewModel.onFilesPicked(uris, destination.chatId)
-                    }
-                },
-                onChooseFiles = {
-                    // In-app browser first: the system picker
-                    // silently never opened on HyperOS (0.4.3).
-                    showMediaPicker = false
-                    showDocumentPicker = true
-                },
-            )
-        }
+        MediaPickerDialog(
+            viewModel = viewModel,
+            destinationFolderName = "",
+            sourceRouting = true,
+            onDismiss = {
+                showMediaPicker = false
+                pendingMediaItems = emptyList()
+            },
+            onUploadMedia = { items ->
+                showMediaPicker = false
+                pendingMediaItems = emptyList()
+                if (items.isNotEmpty()) {
+                    viewModel.onMediaPickedForUpload(items)
+                }
+            },
+            onChooseFiles = { markedItems ->
+                // In-app browser first: the system picker
+                // silently never opened on HyperOS (0.4.3).
+                // The media picker stays open underneath, so
+                // cancelling Files returns to it with the marked
+                // photos/videos intact.
+                pendingMediaItems = markedItems
+                showDocumentPicker = true
+            },
+        )
     }
 
     if (showDocumentPicker) {
-        val destination = uploadFolder
-        if (destination != null) {
-            InAppFilePickerDialog(
-                title = "Upload documents to \"${destination.name}\"",
-                confirmLabel = "Upload",
-                onDismiss = { showDocumentPicker = false },
-                onPicked = { files ->
-                    showDocumentPicker = false
-                    if (files.isNotEmpty()) {
-                        viewModel.onLocalFilesPicked(
-                            files, destination.chatId,
-                        )
-                    }
-                },
-                onUseSystemPicker = {
-                    showDocumentPicker = false
-                    documentPickerLaunchedAt =
-                        System.currentTimeMillis()
-                    runCatching {
-                        picker.launch(documentPickerMimeTypes())
-                    }.onFailure { e ->
-                        Diagnostics.log(
-                            "gallery",
-                            "document picker launch failed: " +
-                                "${e.javaClass.simpleName}: " +
-                                "${e.message}",
-                        )
-                        viewModel.showNotice(
-                            "The file picker could not open. " +
-                                "Nothing was uploaded — try again.",
-                        )
-                    }
-                },
-            )
-        } else {
-            showDocumentPicker = false
-        }
+        InAppFilePickerDialog(
+            title = if (pendingMediaItems.isEmpty()) {
+                "Upload files"
+            } else {
+                "Upload files (+${pendingMediaItems.size} " +
+                    "marked photo/video)"
+            },
+            confirmLabel = "Upload",
+            sourceRouting = true,
+            onDismiss = {
+                // Back to the media picker underneath (marked
+                // photos/videos still selected), or to Cloud.
+                showDocumentPicker = false
+                pendingMediaItems = emptyList()
+            },
+            onPicked = { files ->
+                showDocumentPicker = false
+                showMediaPicker = false
+                viewModel.onMixedPickedForUpload(
+                    media = pendingMediaItems,
+                    localFiles = files,
+                )
+                pendingMediaItems = emptyList()
+            },
+            onUseSystemPicker = {
+                showDocumentPicker = false
+                documentPickerLaunchedAt =
+                    System.currentTimeMillis()
+                runCatching {
+                    picker.launch(documentPickerMimeTypes())
+                }.onFailure { e ->
+                    Diagnostics.log(
+                        "gallery",
+                        "document picker launch failed: " +
+                            "${e.javaClass.simpleName}: " +
+                            "${e.message}",
+                    )
+                    viewModel.showNotice(
+                        "The file picker could not open. " +
+                            "Nothing was uploaded — try again.",
+                    )
+                }
+            },
+        )
     }
 
     if (showFolderBrowser) {
@@ -2446,18 +2513,16 @@ internal fun GalleryCell(
     Box(
         modifier = Modifier
             .aspectRatio(1f)
-            .clip(RoundedCornerShape(8.dp))
-            .background(MaterialTheme.colorScheme.surfaceVariant)
-            .then(
-                if (marked) {
-                    Modifier.border(
-                        3.dp,
-                        MaterialTheme.colorScheme.primary,
-                        RoundedCornerShape(8.dp),
-                    )
+            .clip(RoundedCornerShape(16.dp))
+            .background(MaterialTheme.colorScheme.surface)
+            .border(
+                width = if (marked) 3.dp else 1.dp,
+                color = if (marked) {
+                    MaterialTheme.colorScheme.primary
                 } else {
-                    Modifier
+                    MaterialTheme.colorScheme.outlineVariant
                 },
+                shape = RoundedCornerShape(16.dp),
             )
             .combinedClickable(onClick = onClick, onLongClick = onLongClick),
     ) {
@@ -2478,6 +2543,7 @@ internal fun GalleryCell(
                 },
                 modifier = Modifier.align(Alignment.Center),
                 style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
         if (kind == MediaKind.Video) {
@@ -2810,7 +2876,7 @@ private fun FoldersScreen(viewModel: AppViewModel) {
 
     Column(
         modifier = Modifier.verticalScroll(rememberScrollState()),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Button(onClick = { showCreate = true }) { Text("New folder") }
@@ -2825,8 +2891,24 @@ private fun FoldersScreen(viewModel: AppViewModel) {
         }
         folders.forEach { folder ->
             val folderFiles = files.filter { it.chatId == folder.chatId }
-            Card(modifier = Modifier.fillMaxWidth()) {
-                Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(24.dp),
+                colors = CardDefaults.cardColors(
+                    containerColor = MaterialTheme.colorScheme.surface,
+                    contentColor = MaterialTheme.colorScheme.onSurface,
+                ),
+                border = BorderStroke(
+                    1.dp, MaterialTheme.colorScheme.outlineVariant,
+                ),
+                elevation = CardDefaults.cardElevation(
+                    defaultElevation = 1.dp,
+                ),
+            ) {
+                Column(
+                    Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
                     val coverBitmap = rememberBitmap(
                         folder.coverThumbPath
                             ?: folderFiles.firstOrNull {
@@ -2841,16 +2923,52 @@ private fun FoldersScreen(viewModel: AppViewModel) {
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .height(120.dp)
-                                .clip(RoundedCornerShape(8.dp)),
+                                .clip(RoundedCornerShape(16.dp)),
                         )
                     }
-                    Text(folder.name, style = MaterialTheme.typography.titleMedium)
-                    Text(
-                        "${folderFiles.size} file(s) • " +
-                            formatBytes(folderFiles.sumOf { it.sizeBytes }) +
-                            (if (folder.offline) " • Offline" else "") +
-                            (if (folder.shared) " • Shared" else ""),
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(width = 52.dp, height = 44.dp)
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(
+                                    MaterialTheme.colorScheme
+                                        .primaryContainer,
+                                ),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                "DIR",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme
+                                    .onPrimaryContainer,
+                            )
+                        }
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                folder.name,
+                                style = MaterialTheme.typography
+                                    .titleMedium,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                "${folderFiles.size} file(s) • " +
+                                    formatBytes(
+                                        folderFiles.sumOf { it.sizeBytes },
+                                    ) +
+                                    (if (folder.offline) " • Offline" else "") +
+                                    (if (folder.shared) " • Shared" else ""),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme
+                                    .onSurfaceVariant,
+                            )
+                        }
+                    }
                     FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalArrangement = Arrangement.spacedBy(4.dp),
@@ -3058,6 +3176,14 @@ private fun SettingsScreen(
         }.getOrNull() ?: ""
     }
 
+    // Hoisted BEFORE the sub-page early return below: when the
+    // scroll state lived inside the main Column, opening a
+    // sub-page disposed it and Back landed at the top of Settings
+    // instead of where the user had scrolled to.
+    val settingsScrollState = rememberSaveable(
+        saver = ScrollState.Saver,
+    ) { ScrollState(0) }
+
     BackHandler(enabled = page != null) { page = null }
 
     if (page != null) {
@@ -3094,12 +3220,7 @@ private fun SettingsScreen(
     }
 
     Column(
-        modifier = Modifier.verticalScroll(
-            rememberSaveable(saver = androidx.compose.foundation
-                .ScrollState.Saver) {
-                androidx.compose.foundation.ScrollState(0)
-            },
-        ),
+        modifier = Modifier.verticalScroll(settingsScrollState),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         if (onBack != null) {
@@ -3446,12 +3567,38 @@ private fun OfflineFilesCard(offlineFiles: List<FileEntity>) {
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             offlineFiles.take(50).forEach { file ->
-                Text(
-                    "• ${file.name} (${formatBytes(file.sizeBytes)})",
-                    style = MaterialTheme.typography.bodyMedium,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(16.dp),
+                    colors = CardDefaults.cardColors(
+                        containerColor = MaterialTheme.colorScheme
+                            .surfaceVariant,
+                        contentColor = MaterialTheme.colorScheme
+                            .onSurfaceVariant,
+                    ),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text(
+                            file.name,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Text(
+                            formatBytes(file.sizeBytes),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme
+                                .onSurfaceVariant,
+                        )
+                    }
+                }
             }
             if (offlineFiles.size > 50) {
                 Text(

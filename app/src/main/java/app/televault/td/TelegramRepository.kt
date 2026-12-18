@@ -2254,7 +2254,7 @@ class TelegramRepository(
                 dao.deleteBackupFolderMapping(accountId, existing.chatId)
                 dao.deleteFolder(accountId, existing.chatId)
             }
-            createFolderInternal(name)
+            createFolderInternalLocked(name)
         }
     }
 
@@ -2624,7 +2624,22 @@ class TelegramRepository(
         }
     }
 
+    /**
+     * Every folder creation goes through [folderCreateMutex] —
+     * ensureFolder (upload routing, Auto Backup), the New-folder
+     * queue and first-login setup alike — so two creators racing
+     * with the same name can never make duplicate channels. The
+     * existence re-check inside the lock then reuses the winner.
+     */
     private suspend fun createFolderInternal(
+        name: String,
+        retryOnFlood: Boolean = true,
+    ): FolderEntity = folderCreateMutex.withLock {
+        createFolderInternalLocked(name, retryOnFlood)
+    }
+
+    /** Caller must hold [folderCreateMutex]. */
+    private suspend fun createFolderInternalLocked(
         name: String,
         retryOnFlood: Boolean = true,
     ): FolderEntity {

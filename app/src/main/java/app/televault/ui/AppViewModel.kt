@@ -2,6 +2,7 @@ package app.televault.ui
 
 import android.app.Application
 import android.net.Uri
+import android.provider.DocumentsContract
 import android.provider.OpenableColumns
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -17,6 +18,12 @@ import app.televault.core.BackupSchedule
 import app.televault.core.Diagnostics
 import app.televault.core.FileMeta
 import app.televault.core.Hashing
+import app.televault.core.MediaKind
+import app.televault.core.mediaKindOf
+import app.televault.core.sourceFolderNameFromDocumentId
+import app.televault.core.sourceFolderNameFromParentPath
+import app.televault.core.uploadFolderGroupKey
+import app.televault.core.uploadFolderNameFor
 import app.televault.data.AccountInfo
 import app.televault.data.AccountScope
 import app.televault.data.AccountStore
@@ -26,9 +33,12 @@ import app.televault.data.BackupSettings
 import app.televault.data.BackupSettingsStore
 import app.televault.data.CredentialResolver
 import app.televault.data.FileEntity
+import app.televault.data.FaceEntity
 import app.televault.data.FolderEntity
+import app.televault.data.PersonEntity
 import app.televault.data.IndexDb
 import app.televault.data.SecretStore
+import app.televault.face.PeopleRepository
 import app.televault.media.Thumbnails
 import app.televault.td.RepositoryProvider
 import app.televault.td.TelegramRepository
@@ -166,6 +176,68 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         .flatMapLatest { db.dao().trashFlowForAccount(it) }
         .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
+    // Phase 5 People: face groups for the current account. Null
+    // until Room first emits (UI shows loading, not "no people").
+    @OptIn(ExperimentalCoroutinesApi::class)
+    val people: StateFlow<List<PersonEntity>?> = _accountStamp
+        .flatMapLatest { db.dao().peopleFlowForAccount(it) }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, null)
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    val faces: StateFlow<List<FaceEntity>?> = _accountStamp
+        .flatMapLatest { db.dao().facesFlowForAccount(it) }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, null)
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    val scannedMediaCount: StateFlow<Int> = _accountStamp
+        .flatMapLatest { db.dao().scannedCountFlowForAccount(it) }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, 0)
+
+    private val peopleRepository = PeopleRepository(db)
+
+    fun renamePerson(personId: String, name: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching<Unit> {
+                peopleRepository.rename(_accountStamp.value, personId, name)
+            }.onFailure { _notice.value = "Rename failed: ${it.message}" }
+        }
+    }
+
+    fun setPersonHidden(personId: String, hidden: Boolean) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching<Unit> {
+                peopleRepository.setHidden(_accountStamp.value, personId, hidden)
+            }.onFailure { _notice.value = "Could not update: ${it.message}" }
+        }
+    }
+
+    fun mergePeople(sourceId: String, targetId: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching<Unit> {
+                peopleRepository.merge(_accountStamp.value, sourceId, targetId)
+            }.onSuccess {
+                _notice.value = "Groups merged."
+            }.onFailure { _notice.value = "Merge failed: ${it.message}" }
+        }
+    }
+
+    fun removeFaceFromPerson(face: FaceEntity) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching<Unit> {
+                peopleRepository.removeFace(_accountStamp.value, face)
+            }.onSuccess {
+                _notice.value = "Photo removed from this group."
+            }.onFailure { _notice.value = "Remove failed: ${it.message}" }
+        }
+    }
+
+    /** Backup rows for Search-by-person-name (mediaKey -> cloud file). */
+    suspend fun backupItemsForSearch(): List<app.televault.data.BackupItemEntity> =
+        withContext(Dispatchers.IO) {
+            runCatching { db.dao().backupItemsForAccount(_accountStamp.value) }
+                .getOrDefault(emptyList())
+        }
+
     init {
         Diagnostics.log("app", "TeleVault Phase 3 started (api source=${_apiSource.value})")
         viewModelScope.launch {
@@ -260,43 +332,393 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         _notice.value = text
     }
 
-    /** Copies picked files into app cache (streaming), hashes, queues upload. */
-    fun onFilesPicked(uris: List<Uri>, folderChatId: Long) {
-        if (_preparing.value || uris.isEmpty()) return
-        if (BackupProgress.state.value.running || repository.isTransferBusy()) {
-            _notice.value =
-                "Another upload is running (Auto Backup or manual). " +
-                    "Wait for it, or pause/cancel it in Settings, then pick files again."
+    // -----------------------------------------------------------------
+    // Source-folder upload routing: Upload opens the picker directly
+    // and each picked file goes to the TeleVault folder named after
+    // the phone folder it came from (created when missing; Photos
+    // and Videos separate, "Download (Photos)" style). Several
+    // source folders in one pick each get their own destination.
+    // -----------------------------------------------------------------
+
+    /** One picked file plus where it must land. */
+    private class RoutedUpload(
+        val folderName: String,
+        /** False when the phone hid the source folder (SAF fallback). */
+        val sourceKnown: Boolean,
+        val prepare: suspend () -> Pair<File, FileMeta>?,
+    )
+
+    /**
+     * Destination folder names Auto Backup already mapped, by
+     * source-folder key. The picker shows these so its destination
+     * preview matches where files will really land (including a
+     * disambiguated "Camera (Photos) (2)" for an SD card).
+     */
+    suspend fun backupFolderNameByKey(): Map<String, String> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                db.dao().backupFoldersForAccount(
+                    repository.accountStamp(),
+                ).associate { it.folderKey to it.folderName }
+            }.getOrDefault(emptyMap())
+        }
+
+    /**
+     * Photos/videos picked in the gallery picker. The destination is
+     * the Auto Backup folder for that phone folder when a mapping
+     * already exists (so an SD-card "Camera" that Auto Backup put in
+     * "Camera (Photos) (2)" still lands there, not in the internal
+     * Camera folder); otherwise the plain source-folder name rule.
+     */
+    private suspend fun routedFromMedia(
+        items: List<app.televault.backup.ScannedMedia>,
+    ): List<RoutedUpload> {
+        if (items.isEmpty()) return emptyList()
+        val mappings = backupFolderNameByKey()
+        return items.map { item ->
+            RoutedUpload(
+                folderName = mappings[item.folderKey]
+                    ?.takeIf { it.isNotBlank() }
+                    ?: uploadFolderNameFor(item.bucketName, item.kind),
+                sourceKnown = item.bucketName.isNotBlank(),
+            ) {
+                withContext(Dispatchers.IO) { prepareFile(item.uri) }
+            }
+        }
+    }
+
+    /**
+     * Files picked by browsing the phone (in-app file picker / file
+     * manager): the parent folder of each file is its source folder.
+     */
+    private fun routedFromLocal(files: List<File>): List<RoutedUpload> =
+        files.map { file ->
+            val source = sourceFolderNameFromParentPath(
+                file.parentFile?.absolutePath,
+            )
+            RoutedUpload(
+                folderName = uploadFolderNameFor(
+                    source,
+                    mediaKindOf("", file.name),
+                ),
+                sourceKnown = source != null,
+            ) {
+                withContext(Dispatchers.IO) {
+                    prepareLocalFile(file, "")
+                }
+            }
+        }
+
+    /**
+     * Files picked through the system (SAF) picker. The source
+     * folder is read from the document id / MediaStore bucket when
+     * the provider reveals it; when it does not, the file goes to
+     * the "Uploaded …" fallback and the notice says so plainly.
+     */
+    private suspend fun routedFromSystem(
+        uris: List<Uri>,
+    ): List<RoutedUpload> = withContext(Dispatchers.IO) {
+        uris.map { uri ->
+            val (source, kind) = safSourceAndKind(uri)
+            RoutedUpload(
+                folderName = uploadFolderNameFor(source, kind),
+                sourceKnown = source != null,
+            ) {
+                withContext(Dispatchers.IO) { prepareFile(uri) }
+            }
+        }
+    }
+
+    fun onMediaPickedForUpload(
+        items: List<app.televault.backup.ScannedMedia>,
+    ) = onMixedPickedForUpload(media = items)
+
+    fun onLocalFilesPickedForUpload(files: List<File>) =
+        onMixedPickedForUpload(localFiles = files)
+
+    fun onSystemFilesPickedForUpload(uris: List<Uri>) =
+        onMixedPickedForUpload(systemUris = uris)
+
+    /**
+     * One Upload pick can mix photos/videos marked in the gallery
+     * picker with files ticked in the file browser (or chosen in
+     * the system picker): everything routes together, grouped by
+     * source folder, in a single batch — never two batches where
+     * the second is refused because the first is uploading.
+     */
+    fun onMixedPickedForUpload(
+        media: List<app.televault.backup.ScannedMedia> = emptyList(),
+        localFiles: List<File> = emptyList(),
+        systemUris: List<Uri> = emptyList(),
+    ) {
+        if (media.isEmpty() && localFiles.isEmpty() &&
+            systemUris.isEmpty()
+        ) {
             return
         }
-        _preparing.value = true
+        if (!beginRoutedUpload()) return
         viewModelScope.launch {
             try {
-                val prepared = withContext(Dispatchers.IO) {
-                    uris.mapNotNull { prepareFile(it) }
-                }
-                if (prepared.isEmpty()) {
-                    Diagnostics.log("upload", "could not read picked files")
-                    _notice.value = "Could not read the picked file(s)."
-                    return@launch
-                }
-                // Dedup by SHA-256 against everything already on Telegram
-                // (manual uploads and Auto Backup share the index), and
-                // within the picked batch itself.
-                // Dedup + temp-file deletes are disk work: keep them
-                // off the main thread (viewModelScope is Main).
-                val (fresh, duplicates) = withContext(Dispatchers.IO) {
-                    dedupForFolder(prepared, folderChatId)
-                }
-                if (duplicates > 0) {
-                    _notice.value =
-                        "$duplicates file(s) skipped: already in this folder (same content)."
-                }
-                if (fresh.isNotEmpty()) repository.enqueueUploads(fresh, folderChatId)
+                uploadRouted(
+                    routedFromMedia(media) +
+                        routedFromLocal(localFiles) +
+                        routedFromSystem(systemUris),
+                )
             } finally {
                 _preparing.value = false
             }
         }
+    }
+
+    /** Shared gate for routed uploads; sets preparing on success. */
+    private fun beginRoutedUpload(): Boolean {
+        if (_preparing.value) {
+            _notice.value =
+                "Another upload is being prepared. Wait for it, " +
+                    "then pick the files again."
+            return false
+        }
+        if (BackupProgress.state.value.running ||
+            repository.isTransferBusy()
+        ) {
+            _notice.value =
+                "Another upload is running (Auto Backup or manual). " +
+                    "Wait for it, or pause/cancel it, then pick again."
+            return false
+        }
+        _preparing.value = true
+        return true
+    }
+
+    /**
+     * Groups by destination folder and uploads group by group, in
+     * pick order. ensureFolder is mutex-guarded in the repository,
+     * and groups run one after another here, so two groups (or a
+     * New-folder tap at the same moment) can never create duplicate
+     * channels with the same name. The account is captured up front
+     * and re-checked before every create/enqueue: a switch mid-pick
+     * stops the rest instead of uploading into the wrong account.
+     */
+    private suspend fun uploadRouted(inputs: List<RoutedUpload>) {
+        val slotAtStart = repository.activeSlot.value
+        val stampAtStart = repository.accountStamp()
+        fun accountUnchanged() =
+            repository.activeSlot.value == slotAtStart &&
+                repository.accountStamp() == stampAtStart
+
+        val groups = LinkedHashMap<String, MutableList<RoutedUpload>>()
+        for (input in inputs) {
+            groups.getOrPut(uploadFolderGroupKey(input.folderName)) {
+                mutableListOf()
+            } += input
+        }
+
+        var queued = 0
+        var duplicates = 0
+        var unreadable = 0
+        var unknownSource = 0
+        val queuedByFolder = ArrayList<Pair<String, Int>>()
+        val failedFolders = ArrayList<String>()
+        var stoppedForAccountSwitch = false
+
+        for ((_, group) in groups) {
+            val folderName = group.first().folderName
+            if (!accountUnchanged()) {
+                stoppedForAccountSwitch = true
+                break
+            }
+            val folder = runCatching {
+                repository.ensureFolder(folderName)
+            }.getOrElse { e ->
+                Diagnostics.log(
+                    "upload",
+                    "ensureFolder '$folderName' failed: ${e.message}",
+                )
+                failedFolders += folderName
+                null
+            } ?: continue
+            if (!accountUnchanged()) {
+                stoppedForAccountSwitch = true
+                break
+            }
+            val prepared = ArrayList<Pair<File, FileMeta>>()
+            val unknownPaths = HashSet<String>()
+            for (input in group) {
+                val item = input.prepare()
+                if (item == null) {
+                    unreadable++
+                } else {
+                    prepared += item
+                    if (!input.sourceKnown) {
+                        unknownPaths += item.first.absolutePath
+                    }
+                }
+            }
+            if (prepared.isEmpty()) continue
+            val (fresh, groupDuplicates) = withContext(Dispatchers.IO) {
+                dedupForFolder(prepared, folder.chatId)
+            }
+            duplicates += groupDuplicates
+            if (fresh.isEmpty()) continue
+            if (!accountUnchanged()) {
+                // Never enqueue a chat id from the previous account
+                // under the new one; drop the temp copies.
+                withContext(Dispatchers.IO) {
+                    fresh.forEach { it.first.delete() }
+                }
+                stoppedForAccountSwitch = true
+                break
+            }
+            repository.enqueueUploads(fresh, folder.chatId)
+            queued += fresh.size
+            // Only files that actually queued count for the
+            // fallback notice; a skipped duplicate did not "go"
+            // to the Uploaded folder.
+            unknownSource += fresh.count {
+                it.first.absolutePath in unknownPaths
+            }
+            queuedByFolder += folder.name to fresh.size
+            Diagnostics.log(
+                "upload",
+                "routed ${fresh.size} file(s) into '${folder.name}'",
+            )
+        }
+
+        _notice.value = buildString {
+            when {
+                queued > 0 -> {
+                    append("Uploading $queued file(s) into ")
+                    append(
+                        queuedByFolder.joinToString(", ") {
+                            "'${it.first}' (${it.second})"
+                        },
+                    )
+                    append(".")
+                }
+                stoppedForAccountSwitch -> append(
+                    "Account switched while preparing — nothing " +
+                        "else was uploaded. Pick the files again.",
+                )
+                failedFolders.isNotEmpty() -> append(
+                    "Could not create/open the TeleVault folder(s) " +
+                        failedFolders.joinToString(", ") { "'$it'" } +
+                        ". Check you are logged in, then try again.",
+                )
+                duplicates > 0 -> append(
+                    "Already in TeleVault — nothing to upload.",
+                )
+                else -> append("Could not read the picked file(s).")
+            }
+            if (queued > 0 && duplicates > 0) {
+                append(
+                    " $duplicates already in their folder (skipped).",
+                )
+            }
+            if (unreadable > 0 && queued > 0) {
+                append(" $unreadable could not be read.")
+            }
+            if (failedFolders.isNotEmpty() && queued > 0) {
+                append(
+                    " Folder(s) " +
+                        failedFolders.joinToString(", ") { "'$it'" } +
+                        " could not be created/opened; those files " +
+                        "were not uploaded.",
+                )
+            }
+            if (stoppedForAccountSwitch && queued > 0) {
+                append(
+                    " Account switched mid-upload, so the rest " +
+                        "was stopped — pick those files again.",
+                )
+            }
+            if (unknownSource > 0 && queued > 0) {
+                append(
+                    " For $unknownSource file(s) the phone did not " +
+                        "tell TeleVault the source folder, so they " +
+                        "went to the 'Uploaded' folder.",
+                )
+            }
+        }
+    }
+
+    /**
+     * Source folder + kind for a SAF uri. IO only. The document id
+     * is tried first (external-storage provider), then a MediaStore
+     * bucket lookup on the uri itself; both may legitimately fail,
+     * in which case the source is null and the caller falls back.
+     */
+    private fun safSourceAndKind(uri: Uri): Pair<String?, MediaKind> {
+        val context = getApplication<Application>()
+        var displayName = ""
+        runCatching {
+            context.contentResolver.query(
+                uri,
+                arrayOf(OpenableColumns.DISPLAY_NAME),
+                null, null, null,
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val idx = cursor.getColumnIndex(
+                        OpenableColumns.DISPLAY_NAME,
+                    )
+                    if (idx >= 0) {
+                        displayName = cursor.getString(idx) ?: ""
+                    }
+                }
+            }
+        }
+        val mime = runCatching {
+            context.contentResolver.getType(uri)
+        }.getOrNull() ?: ""
+        val kind = mediaKindOf(mime, displayName)
+
+        val documentId = runCatching {
+            if (DocumentsContract.isDocumentUri(context, uri)) {
+                DocumentsContract.getDocumentId(uri)
+            } else {
+                null
+            }
+        }.getOrNull()
+        sourceFolderNameFromDocumentId(documentId)?.let {
+            return it to kind
+        }
+        // MediaStore-style uri (or a provider that answers bucket
+        // columns): bucket name, else last relative-path segment.
+        val bucket = runCatching {
+            context.contentResolver.query(
+                uri,
+                arrayOf("bucket_display_name", "relative_path"),
+                null, null, null,
+            )?.use { cursor ->
+                if (!cursor.moveToFirst()) {
+                    null
+                } else {
+                    val bucketIdx = cursor.getColumnIndex(
+                        "bucket_display_name",
+                    )
+                    val pathIdx = cursor.getColumnIndex("relative_path")
+                    val bucketName = if (bucketIdx >= 0) {
+                        cursor.getString(bucketIdx)
+                    } else {
+                        null
+                    }
+                    val relativePath = if (pathIdx >= 0) {
+                        cursor.getString(pathIdx)
+                    } else {
+                        null
+                    }
+                    if (bucketName.isNullOrBlank() &&
+                        relativePath.isNullOrBlank()
+                    ) {
+                        null
+                    } else {
+                        BackupLogic.bucketNameFrom(
+                            bucketName, relativePath,
+                        )
+                    }
+                }
+            }
+        }.getOrNull()
+        return bucket?.takeIf { it.isNotBlank() } to kind
     }
 
     /**
@@ -1292,6 +1714,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     db.dao().deleteVaultsForAccount(userId)
                     db.dao().deleteVaultItemsForAccount(userId)
                     db.dao().deleteVaultPartsForAccount(userId)
+                    // People groups are local-only face data for
+                    // that account; remove them with the account.
+                    db.dao().deletePeopleForAccount(userId)
+                    db.dao().deleteFacesForAccount(userId)
+                    db.dao().deleteScannedMediaForAccount(userId)
                 }
                 db.dao().deleteAccount(slotId)
             }

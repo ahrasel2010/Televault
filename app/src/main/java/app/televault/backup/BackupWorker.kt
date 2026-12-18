@@ -493,6 +493,16 @@ class BackupWorker(
         if (manual || uploaded > 0 || failed > 0) {
             BackupNotifications.showDone(context, summary)
         }
+        // Phase 5: new backed-up photos join their People group
+        // automatically (incremental scan; no-op until the user has
+        // turned People on with a first manual scan).
+        if (!cancelled && !accountSwitchedStop) {
+            runCatching {
+                app.televault.face.FaceScanScheduler.scanIncremental(context)
+            }.onFailure {
+                Diagnostics.log("people", "incremental scan enqueue failed: ${it.message}")
+            }
+        }
         return if (retryableFailure || stoppedForNetwork || accountSwitchedStop) {
             Result.retry()
         } else {

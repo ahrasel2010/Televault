@@ -52,6 +52,7 @@ import androidx.compose.ui.unit.sp
 import app.televault.backup.ScannedMedia
 import app.televault.core.MediaKind
 import app.televault.core.formatBytes
+import app.televault.core.uploadFolderNameFor
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -66,8 +67,17 @@ fun MediaPickerDialog(
     viewModel: AppViewModel,
     destinationFolderName: String,
     onDismiss: () -> Unit,
-    onUpload: (List<Uri>) -> Unit,
-    onChooseFiles: () -> Unit,
+    onUpload: (List<Uri>) -> Unit = {},
+    /** Marked items ride along so switching to Files loses nothing. */
+    onChooseFiles: (List<ScannedMedia>) -> Unit,
+    /**
+     * Cloud Upload routing: no destination is chosen up front;
+     * each item goes to the TeleVault folder named after its phone
+     * folder ("Download (Photos)"). [onUploadMedia] then receives
+     * the full items (bucket included) instead of bare uris.
+     */
+    sourceRouting: Boolean = false,
+    onUploadMedia: ((List<ScannedMedia>) -> Unit)? = null,
 ) {
     val media by viewModel.phoneMedia.collectAsState()
     var kind by remember { mutableStateOf(MediaKind.Photo) }
@@ -82,12 +92,39 @@ fun MediaPickerDialog(
     val markedItems = remember(all, marked) {
         all?.filter { it.mediaKey in marked } ?: emptyList()
     }
+    // Real destination names, including Auto Backup's disambiguated
+    // folders ("Camera (Photos) (2)"), so the preview is exact.
+    val folderNameByKey by produceState<Map<String, String>>(
+        initialValue = emptyMap(),
+        sourceRouting,
+    ) {
+        if (sourceRouting) value = viewModel.backupFolderNameByKey()
+    }
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Upload to \"$destinationFolderName\"") },
+        title = {
+            Text(
+                if (sourceRouting) {
+                    "Upload"
+                } else {
+                    "Upload to \"$destinationFolderName\""
+                },
+            )
+        },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (sourceRouting) {
+                    Text(
+                        "Each photo/video goes to a TeleVault folder " +
+                            "named after its phone folder — for " +
+                            "example Download (Photos). Pick from " +
+                            "several folders and each goes to its own. " +
+                            "Use Files for documents and other files.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     FilterChip(
                         selected = kind == MediaKind.Photo,
@@ -98,6 +135,14 @@ fun MediaPickerDialog(
                         selected = kind == MediaKind.Video,
                         onClick = { kind = MediaKind.Video },
                         label = { Text("Videos") },
+                    )
+                    // Files live in the in-app file browser; the
+                    // chip switches straight to it (multi-select,
+                    // cancel returns to the screen behind).
+                    FilterChip(
+                        selected = false,
+                        onClick = { onChooseFiles(markedItems) },
+                        label = { Text("Files") },
                     )
                 }
                 when {
@@ -125,8 +170,8 @@ fun MediaPickerDialog(
                     )
                     else -> LazyVerticalGrid(
                         columns = GridCells.Fixed(3),
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(380.dp),
@@ -147,23 +192,48 @@ fun MediaPickerDialog(
                     }
                 }
                 Text(
-                    if (markedItems.isEmpty()) {
-                        "Tap photos/videos to select them."
-                    } else {
-                        "${markedItems.size} selected • " +
-                            formatBytes(markedItems.sumOf { it.sizeBytes })
+                    when {
+                        markedItems.isEmpty() ->
+                            "Tap photos/videos to select them."
+                        sourceRouting -> {
+                            val byFolder = markedItems.groupBy {
+                                folderNameByKey[it.folderKey]
+                                    ?.takeIf { name -> name.isNotBlank() }
+                                    ?: uploadFolderNameFor(
+                                        it.bucketName, it.kind,
+                                    )
+                            }
+                            "${markedItems.size} selected • " +
+                                formatBytes(
+                                    markedItems.sumOf { it.sizeBytes },
+                                ) + " → " +
+                                byFolder.entries.joinToString(", ") {
+                                    "${it.key} (${it.value.size})"
+                                }
+                        }
+                        else ->
+                            "${markedItems.size} selected • " +
+                                formatBytes(
+                                    markedItems.sumOf { it.sizeBytes },
+                                )
                     },
                     style = MaterialTheme.typography.bodySmall,
                 )
                 OutlinedButton(
-                    onClick = onChooseFiles,
+                    onClick = { onChooseFiles(markedItems) },
                     modifier = Modifier.fillMaxWidth(),
                 ) { Text("Choose files / documents instead") }
             }
         },
         confirmButton = {
             Button(
-                onClick = { onUpload(markedItems.map { it.uri }) },
+                onClick = {
+                    if (onUploadMedia != null) {
+                        onUploadMedia(markedItems)
+                    } else {
+                        onUpload(markedItems.map { it.uri })
+                    }
+                },
                 enabled = markedItems.isNotEmpty(),
             ) { Text("Upload selected") }
         },
@@ -184,18 +254,16 @@ private fun PickerCell(item: ScannedMedia, marked: Boolean, onClick: () -> Unit)
     Box(
         modifier = Modifier
             .aspectRatio(1f)
-            .clip(RoundedCornerShape(8.dp))
-            .background(MaterialTheme.colorScheme.surfaceVariant)
-            .then(
-                if (marked) {
-                    Modifier.border(
-                        3.dp,
-                        MaterialTheme.colorScheme.primary,
-                        RoundedCornerShape(8.dp),
-                    )
+            .clip(RoundedCornerShape(16.dp))
+            .background(MaterialTheme.colorScheme.surface)
+            .border(
+                width = if (marked) 3.dp else 1.dp,
+                color = if (marked) {
+                    MaterialTheme.colorScheme.primary
                 } else {
-                    Modifier
+                    MaterialTheme.colorScheme.outlineVariant
                 },
+                shape = RoundedCornerShape(16.dp),
             )
             .clickable(onClick = onClick),
     ) {

@@ -40,7 +40,9 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -472,6 +474,34 @@ fun FileManagerScreen(
         ActivityResultContracts.RequestMultiplePermissions(),
     ) { hasAccess = hasAllFilesAccess(context) }
 
+    // Hoisted BEFORE the permission-pane early return below, so the
+    // list scroll position survives tab switches and the permission
+    // pane instead of resetting to the top on return.
+    val listState = rememberLazyListState()
+    val breadcrumbScroll = rememberScrollState()
+    var headerExpanded by remember { mutableStateOf(true) }
+    var menuOpen by remember { mutableStateOf(false) }
+    // Folder navigation starts at the top, not wherever the previous
+    // folder was scrolled to — but the first composition (returning
+    // to Files) keeps the restored scroll position.
+    var filesFirstComposition by remember { mutableStateOf(true) }
+    LaunchedEffect(currentDirPath) {
+        if (filesFirstComposition) {
+            filesFirstComposition = false
+        } else {
+            listState.scrollToItem(0)
+        }
+    }
+    LaunchedEffect(currentDirPath) {
+        // Keep the deepest crumb visible on long paths.
+        breadcrumbScroll.animateScrollTo(breadcrumbScroll.maxValue)
+    }
+    LaunchedEffect(listState.firstVisibleItemIndex) {
+        val index = listState.firstVisibleItemIndex
+        if (index == 0) headerExpanded = true
+        if (index > 4) headerExpanded = false
+    }
+
     if (!hasAccess) {
         // Back from the permission pane returns to Gallery instead
         // of leaving the app.
@@ -496,25 +526,6 @@ fun FileManagerScreen(
         )
         return
     }
-
-    val listState = rememberLazyListState()
-    // Folder navigation starts at the top, not wherever the previous
-    // folder was scrolled to.
-    LaunchedEffect(currentDirPath) {
-        listState.scrollToItem(0)
-    }
-    val breadcrumbScroll = rememberScrollState()
-    LaunchedEffect(currentDirPath) {
-        // Keep the deepest crumb visible on long paths.
-        breadcrumbScroll.animateScrollTo(breadcrumbScroll.maxValue)
-    }
-    var headerExpanded by remember { mutableStateOf(true) }
-    LaunchedEffect(listState.firstVisibleItemIndex) {
-        val index = listState.firstVisibleItemIndex
-        if (index == 0) headerExpanded = true
-        if (index > 4) headerExpanded = false
-    }
-    var menuOpen by remember { mutableStateOf(false) }
 
     Column(
         modifier = Modifier
@@ -729,6 +740,9 @@ fun FileManagerScreen(
                 LazyColumn(
                     state = listState,
                     modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    contentPadding = androidx.compose.foundation.layout
+                        .PaddingValues(vertical = 6.dp),
                 ) {
                     items(visible, key = { it.path }) { entry ->
                         EntryRow(
@@ -770,7 +784,6 @@ fun FileManagerScreen(
                             onDelete = { deleteTargets = listOf(File(entry.path)) },
                             onProperties = { propertiesTarget = File(entry.path) },
                         )
-                        HorizontalDivider()
                     }
                 }
             }
@@ -1073,142 +1086,179 @@ private fun EntryRow(
     onProperties: () -> Unit,
 ) {
     var menuOpen by remember { mutableStateOf(false) }
-    Row(
+    // One rounded card per folder/file (owner's direction): theme
+    // surface + onSurface text, so every theme keeps contrast;
+    // selected cards use primaryContainer/onPrimaryContainer.
+    val contentColor = if (selected) {
+        MaterialTheme.colorScheme.onPrimaryContainer
+    } else {
+        MaterialTheme.colorScheme.onSurface
+    }
+    val metaColor = if (selected) {
+        MaterialTheme.colorScheme.onPrimaryContainer
+    } else {
+        MaterialTheme.colorScheme.onSurfaceVariant
+    }
+    Card(
+        shape = RoundedCornerShape(20.dp),
+        colors = CardDefaults.cardColors(
+            containerColor = if (selected) {
+                MaterialTheme.colorScheme.primaryContainer
+            } else {
+                MaterialTheme.colorScheme.surface
+            },
+            contentColor = contentColor,
+        ),
+        border = BorderStroke(
+            1.dp,
+            if (selected) {
+                MaterialTheme.colorScheme.primary
+            } else {
+                MaterialTheme.colorScheme.outlineVariant
+            },
+        ),
+        elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
         modifier = Modifier
             .fillMaxWidth()
-            .then(
-                if (selected) {
-                    Modifier.background(MaterialTheme.colorScheme.surfaceVariant)
-                } else {
-                    Modifier
-                },
-            )
-            .combinedClickable(onClick = onClick, onLongClick = onLongClick)
-            .padding(horizontal = 4.dp, vertical = 8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
+            .combinedClickable(onClick = onClick, onLongClick = onLongClick),
     ) {
-        if (selectionMode) {
-            Checkbox(checked = selected, onCheckedChange = { onClick() })
-        }
-        // No icon library in the app; a small label chip stands in:
-        // "DIR" for folders, the extension for files.
-        Box(
+        Row(
             modifier = Modifier
-                .size(width = 52.dp, height = 40.dp)
-                .clip(RoundedCornerShape(8.dp))
-                .background(
-                    if (entry.isDirectory) {
-                        MaterialTheme.colorScheme.primaryContainer
-                    } else {
-                        MaterialTheme.colorScheme.surfaceVariant
-                    },
-                ),
-            contentAlignment = Alignment.Center,
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            val thumb by produceState<Bitmap?>(
-                null, entry.path, entry.lastModifiedMillis,
+            if (selectionMode) {
+                Checkbox(checked = selected, onCheckedChange = { onClick() })
+            }
+            // Folder chip / file thumbnail: "DIR" for folders, the
+            // extension for files without a thumbnail.
+            Box(
+                modifier = Modifier
+                    .size(width = 56.dp, height = 48.dp)
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(
+                        if (entry.isDirectory) {
+                            MaterialTheme.colorScheme.primaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.surfaceVariant
+                        },
+                    ),
+                contentAlignment = Alignment.Center,
             ) {
-                value = if (entry.isDirectory) {
-                    null
-                } else {
-                    // Cap parallel decodes: a folder full of videos
-                    // must not spawn dozens of retrievers at once.
-                    fmThumbSemaphore.withPermit {
-                        withContext(Dispatchers.IO) { fmThumbnail(entry) }
+                val thumb by produceState<Bitmap?>(
+                    null, entry.path, entry.lastModifiedMillis,
+                ) {
+                    value = if (entry.isDirectory) {
+                        null
+                    } else {
+                        // Cap parallel decodes: a folder full of videos
+                        // must not spawn dozens of retrievers at once.
+                        fmThumbSemaphore.withPermit {
+                            withContext(Dispatchers.IO) { fmThumbnail(entry) }
+                        }
                     }
                 }
+                if (thumb != null) {
+                    Image(
+                        bitmap = thumb!!.asImageBitmap(),
+                        contentDescription = entry.name,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                } else {
+                    Text(
+                        if (entry.isDirectory) {
+                            "DIR"
+                        } else {
+                            FileManagerLogic.extensionOf(entry.name)
+                                .uppercase().take(4).ifEmpty { "FILE" }
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (entry.isDirectory) {
+                            MaterialTheme.colorScheme.onPrimaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        },
+                        maxLines = 1,
+                    )
+                }
             }
-            if (thumb != null) {
-                Image(
-                    bitmap = thumb!!.asImageBitmap(),
-                    contentDescription = entry.name,
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier.fillMaxSize(),
-                )
-            } else {
+            Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    if (entry.isDirectory) {
-                        "DIR"
-                    } else {
-                        FileManagerLogic.extensionOf(entry.name)
-                            .uppercase().take(4).ifEmpty { "FILE" }
+                    entry.name,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    style = MaterialTheme.typography.titleSmall,
+                    color = contentColor,
+                )
+                Text(
+                    buildString {
+                        if (entry.isDirectory) {
+                            append("Folder")
+                        } else {
+                            append(FileManagerLogic.formatSize(entry.sizeBytes))
+                        }
+                        if (entry.lastModifiedMillis > 0) {
+                            append(" • ")
+                            append(formatDate(entry.lastModifiedMillis))
+                        }
                     },
-                    style = MaterialTheme.typography.labelSmall,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = metaColor,
                     maxLines = 1,
                 )
             }
-        }
-        Column(modifier = Modifier.weight(1f)) {
-            Text(
-                entry.name,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                style = MaterialTheme.typography.bodyLarge,
-            )
-            Text(
-                buildString {
-                    if (entry.isDirectory) {
-                        append("Folder")
-                    } else {
-                        append(FileManagerLogic.formatSize(entry.sizeBytes))
-                    }
-                    if (entry.lastModifiedMillis > 0) {
-                        append(" • ")
-                        append(formatDate(entry.lastModifiedMillis))
-                    }
-                },
-                style = MaterialTheme.typography.bodySmall,
-                maxLines = 1,
-            )
-        }
-        Box {
-            TextButton(onClick = { menuOpen = true }) { Text("⋮") }
-            DropdownMenu(
-                expanded = menuOpen,
-                onDismissRequest = { menuOpen = false },
-            ) {
-                DropdownMenuItem(
-                    text = { Text(if (entry.isDirectory) "Open folder" else "Open") },
-                    onClick = { menuOpen = false; onOpen() },
-                )
-                DropdownMenuItem(
-                    text = {
-                        Text(
-                            if (entry.isDirectory) {
-                                "Upload folder to TeleVault"
-                            } else {
-                                "Upload to TeleVault"
-                            },
-                        )
-                    },
-                    onClick = { menuOpen = false; onUpload() },
-                )
-                DropdownMenuItem(
-                    text = { Text("Copy") },
-                    onClick = { menuOpen = false; onCopy() },
-                )
-                DropdownMenuItem(
-                    text = { Text("Cut") },
-                    onClick = { menuOpen = false; onCut() },
-                )
-                DropdownMenuItem(
-                    text = { Text("Rename") },
-                    onClick = { menuOpen = false; onRename() },
-                )
-                DropdownMenuItem(
-                    text = { Text("Properties") },
-                    onClick = { menuOpen = false; onProperties() },
-                )
-                DropdownMenuItem(
-                    text = { Text("Delete") },
-                    onClick = { menuOpen = false; onDelete() },
-                )
+            Box {
+                TextButton(onClick = { menuOpen = true }) {
+                    Text("⋮", color = contentColor)
+                }
+                DropdownMenu(
+                    expanded = menuOpen,
+                    onDismissRequest = { menuOpen = false },
+                ) {
+                    DropdownMenuItem(
+                        text = { Text(if (entry.isDirectory) "Open folder" else "Open") },
+                        onClick = { menuOpen = false; onOpen() },
+                    )
+                    DropdownMenuItem(
+                        text = {
+                            Text(
+                                if (entry.isDirectory) {
+                                    "Upload folder to TeleVault"
+                                } else {
+                                    "Upload to TeleVault"
+                                },
+                            )
+                        },
+                        onClick = { menuOpen = false; onUpload() },
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Copy") },
+                        onClick = { menuOpen = false; onCopy() },
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Cut") },
+                        onClick = { menuOpen = false; onCut() },
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Rename") },
+                        onClick = { menuOpen = false; onRename() },
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Properties") },
+                        onClick = { menuOpen = false; onProperties() },
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Delete") },
+                        onClick = { menuOpen = false; onDelete() },
+                    )
+                }
             }
         }
     }
 }
-
 @Composable
 private fun NameDialog(
     title: String,

@@ -155,9 +155,15 @@ TeleVault ফোনের file manager হিসেবেও কাজ করব
 - **পুরোনো thumbnail:** নাম+আকার মিলিয়ে MediaStore original থেকে
   thumbnail+duration বানিয়ে cache + Telegram backfill, download
   ছাড়া; না মিললে আগের মতো download-এর সময়।
-- **Picker:** Upload = gallery-ধাঁচের media picker (Photos/Videos
-  আলাদা thumbnail grid, multi-select); documents-এর জন্য system
-  picker পাশাপাশি। Folder picker-এ hidden লুকানো, পরিচিত ফোল্ডার
+- **Picker:** Cloud Upload সরাসরি gallery-ধাঁচের picker খোলে
+  (Photos/Videos/Files, multi-select; আগে destination dialog নয়)।
+  প্রতিটা ফাইল তার phone folder-এর নামের TeleVault folder-এ যায়
+  (না থাকলে তৈরি হয়; ছবি/ভিডিও Auto Backup-এর নিয়মে আলাদা —
+  "Download (Photos)"/"Download (Videos)", অন্য ফাইল plain নামে)।
+  একাধিক source folder একসঙ্গে pick করলে প্রতিটা নিজের folder-এ
+  যায়। SAF system picker-এ source folder জানা না গেলে "Uploaded …"
+  fallback folder + UI-তে সৎ notice। Cloud স্ক্রিনেই New folder
+  বোতাম আছে। Folder picker-এ hidden লুকানো, পরিচিত ফোল্ডার
   আগে, storage root upload বন্ধ, >200 ফাইলে confirmation।
 
 ### Offline ব্যবহার + Phase 3 "Make available offline" (নকশা, ২০২৬-১২-১৫)
@@ -270,3 +276,43 @@ TeleVault ফোনের file manager হিসেবেও কাজ করব
   (folder বেছে বা Vault-এ move), TeleVault ফাইল বর্তমান folder-এ
   download। SD card volume picker নেই; search বর্তমান folder-এই।
 - Room v5 migration: শুধু তিনটি নতুন Vault table, পুরোনো ডাটা অটুট।
+
+### Phase 5 — People / on-device Face Recognition (বাস্তবায়িত 0.5.0)
+- **Detection:** ML Kit Face Detection bundled
+  (`com.google.mlkit:face-detection:16.1.7`) — inference ফোনেই,
+  ছবি detection-এর জন্য কোথাও upload হয় না। সৎ সীমা: ML Kit নিজে
+  Google-কে usage metrics পাঠায় (ছবি নয়), তাই অ্যাপ/guide-এ
+  "কিছুই ফোন ছাড়ে না" দাবি করা হয় না; People স্ক্রিনে লেখা আছে।
+- **Embedding:** Qualcomm AI Hub MobileFaceNet TFLite (Apache-2.0),
+  112×112 → 128-d, দুই input (মুখ + mirror) → [2,128] গড় করে
+  L2-normalise। **InsightFace/MS1M-ভিত্তিক মডেল বাদ**: ওগুলোর
+  weights non-commercial research-only, code open হলেও ব্যবহারের
+  শর্ত মেলে না। Binary model snapshot push-এ ওঠে না বলে
+  `app/build.gradle.kts`-এর `downloadFaceModel` task pinned URL
+  (qai-hub-models v0.63.0 `mobile_facenet-tflite-float.zip`) থেকে
+  নামিয়ে zip + `.tflite` দুটোরই pinned SHA-256 যাচাই করে
+  generated assets-এ রাখে; mismatch-এ build fail। APK প্রায়
+  11 MB বাড়ে (ML Kit bundled + TFLite runtime + ~4 MB মডেল)।
+- **Scan scope:** শুধু MediaStore ছবি + ভিডিওর sampled frame
+  (সর্বোচ্চ ৬ frame, একই মানুষ এক video-তে একবার)। **Vault scan
+  হয় না design-এই**: Vault ফাইল app-private/encrypted, MediaStore-এ
+  নেই; তার ওপর `FaceLogic.isScannablePath` Vault/cache/app-private
+  path বাদ দেয় (unit test-এ প্রমাণিত)। Junk/tiny filter Auto
+  Backup-এরটাই (`MediaScanner` + `BackupLogic.shouldBackUp`)।
+- **Room v7:** `people` / `faces` / `scanned_media` নতুন table,
+  migration শুধু additive (পুরোনো index/backup/Vault অটুট, test-এ
+  যাচাই)। সব row account-scoped; account remove-এ People row-ও মোছে।
+  Group photo-তে প্রতি মানুষের আলাদা face row, তাই ছবি সব দলেই থাকে।
+- **Clustering:** cosine similarity person centroid-এর সঙ্গে,
+  threshold 0.55 (রক্ষণশীল — ভুল দল মেশানোর চেয়ে ভাগ হওয়া ভালো,
+  Merge দিয়ে জোড়া যায়)। Correction: নাম, Merge, ভুল ছবি Remove
+  (excluded row থেকে যায়, rescan-এ ফেরে না), Hide/Unhide।
+- **Scan চালনা:** প্রথম scan WorkManager-এ charging + unmetered
+  (Wi-Fi) constraint, progress + pause/resume/stop, `scanned_media`
+  দিয়ে incremental (শুধু নতুন/বদলানো) ও resumable। People চালু
+  করার পর Auto Backup শেষে incremental scan নিজে থেকে enqueue হয়;
+  চালু না করলে কখনো scan হয় না। Permission না থাকলে পরিষ্কার
+  বার্তা, retry loop নয়, crash নয়।
+- **Search:** মানুষের নাম দিলে তার backed-up ছবি result-এ আসে
+  (mediaKey → backup_items → folder/message বা hash), উপরে People
+  chip; লুকানো দল Search-এ আসে না।

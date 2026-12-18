@@ -1,3 +1,9 @@
+import java.io.ByteArrayInputStream
+import java.net.URI
+import java.security.MessageDigest
+import java.util.zip.ZipEntry
+import java.util.zip.ZipInputStream
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -13,8 +19,8 @@ android {
         applicationId = "app.televault"
         minSdk = 26
         targetSdk = 36
-        versionCode = 19
-        versionName = "0.4.8-phase4"
+        versionCode = 20
+        versionName = "0.5.0-phase5"
 
         // Public builds embed NO Telegram API credentials: every user
         // enters their own api_id/api_hash in the setup wizard. The env
@@ -90,6 +96,12 @@ android {
             // libtdjni.so is generated from the pinned tdlib/td commit by CI
             // (scripts/prepare-tdlib.sh) into tdlib-out/. Not committed to git.
             jniLibs.directories.add("../tdlib-out/libs")
+            // MobileFaceNet model, fetched + checksum-verified by the
+            // downloadFaceModel task below into generated assets.
+            assets.directories.add(
+                layout.buildDirectory.dir("generated/faceModelAssets")
+                    .get().asFile.absolutePath,
+            )
         }
     }
 
@@ -97,6 +109,14 @@ android {
         jniLibs {
             useLegacyPackaging = false
         }
+        resources {
+            // The face model is read as bytes; keep it uncompressed
+            // so packaging never mangles it.
+            excludes += "/META-INF/{AL2.0,LGPL2.1}"
+        }
+    }
+    androidResources {
+        noCompress += "tflite"
     }
 }
 
@@ -118,6 +138,13 @@ dependencies {
     // Streaming video playback over TDLib partial download.
     implementation("androidx.media3:media3-exoplayer:1.11.1")
     implementation("androidx.media3:media3-ui:1.11.1")
+    // Phase 5 People: ML Kit face detection, BUNDLED model (inference
+    // on-device, photos never uploaded for detection; ML Kit itself
+    // sends usage metrics to Google, disclosed in the app) and the
+    // TensorFlow Lite runtime for the MobileFaceNet embedding model
+    // fetched by downloadFaceModel below.
+    implementation("com.google.mlkit:face-detection:16.1.7")
+    implementation("org.tensorflow:tensorflow-lite:2.16.1")
     // Phase 4 Vault fingerprint unlock (biometric-bound Keystore key).
     implementation("androidx.biometric:biometric:1.1.0")
     // Version FLOOR, not a feature: biometric:1.1.0 drags in
@@ -141,3 +168,103 @@ kotlin {
         jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17)
     }
 }
+
+
+// ---- Phase 5 face embedding model -------------------------------------
+// Qualcomm AI Hub MobileFaceNet (Apache-2.0), 112x112 -> 128-d. The
+// binary model cannot ride the text-only snapshot push, so the build
+// downloads it from a pinned URL and verifies pinned SHA-256 hashes
+// (zip AND extracted .tflite); any mismatch fails the build instead of
+// silently shipping a different model. InsightFace/MS1M-based models
+// were rejected: their weights are non-commercial research only.
+val faceModelUrl =
+    "https://qaihub-public-assets.s3.us-west-2.amazonaws.com/" +
+        "qai-hub-models/models/mobile_facenet/releases/v0.63.0/" +
+        "mobile_facenet-tflite-float.zip"
+val faceModelZipSha256 =
+    "b64536dba688a21c8dcfd1f419ef3fa5bc6f449e01d34bd4336e5109c5e88a46"
+val faceModelTfliteSha256 =
+    "4a5cfa4491ca0b02d4ea1552b808568b1569921d999b36c82b79def393d116ea"
+
+fun faceModelSha256(bytes: ByteArray): String =
+    MessageDigest.getInstance("SHA-256")
+        .digest(bytes).joinToString("") { b -> "%02x".format(b.toInt() and 0xFF) }
+
+val faceModelTarget = layout.buildDirectory
+    .file("generated/faceModelAssets/mobile_facenet.tflite").get().asFile
+
+val downloadFaceModel = tasks.register("downloadFaceModel") {
+    description = "Downloads + verifies the MobileFaceNet TFLite model."
+    outputs.file(faceModelTarget)
+    // A present, hash-verified model is up to date: no re-download
+    // (and no network needed) on repeat builds.
+    outputs.upToDateWhen {
+        faceModelTarget.exists() &&
+            faceModelSha256(faceModelTarget.readBytes()) ==
+            faceModelTfliteSha256
+    }
+    // onlyIf is evaluated before Gradle cleans stale outputs, so a
+    // verified model on disk is never deleted and re-downloaded.
+    onlyIf {
+        !(faceModelTarget.exists() &&
+            faceModelSha256(faceModelTarget.readBytes()) ==
+            faceModelTfliteSha256)
+    }
+    doLast {
+        fun sha256(bytes: ByteArray): String = faceModelSha256(bytes)
+        val target = faceModelTarget
+        if (target.exists() &&
+            sha256(target.readBytes()) == faceModelTfliteSha256
+        ) {
+            logger.lifecycle("Face model already present and verified.")
+            return@doLast
+        }
+        logger.lifecycle("Downloading MobileFaceNet model from $faceModelUrl")
+        val zipStreamIn = URI(faceModelUrl).toURL().openStream()
+        val zipBytes = try {
+            zipStreamIn.readBytes()
+        } finally {
+            zipStreamIn.close()
+        }
+        val zipHash = sha256(zipBytes)
+        if (zipHash != faceModelZipSha256) {
+            throw GradleException(
+                "Face model zip SHA-256 mismatch: got $zipHash, " +
+                    "expected $faceModelZipSha256. Refusing to build " +
+                    "with an unverified model.",
+            )
+        }
+        var tfliteBytes: ByteArray? = null
+        val zipStream = ZipInputStream(
+            ByteArrayInputStream(zipBytes),
+        )
+        try {
+            var entry: ZipEntry? = zipStream.nextEntry
+            while (entry != null) {
+                if (entry.name.endsWith("mobile_facenet.tflite")) {
+                    tfliteBytes = zipStream.readBytes()
+                }
+                entry = zipStream.nextEntry
+            }
+        } finally {
+            zipStream.close()
+        }
+        val model = tfliteBytes ?: throw GradleException(
+            "mobile_facenet.tflite not found inside the model zip.",
+        )
+        val modelHash = sha256(model)
+        if (modelHash != faceModelTfliteSha256) {
+            throw GradleException(
+                "Face model .tflite SHA-256 mismatch: got $modelHash, " +
+                    "expected $faceModelTfliteSha256.",
+            )
+        }
+        target.parentFile.mkdirs()
+        target.writeBytes(model)
+        logger.lifecycle(
+            "Face model verified (${model.size} bytes) -> $target",
+        )
+    }
+}
+
+tasks.named("preBuild") { dependsOn(downloadFaceModel) }

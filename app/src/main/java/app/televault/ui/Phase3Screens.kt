@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
@@ -26,7 +27,10 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.LinearProgressIndicator
@@ -44,6 +48,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -81,12 +86,34 @@ private fun phase3FileKey(file: FileEntity) = "${file.chatId}:${file.messageId}"
 
 @Composable
 private fun StatRow(label: String, value: String) {
-    Row(
+    // Mini card row, same style as Files/Folders cards.
+    Card(
         modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.SpaceBetween,
+        shape = RoundedCornerShape(16.dp),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceVariant,
+            contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+        ),
     ) {
-        Text(label, modifier = Modifier.weight(1f))
-        Text(value)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                label,
+                modifier = Modifier.weight(1f),
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                value,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
     }
 }
 
@@ -144,19 +171,45 @@ private fun searchDateFromEpochSeconds(range: SearchDateRange): Long {
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-internal fun SearchScreen(viewModel: AppViewModel) {
+internal fun SearchScreen(
+    viewModel: AppViewModel,
+    onOpenPeople: () -> Unit = {},
+) {
     val foldersState by viewModel.folders.collectAsState()
     val filesState by viewModel.files.collectAsState()
+    // Phase 5: searching a person's name finds their photos.
+    val peopleState by viewModel.people.collectAsState()
+    val facesState by viewModel.faces.collectAsState()
+    val backupItems by produceState(
+        initialValue = emptyList<app.televault.data.BackupItemEntity>(),
+        facesState,
+    ) {
+        value = viewModel.backupItemsForSearch()
+    }
     // Null = index still loading; never show "no results" for that.
     val indexLoading = foldersState == null || filesState == null
     val folders = foldersState ?: emptyList()
     val files = filesState ?: emptyList()
 
-    var queryText by remember { mutableStateOf("") }
-    var folderFilter by remember { mutableStateOf<Long?>(null) }
-    var kindFilter by remember { mutableStateOf<MediaKind?>(null) }
-    var dateRange by remember { mutableStateOf(SearchDateRange.AnyTime) }
-    var sizeRange by remember { mutableStateOf(SearchSizeRange.AnySize) }
+    // Saveable: returning to Search restores query + filters (and,
+    // with the first-composition guard below, the scroll position)
+    // instead of resetting everything to the top.
+    var queryText by rememberSaveable { mutableStateOf("") }
+    var folderFilter by rememberSaveable { mutableStateOf<Long?>(null) }
+    var kindFilterName by rememberSaveable { mutableStateOf<String?>(null) }
+    val kindFilter = kindFilterName?.let { name ->
+        runCatching { MediaKind.valueOf(name) }.getOrNull()
+    }
+    var dateRangeName by rememberSaveable {
+        mutableStateOf(SearchDateRange.AnyTime.name)
+    }
+    val dateRange = runCatching { SearchDateRange.valueOf(dateRangeName) }
+        .getOrDefault(SearchDateRange.AnyTime)
+    var sizeRangeName by rememberSaveable {
+        mutableStateOf(SearchSizeRange.AnySize.name)
+    }
+    val sizeRange = runCatching { SearchSizeRange.valueOf(sizeRangeName) }
+        .getOrDefault(SearchSizeRange.AnySize)
     var marked by remember { mutableStateOf<Set<String>>(emptySet()) }
     var selected by remember { mutableStateOf<FileEntity?>(null) }
     var showShare by remember { mutableStateOf(false) }
@@ -197,20 +250,68 @@ internal fun SearchScreen(viewModel: AppViewModel) {
     val results by produceState(
         initialValue = emptyList<FileEntity>(),
         files, folderNameByChat, searchQuery,
+        peopleState, facesState, backupItems,
     ) {
         searching = true
         if (searchQuery.text.isNotBlank()) delay(250)
         value = withContext(Dispatchers.Default) {
+            // Person-name match: mediaKeys of matching people ->
+            // backed-up cloud files (by folder+message, or by hash).
+            val matchedPeople = (peopleState ?: emptyList()).filter {
+                !it.hidden &&
+                    app.televault.core.FaceLogic.nameMatchesQuery(
+                        it.name, searchQuery.text,
+                    )
+            }
+            val personMediaKeys = if (matchedPeople.isEmpty()) {
+                emptySet()
+            } else {
+                val ids = matchedPeople.map { it.personId }.toSet()
+                (facesState ?: emptyList())
+                    .filter { it.personId in ids }
+                    .map { it.mediaKey }.toSet()
+            }
+            val personCloudKeys = HashSet<String>()
+            val personHashes = HashSet<String>()
+            if (personMediaKeys.isNotEmpty()) {
+                for (item in backupItems) {
+                    if (item.mediaKey in personMediaKeys) {
+                        if (item.folderChatId != 0L && item.messageId != 0L) {
+                            personCloudKeys +=
+                                "${item.folderChatId}:${item.messageId}"
+                        }
+                        item.sha256?.takeIf { it.isNotBlank() }
+                            ?.let { personHashes += it }
+                    }
+                }
+            }
             files.filter { file ->
-                Phase3Logic.matchesSearch(
+                val personHit =
+                    "${file.chatId}:${file.messageId}" in personCloudKeys ||
+                        (file.sha256.isNotBlank() && file.sha256 in personHashes)
+                // Person hits still respect folder/kind/date/size
+                // filters: re-check with blank text.
+                if (personHit) {
+                    Phase3Logic.matchesSearch(
+                        name = file.name,
+                        folderName = folderNameByChat[file.chatId] ?: "",
+                        mimeType = file.mimeType,
+                        epochSeconds = file.epochSeconds,
+                        sizeBytes = file.sizeBytes,
+                        folderChatId = file.chatId,
+                        query = searchQuery.copy(text = ""),
+                    )
+                } else {
+                    Phase3Logic.matchesSearch(
                     name = file.name,
                     folderName = folderNameByChat[file.chatId] ?: "",
                     mimeType = file.mimeType,
                     epochSeconds = file.epochSeconds,
                     sizeBytes = file.sizeBytes,
                     folderChatId = file.chatId,
-                    query = searchQuery,
-                )
+                        query = searchQuery,
+                    )
+                }
             }.sortedByDescending { it.epochSeconds }
         }
         searching = false
@@ -232,15 +333,31 @@ internal fun SearchScreen(viewModel: AppViewModel) {
             queryText.isNotBlank() -> queryText = ""
             else -> {
                 folderFilter = null
-                kindFilter = null
-                dateRange = SearchDateRange.AnyTime
-                sizeRange = SearchSizeRange.AnySize
+                kindFilterName = null
+                dateRangeName = SearchDateRange.AnyTime.name
+                sizeRangeName = SearchSizeRange.AnySize.name
             }
         }
     }
     val searchGridState = rememberLazyGridState()
+    // First-composition guard: typing/changing a filter scrolls to
+    // the top, but coming back to Search keeps the restored scroll.
+    var searchFirstComposition by remember { mutableStateOf(true) }
     LaunchedEffect(queryText, folderFilter, kindFilter, dateRange, sizeRange) {
-        searchGridState.scrollToItem(0)
+        if (searchFirstComposition) {
+            searchFirstComposition = false
+        } else {
+            searchGridState.scrollToItem(0)
+        }
+    }
+
+    // Same stale-filter guard as Cloud.
+    LaunchedEffect(foldersState, folderFilter) {
+        if (foldersState != null && folderFilter != null &&
+            folders.none { it.chatId == folderFilter }
+        ) {
+            folderFilter = null
+        }
     }
 
     Column(
@@ -251,7 +368,7 @@ internal fun SearchScreen(viewModel: AppViewModel) {
             value = queryText,
             onValueChange = { queryText = it },
             label = { Text("Search") },
-            placeholder = { Text("File or folder name…") },
+            placeholder = { Text("File, folder or person name…") },
             singleLine = true,
             modifier = Modifier.fillMaxWidth(),
         )
@@ -279,7 +396,7 @@ internal fun SearchScreen(viewModel: AppViewModel) {
         ) {
             FilterChip(
                 selected = kindFilter == null,
-                onClick = { kindFilter = null },
+                onClick = { kindFilterName = null },
                 label = { Text("All") },
             )
             listOf(
@@ -289,7 +406,7 @@ internal fun SearchScreen(viewModel: AppViewModel) {
             ).forEach { (kind, label) ->
                 FilterChip(
                     selected = kindFilter == kind,
-                    onClick = { kindFilter = kind },
+                    onClick = { kindFilterName = kind.name },
                     label = { Text(label) },
                 )
             }
@@ -301,7 +418,7 @@ internal fun SearchScreen(viewModel: AppViewModel) {
             SearchDateRange.entries.forEach { range ->
                 FilterChip(
                     selected = dateRange == range,
-                    onClick = { dateRange = range },
+                    onClick = { dateRangeName = range.name },
                     label = { Text(range.label) },
                 )
             }
@@ -313,7 +430,7 @@ internal fun SearchScreen(viewModel: AppViewModel) {
             SearchSizeRange.entries.forEach { range ->
                 FilterChip(
                     selected = sizeRange == range,
-                    onClick = { sizeRange = range },
+                    onClick = { sizeRangeName = range.name },
                     label = { Text(range.label) },
                 )
             }
@@ -365,6 +482,38 @@ internal fun SearchScreen(viewModel: AppViewModel) {
             }
         }
 
+        val matchedPeopleForChips = remember(peopleState, queryText) {
+            if (queryText.isBlank()) {
+                emptyList()
+            } else {
+                (peopleState ?: emptyList()).filter {
+                    !it.hidden &&
+                        app.televault.core.FaceLogic.nameMatchesQuery(
+                            it.name, queryText,
+                        )
+                }
+            }
+        }
+        if (matchedPeopleForChips.isNotEmpty()) {
+            Row(
+                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                matchedPeopleForChips.forEach { person ->
+                    FilterChip(
+                        selected = true,
+                        onClick = onOpenPeople,
+                        label = {
+                            Text(
+                                "👤 ${person.name} · ${person.faceCount} " +
+                                    "photo(s) — open People",
+                            )
+                        },
+                    )
+                }
+            }
+        }
+
         Text(
             when {
                 indexLoading -> "Loading your files…"
@@ -391,8 +540,8 @@ internal fun SearchScreen(viewModel: AppViewModel) {
                 LazyVerticalGrid(
                     columns = GridCells.Fixed(3),
                     state = searchGridState,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxWidth(),
@@ -478,6 +627,15 @@ private data class DashboardStats(
 internal fun DashboardCard(viewModel: AppViewModel) {
     val foldersState by viewModel.folders.collectAsState()
     val filesState by viewModel.files.collectAsState()
+    // Phase 5: searching a person's name finds their photos.
+    val peopleState by viewModel.people.collectAsState()
+    val facesState by viewModel.faces.collectAsState()
+    val backupItems by produceState(
+        initialValue = emptyList<app.televault.data.BackupItemEntity>(),
+        facesState,
+    ) {
+        value = viewModel.backupItemsForSearch()
+    }
     val trash by viewModel.trashFiles.collectAsState()
     val folders = foldersState ?: emptyList()
     val files = filesState ?: emptyList()
@@ -622,18 +780,7 @@ internal fun DashboardCard(viewModel: AppViewModel) {
                     HorizontalDivider()
                     Text("Largest files", style = MaterialTheme.typography.titleSmall)
                     stats.largest.forEach { file ->
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                        ) {
-                            Text(
-                                file.name,
-                                modifier = Modifier.weight(1f),
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            Text(formatBytes(file.sizeBytes))
-                        }
+                        StatRow(file.name, formatBytes(file.sizeBytes))
                     }
                 }
             }
@@ -781,8 +928,8 @@ private fun TrashDialog(viewModel: AppViewModel, onDismiss: () -> Unit) {
                     } else {
                         LazyVerticalGrid(
                             columns = GridCells.Fixed(3),
-                            horizontalArrangement = Arrangement.spacedBy(4.dp),
-                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .heightIn(max = 380.dp),
@@ -876,10 +1023,27 @@ internal fun AccountsCard(viewModel: AppViewModel) {
                 Text("No accounts yet.")
             }
             accounts.forEach { account ->
-                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(18.dp),
+                    colors = CardDefaults.cardColors(
+                        containerColor = MaterialTheme.colorScheme
+                            .surfaceVariant,
+                        contentColor = MaterialTheme.colorScheme
+                            .onSurfaceVariant,
+                    ),
+                    border = BorderStroke(
+                        1.dp, MaterialTheme.colorScheme.outlineVariant,
+                    ),
+                ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
                     Text(
                         account.displayName.ifBlank { "Telegram account" },
                         style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.onSurface,
                     )
                     val badges = buildList {
                         if (account.isActive) add("Active")
@@ -890,6 +1054,8 @@ internal fun AccountsCard(viewModel: AppViewModel) {
                         Text(
                             badges.joinToString(" • "),
                             style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme
+                                .onSurfaceVariant,
                         )
                     }
                     FlowRow(
@@ -910,6 +1076,7 @@ internal fun AccountsCard(viewModel: AppViewModel) {
                             Text("Remove", color = MaterialTheme.colorScheme.error)
                         }
                     }
+                }
                 }
             }
 
@@ -1096,24 +1263,47 @@ private fun ContactPicker(
                 modifier = Modifier
                     .fillMaxWidth()
                     .heightIn(max = 260.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 items(results, key = { it.userId }) { target ->
-                    Column(
+                    Card(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clickable { onPick(target) }
-                            .padding(vertical = 8.dp, horizontal = 4.dp),
+                            .clickable { onPick(target) },
+                        shape = RoundedCornerShape(16.dp),
+                        colors = CardDefaults.cardColors(
+                            containerColor = MaterialTheme.colorScheme
+                                .surface,
+                            contentColor = MaterialTheme.colorScheme
+                                .onSurface,
+                        ),
+                        border = BorderStroke(
+                            1.dp,
+                            MaterialTheme.colorScheme.outlineVariant,
+                        ),
                     ) {
-                        Text(
-                            target.displayName.ifBlank { "Telegram user" },
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        if (target.username.isNotBlank()) {
+                        Column(
+                            modifier = Modifier.padding(
+                                horizontal = 14.dp, vertical = 10.dp,
+                            ),
+                        ) {
                             Text(
-                                "@${target.username}",
-                                style = MaterialTheme.typography.bodySmall,
+                                target.displayName.ifBlank {
+                                    "Telegram user"
+                                },
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                color = MaterialTheme.colorScheme.onSurface,
                             )
+                            if (target.username.isNotBlank()) {
+                                Text(
+                                    "@${target.username}",
+                                    style = MaterialTheme.typography
+                                        .bodySmall,
+                                    color = MaterialTheme.colorScheme
+                                        .onSurfaceVariant,
+                                )
+                            }
                         }
                     }
                 }
@@ -1321,10 +1511,31 @@ internal fun FolderShareDialog(
                         modifier = Modifier
                             .fillMaxWidth()
                             .heightIn(max = 200.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         items(members!!, key = { it.userId }) { member ->
-                            Row(
+                            Card(
                                 modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(16.dp),
+                                colors = CardDefaults.cardColors(
+                                    containerColor = MaterialTheme
+                                        .colorScheme.surface,
+                                    contentColor = MaterialTheme
+                                        .colorScheme.onSurface,
+                                ),
+                                border = BorderStroke(
+                                    1.dp,
+                                    MaterialTheme.colorScheme
+                                        .outlineVariant,
+                                ),
+                            ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(
+                                        horizontal = 14.dp,
+                                        vertical = 8.dp,
+                                    ),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.SpaceBetween,
                             ) {
@@ -1356,6 +1567,7 @@ internal fun FolderShareDialog(
                                         )
                                     }
                                 }
+                            }
                             }
                         }
                     }
@@ -1501,8 +1713,8 @@ internal fun FolderCoverDialog(
                     )
                     else -> LazyVerticalGrid(
                         columns = GridCells.Fixed(3),
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
                         modifier = Modifier
                             .fillMaxWidth()
                             .heightIn(max = 360.dp),

@@ -222,6 +222,135 @@ data class VaultPartEntity(
     @ColumnInfo(defaultValue = "''") val sha256: String = "",
 )
 
+/**
+ * Phase 5 People: one face group. [centroid] is the L2-normalised mean
+ * embedding (FaceLogic codec) used to assign new faces; it is recomputed
+ * after merge/remove. Names/hidden are the user's corrections and are
+ * never overwritten by a scan. Account-scoped like every other row, so
+ * switching Telegram account never mixes people groups.
+ */
+@Entity(tableName = "people", primaryKeys = ["accountId", "personId"])
+data class PersonEntity(
+    val personId: String,
+    @ColumnInfo(defaultValue = "'default'") val accountId: String = "default",
+    @ColumnInfo(defaultValue = "''") val name: String = "",
+    @ColumnInfo(defaultValue = "0") val hidden: Boolean = false,
+    @ColumnInfo(defaultValue = "''") val coverFaceId: String = "",
+    val centroid: ByteArray? = null,
+    @ColumnInfo(defaultValue = "0") val faceCount: Int = 0,
+    @ColumnInfo(defaultValue = "0") val createdAtMs: Long = 0,
+    @ColumnInfo(defaultValue = "0") val updatedAtMs: Long = 0,
+) {
+    // ByteArray in a data class: identity equals/hashCode would break
+    // Flow distinct checks, so compare contents.
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is PersonEntity) return false
+        return personId == other.personId && accountId == other.accountId &&
+            name == other.name && hidden == other.hidden &&
+            coverFaceId == other.coverFaceId &&
+            (centroid?.contentEquals(other.centroid ?: ByteArray(0))
+                ?: (other.centroid == null)) &&
+            faceCount == other.faceCount &&
+            createdAtMs == other.createdAtMs &&
+            updatedAtMs == other.updatedAtMs
+    }
+
+    override fun hashCode(): Int {
+        var result = personId.hashCode()
+        result = 31 * result + accountId.hashCode()
+        result = 31 * result + name.hashCode()
+        result = 31 * result + hidden.hashCode()
+        result = 31 * result + coverFaceId.hashCode()
+        result = 31 * result + (centroid?.contentHashCode() ?: 0)
+        result = 31 * result + faceCount
+        return result
+    }
+}
+
+/**
+ * One detected face in one phone photo/video. A group photo has one
+ * row per person, so it appears in every person's group. [excluded]
+ * rows are faces the user removed as wrong: kept (unassigned) so a
+ * rescan does not put them back. BBox is normalised 0..1 of the
+ * upright image, for cover crops. Vault media never gets a row: the
+ * scan only reads MediaStore, Vault files are not in MediaStore.
+ */
+@Entity(
+    tableName = "faces",
+    primaryKeys = ["accountId", "faceId"],
+    indices = [
+        androidx.room.Index(value = ["accountId", "personId"]),
+        androidx.room.Index(value = ["accountId", "mediaKey"]),
+    ],
+)
+data class FaceEntity(
+    val faceId: String,
+    @ColumnInfo(defaultValue = "'default'") val accountId: String = "default",
+    @ColumnInfo(defaultValue = "''") val personId: String = "",
+    val mediaKey: String,
+    val uri: String,
+    @ColumnInfo(defaultValue = "''") val displayName: String = "",
+    /** "Photo" or "Video" (MediaKind name). */
+    @ColumnInfo(defaultValue = "'Photo'") val kind: String = "Photo",
+    @ColumnInfo(defaultValue = "0") val bboxLeft: Float = 0f,
+    @ColumnInfo(defaultValue = "0") val bboxTop: Float = 0f,
+    @ColumnInfo(defaultValue = "0") val bboxRight: Float = 0f,
+    @ColumnInfo(defaultValue = "0") val bboxBottom: Float = 0f,
+    /** FaceLogic-encoded 128-d embedding. */
+    val embedding: ByteArray? = null,
+    /** Cover quality score (face size); bigger is better. */
+    @ColumnInfo(defaultValue = "0") val quality: Float = 0f,
+    @ColumnInfo(defaultValue = "0") val dateTakenMs: Long = 0,
+    @ColumnInfo(defaultValue = "0") val excluded: Boolean = false,
+    @ColumnInfo(defaultValue = "0") val createdAtMs: Long = 0,
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is FaceEntity) return false
+        return faceId == other.faceId && accountId == other.accountId &&
+            personId == other.personId && mediaKey == other.mediaKey &&
+            uri == other.uri && displayName == other.displayName &&
+            kind == other.kind && bboxLeft == other.bboxLeft &&
+            bboxTop == other.bboxTop && bboxRight == other.bboxRight &&
+            bboxBottom == other.bboxBottom &&
+            (embedding?.contentEquals(other.embedding ?: ByteArray(0))
+                ?: (other.embedding == null)) &&
+            quality == other.quality && dateTakenMs == other.dateTakenMs &&
+            excluded == other.excluded && createdAtMs == other.createdAtMs
+    }
+
+    override fun hashCode(): Int {
+        var result = faceId.hashCode()
+        result = 31 * result + accountId.hashCode()
+        result = 31 * result + personId.hashCode()
+        result = 31 * result + mediaKey.hashCode()
+        result = 31 * result + (embedding?.contentHashCode() ?: 0)
+        return result
+    }
+}
+
+/**
+ * Face-scan bookkeeping for one MediaStore item: what makes the scan
+ * incremental and resumable. Only new/changed items are re-scanned;
+ * a killed/paused scan resumes from these rows. [state] is "done" or
+ * "failed" (failed rows are retried next run).
+ */
+@Entity(tableName = "scanned_media", primaryKeys = ["accountId", "mediaKey"])
+data class ScannedMediaEntity(
+    val mediaKey: String,
+    @ColumnInfo(defaultValue = "'default'") val accountId: String = "default",
+    val uri: String,
+    @ColumnInfo(defaultValue = "''") val displayName: String = "",
+    @ColumnInfo(defaultValue = "'Photo'") val kind: String = "Photo",
+    @ColumnInfo(defaultValue = "0") val sizeBytes: Long = 0,
+    @ColumnInfo(defaultValue = "0") val dateModifiedSeconds: Long = 0,
+    @ColumnInfo(defaultValue = "0") val dateTakenMs: Long = 0,
+    @ColumnInfo(defaultValue = "0") val faceCount: Int = 0,
+    @ColumnInfo(defaultValue = "'done'") val state: String = "done",
+    @ColumnInfo(defaultValue = "0") val scannedAtMs: Long = 0,
+)
+
 data class BackupCounts(
     val done: Int = 0,
     val pending: Int = 0,
@@ -662,6 +791,114 @@ abstract class IndexDao {
     @Query("DELETE FROM vault_parts WHERE accountId = :accountId")
     abstract suspend fun deleteVaultPartsForAccount(accountId: String)
 
+    // ---- Phase 5 People (face groups) ----
+
+    @Query(
+        "SELECT * FROM people WHERE accountId = :accountId " +
+            "ORDER BY hidden ASC, faceCount DESC, createdAtMs ASC",
+    )
+    abstract fun peopleFlowForAccount(accountId: String): Flow<List<PersonEntity>>
+
+    @Query("SELECT * FROM people WHERE accountId = :accountId")
+    abstract suspend fun peopleForAccount(accountId: String): List<PersonEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    abstract suspend fun upsertPerson(person: PersonEntity)
+
+    @Query(
+        "UPDATE people SET name = :name, updatedAtMs = :nowMs " +
+            "WHERE accountId = :accountId AND personId = :personId",
+    )
+    abstract suspend fun renamePerson(
+        accountId: String, personId: String, name: String, nowMs: Long,
+    )
+
+    @Query(
+        "UPDATE people SET hidden = :hidden, updatedAtMs = :nowMs " +
+            "WHERE accountId = :accountId AND personId = :personId",
+    )
+    abstract suspend fun setPersonHidden(
+        accountId: String, personId: String, hidden: Boolean, nowMs: Long,
+    )
+
+    @Query("DELETE FROM people WHERE accountId = :accountId AND personId = :personId")
+    abstract suspend fun deletePerson(accountId: String, personId: String)
+
+    @Query("DELETE FROM people WHERE accountId = :accountId")
+    abstract suspend fun deletePeopleForAccount(accountId: String)
+
+    @Query(
+        "SELECT * FROM faces WHERE accountId = :accountId AND excluded = 0 " +
+            "ORDER BY dateTakenMs DESC",
+    )
+    abstract fun facesFlowForAccount(accountId: String): Flow<List<FaceEntity>>
+
+    @Query("SELECT * FROM faces WHERE accountId = :accountId")
+    abstract suspend fun facesForAccount(accountId: String): List<FaceEntity>
+
+    @Query(
+        "SELECT * FROM faces WHERE accountId = :accountId AND personId = :personId " +
+            "AND excluded = 0",
+    )
+    abstract suspend fun facesForPerson(
+        accountId: String, personId: String,
+    ): List<FaceEntity>
+
+    @Query(
+        "SELECT * FROM faces WHERE accountId = :accountId AND mediaKey = :mediaKey",
+    )
+    abstract suspend fun facesForMedia(
+        accountId: String, mediaKey: String,
+    ): List<FaceEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    abstract suspend fun upsertFace(face: FaceEntity)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    abstract suspend fun upsertFaces(faces: List<FaceEntity>)
+
+    /** Merge: move every live face of the source person to the target. */
+    @Query(
+        "UPDATE faces SET personId = :targetId WHERE accountId = :accountId " +
+            "AND personId = :sourceId AND excluded = 0",
+    )
+    abstract suspend fun moveFacesToPerson(
+        accountId: String, sourceId: String, targetId: String,
+    )
+
+    /** Remove a wrong photo: excluded + unassigned, never re-added. */
+    @Query(
+        "UPDATE faces SET personId = '', excluded = 1 " +
+            "WHERE accountId = :accountId AND faceId = :faceId",
+    )
+    abstract suspend fun excludeFace(accountId: String, faceId: String)
+
+    @Query(
+        "DELETE FROM faces WHERE accountId = :accountId AND mediaKey = :mediaKey " +
+            "AND excluded = 0",
+    )
+    abstract suspend fun deleteLiveFacesForMedia(accountId: String, mediaKey: String)
+
+    @Query("DELETE FROM faces WHERE accountId = :accountId")
+    abstract suspend fun deleteFacesForAccount(accountId: String)
+
+    @Query("SELECT * FROM scanned_media WHERE accountId = :accountId")
+    abstract suspend fun scannedMediaForAccount(
+        accountId: String,
+    ): List<ScannedMediaEntity>
+
+    @Query(
+        "SELECT COUNT(*) FROM scanned_media WHERE accountId = :accountId " +
+            "AND state = 'done'",
+    )
+    abstract fun scannedCountFlowForAccount(accountId: String): Flow<Int>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    abstract suspend fun upsertScannedMedia(item: ScannedMediaEntity)
+
+    @Query("DELETE FROM scanned_media WHERE accountId = :accountId")
+    abstract suspend fun deleteScannedMediaForAccount(accountId: String)
+
     /**
      * Atomically replaces one folder's index rows after a rescan.
      * Delete+insert in separate transactions made the Gallery flash
@@ -696,8 +933,9 @@ abstract class IndexDao {
         BackupItemEntity::class, BackupFolderEntity::class,
         FilePartEntity::class, BackupPartEntity::class, AccountEntity::class,
         VaultEntity::class, VaultItemEntity::class, VaultPartEntity::class,
+        PersonEntity::class, FaceEntity::class, ScannedMediaEntity::class,
     ],
-    version = 6,
+    version = 7,
     exportSchema = false,
 )
 abstract class IndexDb : RoomDatabase() {
@@ -945,6 +1183,67 @@ abstract class IndexDb : RoomDatabase() {
             }
         }
 
+        /**
+         * Phase 5 (v7): People tables only. No existing table is
+         * altered or dropped, so the index, backup state and Vault
+         * rows survive untouched. The SQL list is exposed so a unit
+         * test can prove the migration is additive-only.
+         */
+        val MIGRATION_6_7_SQL: List<String> = listOf(
+            "CREATE TABLE IF NOT EXISTS `people` (" +
+                "`personId` TEXT NOT NULL, " +
+                "`accountId` TEXT NOT NULL DEFAULT 'default', " +
+                "`name` TEXT NOT NULL DEFAULT '', " +
+                "`hidden` INTEGER NOT NULL DEFAULT 0, " +
+                "`coverFaceId` TEXT NOT NULL DEFAULT '', " +
+                "`centroid` BLOB, " +
+                "`faceCount` INTEGER NOT NULL DEFAULT 0, " +
+                "`createdAtMs` INTEGER NOT NULL DEFAULT 0, " +
+                "`updatedAtMs` INTEGER NOT NULL DEFAULT 0, " +
+                "PRIMARY KEY(`accountId`, `personId`))",
+            "CREATE TABLE IF NOT EXISTS `faces` (" +
+                "`faceId` TEXT NOT NULL, " +
+                "`accountId` TEXT NOT NULL DEFAULT 'default', " +
+                "`personId` TEXT NOT NULL DEFAULT '', " +
+                "`mediaKey` TEXT NOT NULL, " +
+                "`uri` TEXT NOT NULL, " +
+                "`displayName` TEXT NOT NULL DEFAULT '', " +
+                "`kind` TEXT NOT NULL DEFAULT 'Photo', " +
+                "`bboxLeft` REAL NOT NULL DEFAULT 0, " +
+                "`bboxTop` REAL NOT NULL DEFAULT 0, " +
+                "`bboxRight` REAL NOT NULL DEFAULT 0, " +
+                "`bboxBottom` REAL NOT NULL DEFAULT 0, " +
+                "`embedding` BLOB, " +
+                "`quality` REAL NOT NULL DEFAULT 0, " +
+                "`dateTakenMs` INTEGER NOT NULL DEFAULT 0, " +
+                "`excluded` INTEGER NOT NULL DEFAULT 0, " +
+                "`createdAtMs` INTEGER NOT NULL DEFAULT 0, " +
+                "PRIMARY KEY(`accountId`, `faceId`))",
+            "CREATE INDEX IF NOT EXISTS `index_faces_accountId_personId` " +
+                "ON `faces` (`accountId`, `personId`)",
+            "CREATE INDEX IF NOT EXISTS `index_faces_accountId_mediaKey` " +
+                "ON `faces` (`accountId`, `mediaKey`)",
+            "CREATE TABLE IF NOT EXISTS `scanned_media` (" +
+                "`mediaKey` TEXT NOT NULL, " +
+                "`accountId` TEXT NOT NULL DEFAULT 'default', " +
+                "`uri` TEXT NOT NULL, " +
+                "`displayName` TEXT NOT NULL DEFAULT '', " +
+                "`kind` TEXT NOT NULL DEFAULT 'Photo', " +
+                "`sizeBytes` INTEGER NOT NULL DEFAULT 0, " +
+                "`dateModifiedSeconds` INTEGER NOT NULL DEFAULT 0, " +
+                "`dateTakenMs` INTEGER NOT NULL DEFAULT 0, " +
+                "`faceCount` INTEGER NOT NULL DEFAULT 0, " +
+                "`state` TEXT NOT NULL DEFAULT 'done', " +
+                "`scannedAtMs` INTEGER NOT NULL DEFAULT 0, " +
+                "PRIMARY KEY(`accountId`, `mediaKey`))",
+        )
+
+        val MIGRATION_6_7 = object : Migration(6, 7) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                MIGRATION_6_7_SQL.forEach { db.execSQL(it) }
+            }
+        }
+
         fun get(context: Context): IndexDb = instance ?: synchronized(this) {
             instance ?: Room.databaseBuilder(
                 context.applicationContext,
@@ -952,14 +1251,12 @@ abstract class IndexDb : RoomDatabase() {
                 "televault-index.db",
             ).addMigrations(
                 MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5,
-                MIGRATION_5_6,
+                MIGRATION_5_6, MIGRATION_6_7,
             )
-                // No destructive fallback: migrations cover v1 -> v6,
+                // No destructive fallback: migrations cover v1 -> v7,
                 // and an unknown schema must fail loudly instead of
                 // silently wiping the index, backup state and Vault
-                // rows. (Indices are deliberately not added: that
-                // needs a v7 migration + entity @Index change, which
-                // must be device-tested before it ships.)
+                // rows.
                 .build().also { instance = it }
         }
     }

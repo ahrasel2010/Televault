@@ -56,6 +56,13 @@
             </intent-filter>
         </activity>
 
+        <!-- Pause/Resume/Cancel actions on the Auto Backup progress
+             notification. Not exported: only this app's own
+             explicit-component PendingIntents can reach it. -->
+        <receiver
+            android:name=".backup.BackupActionReceiver"
+            android:exported="false" />
+
         <!-- WorkManager's foreground service must declare the dataSync
              type on Android 14+ (targetSdk 36), or setForeground with
              FOREGROUND_SERVICE_TYPE_DATA_SYNC throws. -->

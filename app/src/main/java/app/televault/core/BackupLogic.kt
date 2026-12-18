@@ -449,6 +449,68 @@ object BackupLogic {
         return true
     }
 
+    /**
+     * Pre-queue dedup gate (0.5.2): a pending item whose hash is
+     * already known AND already present in its target folder's
+     * freshly scanned Telegram index is done — it must not enter
+     * the queue count at all. This is what stops an update /
+     * re-enable from showing "4623 to back up" when 2000+ are
+     * already on Telegram: those count as already backed up, not
+     * as work. Hash present only in a DIFFERENT folder does not
+     * pass here; the worker's copy-to-folder path handles that.
+     * Unknown target folder (0) never passes: nothing is proven.
+     */
+    fun alreadyInTargetFolder(
+        sha256: String?,
+        targetChatId: Long,
+        hashesInTargetFolder: Set<String>,
+    ): Boolean =
+        !sha256.isNullOrBlank() && targetChatId != 0L &&
+            sha256 in hashesInTargetFolder
+
+    /**
+     * Guard for DONE re-verification: if a large share of DONE rows
+     * suddenly "lost" their Telegram copy in a folder that still
+     * exists, the index scan is incomplete — requeueing them all
+     * is exactly how duplicates get uploaded. In that case keep
+     * the DONE rows (the per-item hash gate still protects any
+     * genuinely pending file) and let the next full scan decide.
+     * A handful of missing copies is real (user deleted messages)
+     * and requeues normally. Folder-gone rows are not counted
+     * here; recreating a deleted folder is legitimate.
+     */
+    fun indexLooksIncomplete(doneCount: Int, missingHashCount: Int): Boolean {
+        if (missingHashCount <= 20) return false
+        if (doneCount <= 0) return false
+        return missingHashCount * 4 > doneCount
+    }
+
+    /** One indexed Telegram file, for duplicate-copy detection. */
+    data class IndexedCopy(
+        val chatId: Long,
+        val messageId: Long,
+        val sha256: String,
+        val trashed: Boolean,
+        val complete: Boolean,
+    )
+
+    /**
+     * Extra copies of the same content in the SAME folder (the
+     * duplicate-upload accident): keep the earliest message, every
+     * later complete, non-trashed copy with the same hash is an
+     * extra the user may remove. Same hash in different folders is
+     * intentional (source-folder copies) and never an extra.
+     * Blank hashes prove nothing and are ignored.
+     */
+    fun duplicateExtras(copies: List<IndexedCopy>): List<IndexedCopy> =
+        copies
+            .filter { it.sha256.isNotBlank() && !it.trashed && it.complete }
+            .groupBy { it.chatId to it.sha256 }
+            .values
+            .flatMap { group ->
+                group.sortedBy { it.messageId }.drop(1)
+            }
+
     /** Telegram's per-file limit: 2 GB free, 4 GB Premium. */
     fun maxUploadBytes(isPremium: Boolean): Long =
         if (isPremium) 4_000_000_000L else 2_000_000_000L

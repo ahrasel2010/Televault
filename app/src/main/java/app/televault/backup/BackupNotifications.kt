@@ -35,6 +35,28 @@ object BackupNotifications {
         }
     }
 
+    // Distinct request codes per action so the three broadcast
+    // PendingIntents never overwrite each other.
+    private const val REQUEST_PAUSE = 42011
+    private const val REQUEST_RESUME = 42012
+    private const val REQUEST_CANCEL = 42013
+
+    private fun actionIntent(
+        context: Context,
+        action: String,
+        requestCode: Int,
+    ): PendingIntent {
+        // Explicit component: BackupActionReceiver is not exported,
+        // so only this app's own PendingIntents can reach it.
+        val intent = Intent(context, BackupActionReceiver::class.java)
+            .setAction(action)
+        return PendingIntent.getBroadcast(
+            context, requestCode, intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or
+                PendingIntent.FLAG_IMMUTABLE,
+        )
+    }
+
     private fun openAppIntent(context: Context): PendingIntent {
         val intent = Intent(context, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP
@@ -54,7 +76,7 @@ object BackupNotifications {
             else -> "TeleVault backup"
         }
         val text = state.currentFileName.ifBlank { state.message }
-        return NotificationCompat.Builder(context, CHANNEL_ID)
+        val builder = NotificationCompat.Builder(context, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_backup)
             .setContentTitle(title)
             .setContentText(text)
@@ -66,7 +88,40 @@ object BackupNotifications {
                 state.finishedThisRun.coerceAtMost(state.totalToDo.coerceAtLeast(0)),
                 state.totalToDo <= 0,
             )
-            .build()
+        // Pause/Resume + Cancel straight from the notification
+        // (0.5.2), handled by BackupActionReceiver with exactly the
+        // same logic as the in-app buttons.
+        if (state.paused) {
+            builder.addAction(
+                android.R.drawable.ic_media_play,
+                "Resume",
+                actionIntent(
+                    context,
+                    BackupActionReceiver.ACTION_RESUME,
+                    REQUEST_RESUME,
+                ),
+            )
+        } else {
+            builder.addAction(
+                android.R.drawable.ic_media_pause,
+                "Pause",
+                actionIntent(
+                    context,
+                    BackupActionReceiver.ACTION_PAUSE,
+                    REQUEST_PAUSE,
+                ),
+            )
+        }
+        builder.addAction(
+            android.R.drawable.ic_menu_close_clear_cancel,
+            "Cancel",
+            actionIntent(
+                context,
+                BackupActionReceiver.ACTION_CANCEL,
+                REQUEST_CANCEL,
+            ),
+        )
+        return builder.build()
     }
 
     fun showProgress(context: Context, state: BackupProgressState) {

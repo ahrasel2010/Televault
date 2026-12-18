@@ -219,11 +219,17 @@ class BackupWorker(
         val db = IndexDb.get(context)
         val dao = db.dao()
         repository.ensureFoldersLoaded()
-        // Rebuild/refresh the hash index from Telegram before dedup
-        // decisions (once per process). A partial index would make
-        // already-backed-up files upload again; a failed scan must
-        // stop the run, not upload blind.
-        val scanResult = runCatching { repository.ensureFoldersScanned() }
+        // Rebuild the hash index from Telegram caption metadata
+        // before ANY dedup decision, fresh every run (0.5.2): the
+        // once-per-process cache can predate files uploaded earlier
+        // in this process or before an app update, and deciding
+        // from it queued 4623 files again after 2000+ were already
+        // backed up. A failed scan stops the run, never uploads
+        // blind.
+        BackupProgress.update {
+            it.copy(message = "Checking Telegram for already backed up files…")
+        }
+        val scanResult = runCatching { repository.forceRescanAllFolders() }
         if (scanResult.isFailure) {
             val summary = "Backup waiting: could not read your Telegram " +
                 "folders (${scanResult.exceptionOrNull()?.message}). Will retry."
@@ -301,6 +307,12 @@ class BackupWorker(
         }
         mergeScan(dao, scanned)
         reverifyDoneItems(repository, dao, scannedAll.map { it.mediaKey }.toSet())
+        // Pre-queue dedup (0.5.2): pending items whose known hash is
+        // already in their target folder on Telegram (fresh caption
+        // scan above) become DONE here, BEFORE the queue is counted
+        // — already-backed-up files show as "already backed up",
+        // never as thousands of files to upload again.
+        val alreadyBackedUp = markAlreadyBackedUp(dao)
 
         val queue = dao.backupQueueForAccount(accountId).filter { item ->
             item.attempts < MAX_AUTO_ATTEMPTS &&
@@ -342,6 +354,7 @@ class BackupWorker(
             it.copy(
                 totalToDo = queue.size,
                 finishedThisRun = 0,
+                alreadyBackedUp = alreadyBackedUp,
                 message = when {
                     queue.isNotEmpty() -> "Backing up…"
                     exhaustedCount > 0 ->
@@ -354,7 +367,11 @@ class BackupWorker(
                 },
             )
         }
-        Diagnostics.log("backup", "run started: ${queue.size} item(s) to do (manual=$manual)")
+        Diagnostics.log(
+            "backup",
+            "run started: ${queue.size} item(s) to do, " +
+                "$alreadyBackedUp already backed up (manual=$manual)",
+        )
 
         var uploaded = 0
         var duplicates = 0
@@ -458,7 +475,8 @@ class BackupWorker(
         trimCache(context)
         val summary = buildString {
             append("Backed up $uploaded new")
-            if (duplicates > 0) append(", $duplicates already on Telegram")
+            val alreadyTotal = duplicates + alreadyBackedUp
+            if (alreadyTotal > 0) append(", $alreadyTotal already on Telegram")
             if (failed > 0) append(", $failed failed (will retry)")
             if (exhaustedCount > 0 && failed == 0) {
                 append(
@@ -596,25 +614,54 @@ class BackupWorker(
             .groupBy({ it.chatId }, { it.sha256 })
             .mapValues { it.value.toSet() }
         val indexedHashes = indexedByFolder.values.flatten().toSet()
-        var requeued = 0
-        for (item in dao.backupItemsForAccount(accountId)) {
-            if (item.state != BackupItemState.DONE) continue
-            if (item.mediaKey !in scannedKeys) continue
+        val doneItems = dao.backupItemsForAccount(accountId).filter {
+            it.state == BackupItemState.DONE && it.mediaKey in scannedKeys
+        }
+        fun hashInPlace(item: BackupItemEntity): Boolean {
             val hash = item.sha256
             // The copy must exist in the item's own folder, not
             // merely somewhere: a duplicate elsewhere does not make
             // this folder's backup true (requeue copies it over).
-            val hashInPlace = hash != null && if (item.folderChatId != 0L) {
+            return hash != null && if (item.folderChatId != 0L) {
                 hash in (indexedByFolder[item.folderChatId] ?: emptySet())
             } else {
                 hash in indexedHashes
             }
+        }
+        // Mass-missing guard (0.5.2): if a large share of DONE rows
+        // lost their copy in folders that still exist, the index
+        // scan is incomplete — requeueing them all uploads
+        // duplicates. Keep those DONE rows; the per-item hash gate
+        // still protects genuinely pending files, and the next
+        // full scan re-decides. Folder-gone rows still requeue
+        // (recreating a deleted folder is legitimate).
+        val missingHashCount = doneItems.count { item ->
+            (item.folderChatId == 0L || item.folderChatId in knownFolders) &&
+                !hashInPlace(item)
+        }
+        val indexUntrusted = BackupLogic.indexLooksIncomplete(
+            doneCount = doneItems.size,
+            missingHashCount = missingHashCount,
+        )
+        if (indexUntrusted) {
+            Diagnostics.log(
+                "backup",
+                "$missingHashCount of ${doneItems.size} DONE item(s) missing " +
+                    "from the index; treating the scan as incomplete and " +
+                    "keeping DONE state instead of re-uploading duplicates",
+            )
+        }
+        var requeued = 0
+        for (item in doneItems) {
+            val hash = item.sha256
             val valid = hash != null && BackupLogic.doneStillValid(
                 itemFolderChatId = item.folderChatId,
                 knownFolderChatIds = knownFolders,
-                hashInIndex = hashInPlace,
+                hashInIndex = hashInPlace(item),
             )
-            if (!valid) {
+            val folderGone = item.folderChatId != 0L &&
+                item.folderChatId !in knownFolders
+            if (!valid && !(indexUntrusted && !folderGone)) {
                 dao.upsertBackupItem(
                     item.copy(
                         state = BackupItemState.PENDING,
@@ -639,6 +686,66 @@ class BackupWorker(
                 "requeued $requeued DONE item(s) whose Telegram copy is gone",
             )
         }
+    }
+
+    /**
+     * Marks pending/failed items DONE when their persisted hash is
+     * already present in the target folder's Telegram index (from
+     * the fresh caption scan at run start). No hashing, no upload,
+     * and they never enter the queue count. Items whose hash lives
+     * only in another folder stay queued: processItem copies the
+     * existing Telegram file over without re-uploading bytes.
+     * Returns how many were already backed up.
+     */
+    private suspend fun markAlreadyBackedUp(
+        dao: app.televault.data.IndexDao,
+    ): Int {
+        val indexedByFolder = dao.filesForAccount(accountId)
+            .filter {
+                it.trashedAtMs == 0L && it.sha256.isNotBlank() &&
+                    it.partsPresent >= it.partCount
+            }
+            .groupBy({ it.chatId }, { it.sha256 })
+            .mapValues { it.value.toSet() }
+        if (indexedByFolder.isEmpty()) return 0
+        val mappingChatByKey = dao.backupFoldersForAccount(accountId)
+            .associate { it.folderKey to it.chatId }
+        var marked = 0
+        val updates = ArrayList<BackupItemEntity>()
+        for (item in dao.backupQueueForAccount(accountId)) {
+            val folderKey = BackupLogic.sourceFolderKey(
+                item.volume,
+                item.bucketId,
+                runCatching { MediaKind.valueOf(item.kind) }
+                    .getOrDefault(MediaKind.File),
+            )
+            val targetChatId = item.folderChatId.takeIf { it != 0L }
+                ?: mappingChatByKey[folderKey] ?: 0L
+            if (BackupLogic.alreadyInTargetFolder(
+                    sha256 = item.sha256,
+                    targetChatId = targetChatId,
+                    hashesInTargetFolder =
+                        indexedByFolder[targetChatId] ?: emptySet(),
+                )
+            ) {
+                updates += item.copy(
+                    state = BackupItemState.DONE,
+                    folderChatId = targetChatId,
+                    attempts = 0,
+                    lastError = null,
+                    updatedAtMs = System.currentTimeMillis(),
+                )
+                marked++
+            }
+        }
+        updates.chunked(500).forEach { dao.upsertBackupItems(it) }
+        if (marked > 0) {
+            Diagnostics.log(
+                "backup",
+                "$marked file(s) already on Telegram; skipped before queue",
+            )
+        }
+        return marked
     }
 
     private suspend fun mergeScan(

@@ -65,6 +65,9 @@ fun AutoBackupCard(viewModel: AppViewModel) {
     val counts by viewModel.backupCounts.collectAsState()
     val sourceFolders by viewModel.sourceFolders.collectAsState()
     val sourceFoldersLoading by viewModel.sourceFoldersLoading.collectAsState()
+    val duplicateCount by viewModel.duplicateCount.collectAsState()
+    val duplicateBusy by viewModel.duplicateBusy.collectAsState()
+    var showRemoveDuplicates by remember { mutableStateOf(false) }
 
     var mediaAccess by remember { mutableStateOf(BackupPermissions.mediaAccess(context)) }
     var notifications by remember {
@@ -395,6 +398,11 @@ fun AutoBackupCard(viewModel: AppViewModel) {
                         if (progress.totalToDo > 0) {
                             append("${progress.finishedThisRun} of ${progress.totalToDo} done")
                         }
+                        if (progress.alreadyBackedUp > 0) {
+                            append(
+                                " • ${progress.alreadyBackedUp} already backed up",
+                            )
+                        }
                         if (progress.currentFileName.isNotBlank()) {
                             append(" • ${progress.currentFileName}")
                         }
@@ -434,6 +442,64 @@ fun AutoBackupCard(viewModel: AppViewModel) {
                     "\"Back up now\" starts immediately and ignores the schedule " +
                         "and charging rule, but still respects the network choice above.",
                     style = MaterialTheme.typography.bodySmall,
+                )
+            }
+
+            // ---- Duplicate copies cleanup ----
+            Text(
+                "Duplicate copies on Telegram",
+                style = MaterialTheme.typography.titleSmall,
+            )
+            Text(
+                when {
+                    duplicateBusy -> "Checking Telegram…"
+                    duplicateCount == null ->
+                        "If a file was uploaded twice into the same folder, " +
+                            "the extra copies can be removed. One copy of " +
+                            "each file always stays."
+                    duplicateCount == 0 -> "No duplicate copies found."
+                    else -> "$duplicateCount duplicate " +
+                        "cop${if (duplicateCount == 1) "y" else "ies"} found. " +
+                        "Removing keeps one copy of each file."
+                },
+                style = MaterialTheme.typography.bodySmall,
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(
+                    onClick = { viewModel.checkDuplicates() },
+                    enabled = !duplicateBusy && !progress.running,
+                ) { Text("Check for duplicates", maxLines = 1) }
+                if ((duplicateCount ?: 0) > 0) {
+                    Button(
+                        onClick = { showRemoveDuplicates = true },
+                        enabled = !duplicateBusy && !progress.running,
+                    ) { Text("Remove duplicates", maxLines = 1) }
+                }
+            }
+            if (showRemoveDuplicates) {
+                androidx.compose.material3.AlertDialog(
+                    onDismissRequest = { showRemoveDuplicates = false },
+                    title = { Text("Remove duplicate copies?") },
+                    text = {
+                        Text(
+                            "$duplicateCount extra cop" +
+                                "${if (duplicateCount == 1) "y" else "ies"} will be " +
+                                "deleted from Telegram. One copy of each file " +
+                                "stays, and backup will keep recognising it. " +
+                                "This cannot be undone.",
+                        )
+                    },
+                    confirmButton = {
+                        Button(onClick = {
+                            showRemoveDuplicates = false
+                            viewModel.removeDuplicates()
+                        }) { Text("Remove") }
+                    },
+                    dismissButton = {
+                        androidx.compose.material3.TextButton(
+                            onClick = { showRemoveDuplicates = false },
+                        ) { Text("Cancel") }
+                    },
                 )
             }
 

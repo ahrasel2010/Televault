@@ -192,6 +192,56 @@ class BackupDedupTest {
     }
 
     @Test
+    fun alreadyInTargetFolderSkipsQueue() {
+        val hashes = setOf("aaa", "bbb")
+        // Known hash already in the target folder: done, no queue.
+        assertTrue(BackupLogic.alreadyInTargetFolder("aaa", 42L, hashes))
+        // Hash only in another folder: not proven for this folder.
+        assertFalse(BackupLogic.alreadyInTargetFolder("ccc", 42L, hashes))
+        // Unknown target folder proves nothing.
+        assertFalse(BackupLogic.alreadyInTargetFolder("aaa", 0L, hashes))
+        // No hash yet: must hash first.
+        assertFalse(BackupLogic.alreadyInTargetFolder(null, 42L, hashes))
+        assertFalse(BackupLogic.alreadyInTargetFolder("", 42L, hashes))
+    }
+
+    @Test
+    fun massMissingDoneMeansIncompleteIndex() {
+        // A few deleted messages: real, requeue.
+        assertFalse(BackupLogic.indexLooksIncomplete(2000, 5))
+        assertFalse(BackupLogic.indexLooksIncomplete(2000, 20))
+        // Most DONE copies suddenly missing: scan incomplete,
+        // keep DONE instead of re-uploading duplicates.
+        assertTrue(BackupLogic.indexLooksIncomplete(2000, 1500))
+        assertTrue(BackupLogic.indexLooksIncomplete(100, 26))
+        assertFalse(BackupLogic.indexLooksIncomplete(100, 25))
+        assertFalse(BackupLogic.indexLooksIncomplete(0, 100))
+    }
+
+    @Test
+    fun duplicateExtrasKeepEarliestSameFolderOnly() {
+        fun copy(
+            chat: Long, msg: Long, hash: String,
+            trashed: Boolean = false, complete: Boolean = true,
+        ) = BackupLogic.IndexedCopy(chat, msg, hash, trashed, complete)
+        val extras = BackupLogic.duplicateExtras(
+            listOf(
+                copy(1, 10, "aaa"),
+                copy(1, 30, "aaa"), // extra
+                copy(1, 20, "aaa"), // extra
+                copy(2, 11, "aaa"), // other folder: intentional
+                copy(1, 12, "bbb"),
+                copy(1, 13, "bbb", trashed = true), // trashed: ignore
+                copy(1, 14, ""), // blank hash proves nothing
+                copy(1, 15, "", complete = true),
+                copy(1, 16, "ccc", complete = false),
+                copy(1, 17, "ccc", complete = false),
+            ),
+        )
+        assertEquals(listOf(20L, 30L), extras.map { it.messageId }.sorted())
+    }
+
+    @Test
     fun telegramSizeLimits() {
         assertFalse(BackupLogic.isTooLarge(2_000_000_000, isPremium = false))
         assertTrue(BackupLogic.isTooLarge(2_000_000_001, isPremium = false))

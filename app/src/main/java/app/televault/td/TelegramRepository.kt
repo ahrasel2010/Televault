@@ -3,6 +3,7 @@ package app.televault.td
 import android.content.Context
 import android.os.Build
 import app.televault.core.AccountLogic
+import app.televault.core.BackupLogic
 import app.televault.core.Diagnostics
 import app.televault.core.FileMeta
 import app.televault.core.GalleryLogic
@@ -2231,6 +2232,131 @@ class TelegramRepository(
     }
 
     /**
+     * Full fresh history scan of every folder, ignoring the
+     * once-per-process cache. Auto Backup runs this before any
+     * dedup decision (0.5.2): the cached index can predate files
+     * uploaded earlier in this process or in a previous version,
+     * and deciding from it is how already-backed-up files got
+     * queued (and uploaded) again after an update. Throws if any
+     * folder fails to scan — the caller must stop, not upload
+     * blind.
+     */
+    suspend fun forceRescanAllFolders() {
+        ensureFoldersLoaded()
+        foldersMutex.withLock {
+            var allOk = true
+            dao.foldersForAccount(accountStamp()).forEach { folder ->
+                runCatching { scanFolder(folder.chatId) }
+                    .onFailure {
+                        allOk = false
+                        Diagnostics.log(
+                            "folders",
+                            "force rescan ${folder.name} failed: ${it.message}",
+                        )
+                    }
+            }
+            foldersScanned = allOk
+            if (!allOk) {
+                throw IllegalStateException(
+                    "Some folders could not be scanned (connection?). " +
+                        "Tap Refresh / rescan when back online.",
+                )
+            }
+        }
+    }
+
+    /**
+     * Extra same-folder copies of identical content (duplicate
+     * uploads), from the local index. Keeps the earliest copy;
+     * see [BackupLogic.duplicateExtras]. Call after a rescan for
+     * a truthful count.
+     */
+    suspend fun duplicateCopies(): List<FileEntity> {
+        val accountId = accountStamp()
+        val files = dao.filesForAccount(accountId)
+        // Split-file extras are excluded: their part rows are
+        // shared by hash with the kept copy, so they cannot be
+        // removed safely (see deleteDuplicateCopies).
+        val extras = BackupLogic.duplicateExtras(
+            files.filter { it.partCount == 1 }.map {
+                BackupLogic.IndexedCopy(
+                    chatId = it.chatId,
+                    messageId = it.messageId,
+                    sha256 = it.sha256,
+                    trashed = it.trashedAtMs != 0L,
+                    complete = it.partsPresent >= it.partCount,
+                )
+            },
+        ).map { it.chatId to it.messageId }.toSet()
+        return files.filter { (it.chatId to it.messageId) in extras }
+    }
+
+    /**
+     * Removes duplicate extra copies from Telegram + index. Unlike
+     * a Gallery delete this writes NO backup tombstone: one copy
+     * stays, so the content is still backed up and future backup
+     * must keep recognising it. Split-file extras are skipped
+     * (their part rows are shared by hash with the kept copy).
+     * Returns how many extra copies were removed. Only ever
+     * called from the user's explicit tap.
+     */
+    suspend fun deleteDuplicateCopies(extras: List<FileEntity>): Int {
+        if (extras.isEmpty()) return 0
+        val client = requireClient()
+        val accountId = accountStamp()
+        var removed = 0
+        for ((chatId, group) in extras.groupBy { it.chatId }) {
+            val messageIds = ArrayList<Long>()
+            for (entity in group) {
+                if (entity.accountId != accountId) continue
+                if (entity.partCount > 1) {
+                    // Split copies share file_parts rows by hash with
+                    // the kept copy; deleting part messages safely
+                    // needs generation tracking the index does not
+                    // keep. Skip split extras rather than risk the
+                    // kept copy — they are rare and harmless.
+                    Diagnostics.log(
+                        "folders",
+                        "skipping split duplicate '${entity.name}' " +
+                            "(kept for safety)",
+                    )
+                    continue
+                } else {
+                    messageIds += entity.messageId
+                }
+            }
+            if (messageIds.isEmpty()) continue
+            try {
+                for (chunk in messageIds.distinct().chunked(100)) {
+                    client.send(
+                        TdApi.DeleteMessages(chatId, chunk.toLongArray(), true),
+                    )
+                }
+            } catch (e: TdException) {
+                Diagnostics.log(
+                    "folders",
+                    "duplicate cleanup in folder $chatId failed: ${e.message}",
+                )
+                continue
+            }
+            for (entity in group) {
+                if (entity.messageId in messageIds) {
+                    dao.deleteFile(accountId, chatId, entity.messageId)
+                    removed++
+                }
+            }
+        }
+        if (removed > 0) {
+            Diagnostics.log("folders", "removed $removed duplicate copie(s)")
+            // Index truth after deletion: rescan touched folders.
+            extras.map { it.chatId }.distinct().forEach { chatId ->
+                runCatching { scanFolder(chatId) }
+            }
+        }
+        return removed
+    }
+
+    /**
      * Returns the folder with [name], creating its private channel if
      * needed (Auto Backup source folders). Serialized so two runs can
      * never create duplicate channels for the same name. A folder whose
@@ -3149,9 +3275,23 @@ class TelegramRepository(
         )
         val partMessages = mutableListOf<PartMessage>()
         var fromMessageId = 0L
+        val seenMessageIds = HashSet<Long>()
         while (true) {
             val history = c.send(TdApi.GetChatHistory(chatId, fromMessageId, 0, 100, false))
             if (history.messages.isEmpty()) break
+            // Pagination integrity: a page that brings no new
+            // message while claiming to be full means history
+            // paging stalled — the index would silently miss older
+            // files, and backup dedup would re-upload them. Fail
+            // the scan instead of replacing the index with a
+            // partial one.
+            val newInPage = history.messages.count { seenMessageIds.add(it.id) }
+            if (newInPage == 0 && history.messages.size >= 100) {
+                throw IllegalStateException(
+                    "Folder history scan stalled in folder $chatId; " +
+                        "index kept unchanged.",
+                )
+            }
             for (message in history.messages) {
                 // Every media type counts, not only documents: Telegram
                 // can store an uploaded video as MessageVideo, and
@@ -3299,9 +3439,11 @@ class TelegramRepository(
             )
             return
         }
+        // History pages overlap by one message; one row per message.
+        val dedupedFound = found.distinctBy { it.messageId }
         // One transaction: observers see the old set or the new set,
         // never the empty gap between delete and insert.
-        dao.replaceFolderIndex(accountId, chatId, found, fileParts)
+        dao.replaceFolderIndex(accountId, chatId, dedupedFound, fileParts)
         Diagnostics.log("folders", "scanned folder $chatId: ${found.size} file(s)")
     }
 

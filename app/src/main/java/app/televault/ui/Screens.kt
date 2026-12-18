@@ -26,6 +26,8 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -89,19 +91,22 @@ import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.FileProvider
@@ -773,6 +778,62 @@ private fun MainScreen(
 
     val notice by viewModel.notice.collectAsState()
     val channelOpStatus by viewModel.repository.channelOpStatus.collectAsState()
+    // Collapsing transfer card (0.5.2): scrolling the tab content
+    // down shrinks TransferCard to a compact one-row card so the
+    // photos get the space; overscrolling at the top (or tapping
+    // the compact card) expands it again. The scroll accumulator is
+    // a plain holder, not Compose state: writing state on every
+    // scroll delta would recompose the whole screen per frame. Only
+    // the compact flag is state, and it flips once per direction.
+    var transferCompact by remember { mutableStateOf(false) }
+    val transferScroll = remember { TransferScrollAccumulator() }
+    val transferScrollConnection = remember(transferScroll) {
+        object : NestedScrollConnection {
+            override fun onPreScroll(
+                available: Offset,
+                source: NestedScrollSource,
+            ): Offset {
+                if (source == NestedScrollSource.UserInput) {
+                    if (available.y < 0f) {
+                        // Content moving up (scrolling down through
+                        // the photos): accumulate toward compact.
+                        transferScroll.downward += -available.y
+                        if (transferScroll.downward >
+                            TRANSFER_COMPACT_THRESHOLD_PX
+                        ) {
+                            transferCompact = true
+                        }
+                    } else if (available.y > 0f) {
+                        // Scrolling back toward the top only drains
+                        // the accumulator; expanding waits for the
+                        // top overscroll in onPostScroll, so the
+                        // card does not pop open mid-list.
+                        transferScroll.downward =
+                            (transferScroll.downward - available.y)
+                                .coerceAtLeast(0f)
+                    }
+                }
+                // Never consume: the list keeps every pixel.
+                return Offset.Zero
+            }
+
+            override fun onPostScroll(
+                consumed: Offset,
+                available: Offset,
+                source: NestedScrollSource,
+            ): Offset {
+                if (source == NestedScrollSource.UserInput &&
+                    available.y > 0f
+                ) {
+                    // Unconsumed downward drag = already at the top
+                    // and pulling further (overscroll): expand.
+                    transferScroll.downward = 0f
+                    transferCompact = false
+                }
+                return Offset.Zero
+            }
+        }
+    }
     Column(
         Modifier.fillMaxSize(),
         verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -795,8 +856,19 @@ private fun MainScreen(
         // overlay the tab content instead (below), so they never
         // move anything. The offline banner stays in flow: it can
         // persist, and overlaying it would cover tab headers.
-        TransferCard(viewModel)
-        Box(Modifier.weight(1f)) {
+        TransferCard(
+            viewModel,
+            compact = transferCompact,
+            onCompactChange = { compact ->
+                if (!compact) transferScroll.downward = 0f
+                transferCompact = compact
+            },
+        )
+        Box(
+            Modifier
+                .weight(1f)
+                .nestedScroll(transferScrollConnection),
+        ) {
             // Preserve each tab's state (scroll, filters, file-manager
             // folder) across switches. The Vault tab is excluded on
             // purpose: its sensitive entry state must not be retained.
@@ -1482,11 +1554,30 @@ private fun FilesTab(viewModel: AppViewModel, onExit: () -> Unit = {}) {
     }
 }
 
+/** Plain (non-state) scroll accumulator for the collapsing card. */
+private class TransferScrollAccumulator {
+    var downward: Float = 0f
+}
+
+/** Drag distance (px) scrolling down before the card compacts. */
+private const val TRANSFER_COMPACT_THRESHOLD_PX = 160f
+
 @Composable
-private fun TransferCard(viewModel: AppViewModel) {
+private fun TransferCard(
+    viewModel: AppViewModel,
+    compact: Boolean,
+    onCompactChange: (Boolean) -> Unit,
+) {
     val transfer by viewModel.repository.transfer.collectAsState()
     val backupProgress by viewModel.backupProgress.collectAsState()
     val backupRunning = backupProgress.running
+    // A fresh transfer always starts expanded: when the card goes
+    // away, forget the compact state the previous one ended in.
+    LaunchedEffect(transfer.phase == TransferPhase.Idle) {
+        if (transfer.phase == TransferPhase.Idle) {
+            onCompactChange(false)
+        }
+    }
     if (transfer.phase == TransferPhase.Idle) return
     // Finished cards dismiss themselves after a few seconds (unless
     // more files are queued behind them). Failed keeps its Retry
@@ -1501,31 +1592,125 @@ private fun TransferCard(viewModel: AppViewModel) {
             viewModel.dismissTransfer()
         }
     }
-    // FIXED HEIGHT in every phase. This card sits above the tab
-    // content, so any height change moves the whole screen. With a
-    // queue of small files the phase cycles Uploading -> Sent ->
-    // Uploading per file, and the old card changed height each time
-    // (button row present/absent, Close button appearing in the
-    // title row, message wrapping to a different line count), so
-    // the screen jumped constantly and text ghosted/overlapped.
-    // Now every slot is always composed at the same size:
-    //  - title row always includes the Close button slot (invisible
-    //    and disabled until a terminal phase),
+    // FIXED HEIGHT in every phase, and no animated/invisible slots
+    // (0.5.2 ghost fix). This card sits above the tab content, so
+    // any height change moves the whole screen; with a queue of
+    // small files the phase cycles Uploading -> Sent -> Uploading
+    // per file. The previous fix kept the height but swapped
+    // Outlined/filled/invisible-placeholder buttons per phase, and
+    // those swaps ghosted: buttons jumped and doubled on screen.
+    // Now both slots are ALWAYS the same visible OutlinedButton in
+    // every phase; only the label and enabled state change
+    // (Pause/Resume/Retry, Cancel; disabled but visible while
+    // Sending/Sent). The Close button is likewise always visible,
+    // just disabled until a terminal phase. The progress bar is a
+    // static Box, not LinearProgressIndicator, so no progress
+    // animation can ghost either. Every other slot is fixed-size:
+    //  - title is the file name only (the phase is in the message),
     //  - bytes/speed is always exactly one line,
     //  - message always reserves exactly two lines (tap a long
     //    message to expand it in full; that shift is user-initiated
-    //    and only matters for reading a failure reason),
-    //  - the button row always has two equal slots (invisible
-    //    placeholders where a phase has no button), so it is the
-    //    same height at any font scale and never clips on narrow
-    //    screens.
+    //    and only matters for reading a failure reason).
     // The card appearing (first file) and disappearing (dismiss /
-    // auto-dismiss) still shifts content once; nothing shifts while
-    // a queue is running.
+    // auto-dismiss) still shifts content once, and scrolling down
+    // compacts it on purpose (see MainScreen); nothing shifts
+    // while a queue is running.
     var messageExpanded by remember(
         transfer.fileName, transfer.phase,
     ) { mutableStateOf(false) }
     val messageLong = transfer.message.length > 60
+    val displayName = transfer.fileName.ifBlank { "Transfer" }
+    val slot1Label = when (transfer.phase) {
+        TransferPhase.Paused -> "Resume"
+        TransferPhase.Failed -> "Retry"
+        else -> "Pause"
+    }
+    val slot1Enabled = when (transfer.phase) {
+        TransferPhase.Uploading, TransferPhase.Paused -> true
+        TransferPhase.Failed -> transfer.retryableUpload
+        else -> false
+    }
+    val cancelEnabled = when (transfer.phase) {
+        TransferPhase.Uploading, TransferPhase.RateLimited,
+        TransferPhase.Paused, TransferPhase.Failed,
+        -> true
+        else -> false
+    }
+    fun onSlot1() {
+        when (transfer.phase) {
+            TransferPhase.Uploading ->
+                if (backupRunning) {
+                    viewModel.pauseBackup()
+                } else {
+                    viewModel.repository.pauseUpload()
+                }
+            TransferPhase.Paused, TransferPhase.Failed ->
+                if (backupRunning) {
+                    viewModel.resumeBackup()
+                } else {
+                    viewModel.repository.resumeUpload()
+                }
+            else -> Unit
+        }
+    }
+    fun onCancel() {
+        if (backupRunning) {
+            viewModel.cancelBackup()
+        } else {
+            viewModel.repository.cancelUpload()
+        }
+    }
+    if (compact) {
+        // Compact one-row card while the user scrolls the content
+        // below. Direct switch, deliberately NO AnimatedContent /
+        // crossfade / animateContentSize: animating between the two
+        // card shapes is what ghosted the buttons. Tapping the card
+        // (anywhere except its buttons) expands it again.
+        Card(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable { onCompactChange(false) },
+        ) {
+            Column(
+                Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        displayName,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        style = MaterialTheme.typography.bodyMedium,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Text(
+                        "${(transfer.fraction * 100).toInt()}%",
+                        maxLines = 1,
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                    OutlinedButton(
+                        onClick = { onSlot1() },
+                        enabled = slot1Enabled,
+                        contentPadding = PaddingValues(
+                            horizontal = 10.dp, vertical = 4.dp,
+                        ),
+                    ) { Text(slot1Label, maxLines = 1) }
+                    OutlinedButton(
+                        onClick = { onCancel() },
+                        enabled = cancelEnabled,
+                        contentPadding = PaddingValues(
+                            horizontal = 10.dp, vertical = 4.dp,
+                        ),
+                    ) { Text("Cancel", maxLines = 1) }
+                }
+                TransferProgressBar(transfer.fraction, height = 3.dp)
+            }
+        }
+        return
+    }
     Card(modifier = Modifier.fillMaxWidth()) {
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Row(
@@ -1534,7 +1719,7 @@ private fun TransferCard(viewModel: AppViewModel) {
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
-                    "${transfer.fileName} — ${transfer.phase}",
+                    displayName,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
@@ -1542,19 +1727,11 @@ private fun TransferCard(viewModel: AppViewModel) {
                 TextButton(
                     onClick = { viewModel.dismissTransfer() },
                     enabled = transfer.isTerminal,
-                    modifier = if (transfer.isTerminal) {
-                        Modifier
-                    } else {
-                        Modifier.alpha(0f).clearAndSetSemantics { }
-                    },
                 ) {
                     Text("✕ Close", maxLines = 1)
                 }
             }
-            LinearProgressIndicator(
-                progress = { transfer.fraction },
-                modifier = Modifier.fillMaxWidth(),
-            )
+            TransferProgressBar(transfer.fraction)
             Text(
                 "${formatBytes(transfer.doneBytes)} / ${formatBytes(transfer.totalBytes)}" +
                     "  •  ${formatSpeed(transfer.speedBps)}",
@@ -1574,65 +1751,27 @@ private fun TransferCard(viewModel: AppViewModel) {
                 },
             )
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                // Slot 1: Pause / Resume / Retry, or an invisible
-                // placeholder of identical size.
-                when (transfer.phase) {
-                    TransferPhase.Uploading -> OutlinedButton(
-                        onClick = {
-                            if (backupRunning) {
-                                viewModel.pauseBackup()
-                            } else {
-                                viewModel.repository.pauseUpload()
-                            }
-                        },
-                        modifier = Modifier.weight(1f),
-                    ) { Text("Pause", maxLines = 1, overflow = TextOverflow.Ellipsis) }
-                    TransferPhase.Paused, TransferPhase.Failed -> {
-                        if (transfer.phase == TransferPhase.Paused ||
-                            transfer.retryableUpload
-                        ) {
-                            Button(
-                                onClick = {
-                                    if (backupRunning) {
-                                        viewModel.resumeBackup()
-                                    } else {
-                                        viewModel.repository.resumeUpload()
-                                    }
-                                },
-                                modifier = Modifier.weight(1f),
-                            ) {
-                                Text(
-                                    if (transfer.phase == TransferPhase.Paused) {
-                                        "Resume"
-                                    } else {
-                                        "Retry upload"
-                                    },
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                        } else {
-                            TransferPlaceholderButton(Modifier.weight(1f))
-                        }
-                    }
-                    else -> TransferPlaceholderButton(Modifier.weight(1f))
+                OutlinedButton(
+                    onClick = { onSlot1() },
+                    enabled = slot1Enabled,
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Text(
+                        slot1Label,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                 }
-                // Slot 2: Cancel while the transfer can be cancelled,
-                // otherwise an invisible placeholder.
-                when (transfer.phase) {
-                    TransferPhase.Uploading, TransferPhase.RateLimited,
-                    TransferPhase.Paused, TransferPhase.Failed,
-                    -> OutlinedButton(
-                        onClick = {
-                            if (backupRunning) {
-                                viewModel.cancelBackup()
-                            } else {
-                                viewModel.repository.cancelUpload()
-                            }
-                        },
-                        modifier = Modifier.weight(1f),
-                    ) { Text("Cancel", maxLines = 1, overflow = TextOverflow.Ellipsis) }
-                    else -> TransferPlaceholderButton(Modifier.weight(1f))
+                OutlinedButton(
+                    onClick = { onCancel() },
+                    enabled = cancelEnabled,
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Text(
+                        "Cancel",
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                 }
             }
         }
@@ -1640,18 +1779,30 @@ private fun TransferCard(viewModel: AppViewModel) {
 }
 
 /**
- * Invisible, disabled button occupying exactly one transfer-card
- * button slot, so phases without that button keep the card the
- * same height. Removed from semantics so screen readers and focus
- * never land on it.
+ * Static (non-animated) progress bar for the transfer card.
+ * LinearProgressIndicator animates between values, and with the
+ * phase cycling per queued file that animation ghosted over the
+ * card; this plain Box pair just draws the current fraction.
  */
 @Composable
-private fun TransferPlaceholderButton(modifier: Modifier = Modifier) {
-    OutlinedButton(
-        onClick = {},
-        enabled = false,
-        modifier = modifier.alpha(0f).clearAndSetSemantics { },
-    ) { Text("Pause", maxLines = 1, overflow = TextOverflow.Ellipsis) }
+private fun TransferProgressBar(
+    fraction: Float,
+    height: Dp = 4.dp,
+) {
+    Box(
+        Modifier
+            .fillMaxWidth()
+            .height(height)
+            .clip(RoundedCornerShape(50))
+            .background(MaterialTheme.colorScheme.surfaceVariant),
+    ) {
+        Box(
+            Modifier
+                .fillMaxHeight()
+                .fillMaxWidth(fraction.coerceIn(0f, 1f))
+                .background(MaterialTheme.colorScheme.primary),
+        )
+    }
 }
 
 @OptIn(ExperimentalLayoutApi::class)

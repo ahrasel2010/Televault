@@ -11,6 +11,8 @@ data class BackupProgressState(
     val paused: Boolean = false,
     val totalToDo: Int = 0,
     val finishedThisRun: Int = 0,
+    /** Files already on Telegram, skipped before the queue count. */
+    val alreadyBackedUp: Int = 0,
     val currentFileName: String = "",
     val currentFileBytesDone: Long = 0,
     val currentFileBytesTotal: Long = 0,

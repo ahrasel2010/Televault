@@ -1533,6 +1533,57 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         if (repository.isBackupTransferActive()) repository.cancelUpload()
     }
 
+    // ---- Duplicate copies on Telegram (0.5.2 cleanup) ----
+
+    /** null = not checked yet; otherwise extra same-folder copies. */
+    private val _duplicateCount = MutableStateFlow<Int?>(null)
+    val duplicateCount: StateFlow<Int?> = _duplicateCount.asStateFlow()
+    private val _duplicateBusy = MutableStateFlow(false)
+    val duplicateBusy: StateFlow<Boolean> = _duplicateBusy.asStateFlow()
+
+    /** Fresh Telegram scan, then count duplicate extra copies. */
+    fun checkDuplicates() {
+        if (_duplicateBusy.value) return
+        _duplicateBusy.value = true
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                repository.forceRescanAllFolders()
+                repository.duplicateCopies().size
+            }.onSuccess { count ->
+                _duplicateCount.value = count
+                _notice.value = if (count == 0) {
+                    "No duplicate copies on Telegram."
+                } else {
+                    "$count duplicate cop${if (count == 1) "y" else "ies"} " +
+                        "found on Telegram. One copy of each file is kept."
+                }
+            }.onFailure {
+                _notice.value = "Duplicate check failed: ${it.message}"
+            }
+            _duplicateBusy.value = false
+        }
+    }
+
+    /** User-confirmed removal of duplicate extras; keeps one copy. */
+    fun removeDuplicates() {
+        if (_duplicateBusy.value) return
+        _duplicateBusy.value = true
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                val extras = repository.duplicateCopies()
+                repository.deleteDuplicateCopies(extras)
+            }.onSuccess { removed ->
+                _duplicateCount.value = repository.duplicateCopies().size
+                _notice.value =
+                    "Removed $removed duplicate cop${if (removed == 1) "y" else "ies"}. " +
+                        "One copy of each file remains on Telegram."
+            }.onFailure {
+                _notice.value = "Duplicate removal failed: ${it.message}"
+            }
+            _duplicateBusy.value = false
+        }
+    }
+
     val transfer: StateFlow<TransferState> get() = repository.transfer
 
     fun isTransferActive(): Boolean = when (repository.transfer.value.phase) {

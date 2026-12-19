@@ -51,6 +51,7 @@ import androidx.compose.material3.Button
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -778,6 +779,10 @@ private fun MainScreen(
 
     val notice by viewModel.notice.collectAsState()
     val channelOpStatus by viewModel.repository.channelOpStatus.collectAsState()
+    // Auto refresh on app open (0.5.4): visible proof the scan
+    // was queued / is running, overlay so it never shifts layout.
+    val autoRefreshStatus by
+        viewModel.repository.autoRefreshStatus.collectAsState()
     // Collapsing transfer card (0.5.2): scrolling the tab content
     // down shrinks TransferCard to a compact one-row card so the
     // photos get the space; overscrolling at the top (or tapping
@@ -901,7 +906,9 @@ private fun MainScreen(
             // Overlay banners (see note above TransferCard): drawn
             // over the tab content, zero layout shift when they come
             // or go mid-upload. Notice stays until OK is tapped.
-            if (channelOpStatus != null || notice != null) {
+            if (channelOpStatus != null || notice != null ||
+                autoRefreshStatus != null
+            ) {
                 Column(
                     Modifier
                         .align(Alignment.TopCenter)
@@ -909,6 +916,29 @@ private fun MainScreen(
                         .padding(horizontal = 8.dp, vertical = 8.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
+                    if (autoRefreshStatus != null) {
+                        Card(modifier = Modifier.fillMaxWidth()) {
+                            Row(
+                                Modifier.padding(
+                                    horizontal = 12.dp, vertical = 8.dp,
+                                ),
+                                verticalAlignment =
+                                    Alignment.CenterVertically,
+                                horizontalArrangement =
+                                    Arrangement.spacedBy(10.dp),
+                            ) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    strokeWidth = 2.dp,
+                                )
+                                Text(
+                                    autoRefreshStatus!!,
+                                    style = MaterialTheme
+                                        .typography.bodySmall,
+                                )
+                            }
+                        }
+                    }
                     if (channelOpStatus != null) {
                         Card(modifier = Modifier.fillMaxWidth()) {
                             Text(

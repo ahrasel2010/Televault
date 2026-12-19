@@ -265,8 +265,7 @@ class AutoRefreshLogicTest {
         lastMs: Long = 0L,
         fresh: Boolean = true,
         running: Boolean = false,
-        busy: Boolean = false,
-    ) = GalleryLogic.shouldAutoRefresh(nowMs, lastMs, fresh, running, busy)
+    ) = GalleryLogic.shouldAutoRefresh(nowMs, lastMs, fresh, running)
 
     @Test
     fun firstForegroundRefreshes() {
@@ -307,10 +306,17 @@ class AutoRefreshLogicTest {
     }
 
     @Test
-    fun neverDuplicatesOrFightsTransfer() {
+    fun neverDuplicates() {
         assertFalse(decide(running = true))
-        assertFalse(decide(busy = true))
         assertFalse(decide(fresh = false, running = true))
-        assertFalse(decide(fresh = false, busy = true))
+    }
+
+    @Test
+    fun firstOpenNeverThrottled() {
+        // 0.5.4: first open in a process (no scan yet) always
+        // refreshes, fresh flag or not; busy transfer/backup is
+        // handled by the pending queue, not by dropping here.
+        assertTrue(decide(lastMs = 0L, fresh = true))
+        assertTrue(decide(lastMs = 0L, fresh = false))
     }
 }

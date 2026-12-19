@@ -70,21 +70,22 @@ object GalleryLogic {
      * only, so with the process kept alive (HyperOS) reopening the
      * app showed the stale index until a manual Refresh / rescan.
      *
-     * Never while a refresh is already running (no duplicate scans)
-     * and never mid-transfer (the upload itself indexes/scans its
-     * folder when it lands, and a full rescan competing with a
-     * backup only slows both). A stale index ([indexFresh] false —
-     * never scanned, or the last scan failed offline) always
-     * retries, throttle or not, so coming back online heals itself.
+     * Never while a refresh is already running (no duplicate scans).
+     * A busy transfer/backup does NOT cancel the request (0.5.4):
+     * the repository keeps it pending and runs it when the transfer
+     * ends, so a long backup cannot swallow every app-open refresh.
+     * Likewise a request that arrives before login/connection is
+     * pending, not dropped. This function only answers the throttle
+     * question; [lastAutoRefreshMs] 0 (first open in this process)
+     * always refreshes, so the throttle can never skip first open.
      */
     fun shouldAutoRefresh(
         nowMs: Long,
         lastAutoRefreshMs: Long,
         indexFresh: Boolean,
         alreadyRunning: Boolean,
-        transferBusy: Boolean,
     ): Boolean {
-        if (alreadyRunning || transferBusy) return false
+        if (alreadyRunning) return false
         if (lastAutoRefreshMs == 0L) return true
         val gap = if (indexFresh) {
             AUTO_REFRESH_MIN_INTERVAL_MS

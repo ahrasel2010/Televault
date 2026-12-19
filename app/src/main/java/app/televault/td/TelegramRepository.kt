@@ -300,13 +300,13 @@ class TelegramRepository(
                     is TdApi.ConnectionStateWaitingForNetwork -> "Waiting for network"
                     else -> update.state.javaClass.simpleName
                 }
-                // Connection back after an offline spell: heal a
-                // stale index without waiting for a manual refresh.
-                // Throttled inside, and a fresh index is left alone
-                // unless the throttle window has passed.
-                if (!wasConnected && _connection.value == "Connected" &&
-                    !foldersScanned
-                ) {
+                // Connection back: run any refresh that was
+                // requested while Connecting/Updating/offline.
+                // 0.5.3 only did this for a stale index, so with a
+                // fresh-flagged index the app-open request that
+                // arrived during "Updating…" was lost for good.
+                // Pending/throttle logic inside decides.
+                if (!wasConnected && _connection.value == "Connected") {
                     autoRefreshOnForeground()
                 }
             }
@@ -459,9 +459,18 @@ class TelegramRepository(
             ensureFoldersLoaded()
             // Gallery index refresh; Auto Backup does not wait for this
             // unless the local index is empty (fresh restore).
+            val loginAccount = accountStamp()
             scope.launch {
                 runCatching { ensureFoldersScanned() }
                     .onFailure { Diagnostics.log("folders", "scan failed: ${it.message}") }
+                // This login scan counts as the auto refresh: a
+                // foreground request queued during login must not
+                // immediately rescan everything a second time.
+                // Account-guarded: a switch mid-scan must not stamp
+                // the new account as freshly scanned.
+                if (accountStamp() == loginAccount) {
+                    lastAutoRefreshMs = System.currentTimeMillis()
+                }
                 // Trash retention + offline copies, once the index is fresh.
                 runCatching { purgeExpiredTrash() }
                 runCatching { syncOfflineFiles() }
@@ -617,6 +626,9 @@ class TelegramRepository(
         val accountId = accountStamp()
         val storeToClear = secretStore
         val isBackupTarget = AccountStore.backupTargetSlot(context) == slotId
+        // Synchronous: a queued auto refresh must not survive into
+        // the wipe and re-queue against the next login.
+        cancelAutoRefresh()
         scope.launch {
             // Stop every piece of old-session work first: a flood
             // retry or pending channel op must never execute against
@@ -2193,11 +2205,33 @@ class TelegramRepository(
     @Volatile private var foldersLoaded = false
     @Volatile private var foldersScanned = false
 
-    // Auto refresh (0.5.3): one background rescan at a time,
-    // throttled so picker/permission resumes do not rescan.
+    // Auto refresh (0.5.3, pending queue 0.5.4): one background
+    // rescan at a time, throttled so picker/permission resumes do
+    // not rescan. A request that cannot run yet (login not ready,
+    // connection Updating/offline, backup/transfer running, folder
+    // scan already holding foldersMutex) stays PENDING and runs
+    // as soon as it can — 0.5.3 returned early in all those cases
+    // and the refresh simply never happened.
     private val autoRefreshLock = Any()
     private var autoRefreshJob: Job? = null
+    private var autoRefreshPending = false
+    // Bumped on every scheduler launch and every cancel: a stale
+    // scheduler's finally must never clear the status, relaunch,
+    // or stamp the timestamp of its replacement.
+    private var autoRefreshGeneration = 0
     @Volatile private var lastAutoRefreshMs = 0L
+
+    /** Scan aborted because a transfer/backup started mid-scan. */
+    private class AutoRefreshDeferred : Exception()
+
+    /**
+     * "Refreshing…" / "Refresh queued…" for the UI overlay, null
+     * when no auto refresh is queued or running. The user must be
+     * able to SEE that opening the app started a scan.
+     */
+    private val _autoRefreshStatus = MutableStateFlow<String?>(null)
+    val autoRefreshStatus: StateFlow<String?> =
+        _autoRefreshStatus.asStateFlow()
 
     /**
      * App opened / returned to the foreground (or the connection
@@ -2213,60 +2247,211 @@ class TelegramRepository(
      * stale index retries on the next foreground / reconnect
      * instead of raising a fatal error over a usable cache.
      */
-    /** Stops a running auto refresh (account switch/close/reset). */
+    /** Stops a running/queued auto refresh (account switch/close/reset). */
     private fun cancelAutoRefresh() {
         synchronized(autoRefreshLock) {
+            autoRefreshGeneration++
+            autoRefreshPending = false
             autoRefreshJob?.cancel()
             autoRefreshJob = null
             lastAutoRefreshMs = 0L
         }
+        _autoRefreshStatus.value = null
     }
 
+    /** Launches the scheduler; caller must hold autoRefreshLock. */
+    private fun launchAutoRefreshSchedulerLocked() {
+        val generation = ++autoRefreshGeneration
+        autoRefreshJob = scope.launch {
+            autoRefreshScheduler(generation)
+        }
+    }
+
+    /**
+     * Records an auto-refresh request and makes sure the scheduler
+     * is running. Never drops the request: if login/connection is
+     * not ready yet, a backup/transfer is running, or another
+     * folder scan holds foldersMutex, the request stays pending
+     * (status shows "Refresh queued…") and runs when it can. The
+     * only request dropped is one arriving within the throttle
+     * window of a scan that just completed with a fresh index —
+     * that scan already saw the files.
+     */
     fun autoRefreshOnForeground() {
-        if (_authState.value != AuthState.Ready || _me.value == null) return
-        // Offline: the cached index + offline banner are the honest
-        // state, and a scan request with no timeout would hold
-        // foldersMutex (manual refresh, backup rescan) hostage
-        // until the network returns. The connection-ready trigger
-        // retries the moment it does.
-        if (!isConnected) return
         synchronized(autoRefreshLock) {
-            val now = System.currentTimeMillis()
-            val running = autoRefreshJob?.isActive == true
-            if (!GalleryLogic.shouldAutoRefresh(
-                    nowMs = now,
-                    lastAutoRefreshMs = lastAutoRefreshMs,
-                    indexFresh = foldersScanned,
-                    alreadyRunning = running,
-                    transferBusy = isTransferBusy() ||
-                        isBackupTransferActive(),
-                )
-            ) {
+            if (autoRefreshJob?.isActive == true) {
+                // Coalesce into the running scheduler; it re-checks
+                // pending after the current scan/wait.
+                autoRefreshPending = true
                 return
             }
-            lastAutoRefreshMs = now
-            autoRefreshJob = scope.launch {
+            val now = System.currentTimeMillis()
+            if (foldersScanned && lastAutoRefreshMs != 0L &&
+                now - lastAutoRefreshMs <
+                    GalleryLogic.AUTO_REFRESH_MIN_INTERVAL_MS
+            ) {
+                Diagnostics.log(
+                    "folders",
+                    "auto refresh skipped: index scanned " +
+                        "${(now - lastAutoRefreshMs) / 1000}s ago",
+                )
+                return
+            }
+            autoRefreshPending = true
+            _autoRefreshStatus.value = "Refresh queued\u2026"
+            Diagnostics.log("folders", "auto refresh requested")
+            launchAutoRefreshSchedulerLocked()
+        }
+    }
+
+    /**
+     * Waits until a pending auto refresh can run, runs it, and
+     * repeats while requests keep arriving. Polling (2s) instead
+     * of hooking every state change: login, connection, transfer
+     * end and mutex release are four different signals, and a
+     * missed one is exactly how 0.5.3 lost the refresh.
+     */
+    private suspend fun autoRefreshScheduler(generation: Int) {
+        var lastDeferReason: String? = null
+        try {
+            while (true) {
+                val pending = synchronized(autoRefreshLock) {
+                    autoRefreshPending
+                }
+                if (!pending) return
+                val now = System.currentTimeMillis()
+                val deferReason = when {
+                    _authState.value != AuthState.Ready ||
+                        _me.value == null ->
+                        "waiting for login"
+                    !isConnected ->
+                        "waiting for connection (${_connection.value})"
+                    isTransferBusy() || isBackupTransferActive() ||
+                        app.televault.backup.BackupProgress
+                            .state.value.running ->
+                        "waiting for transfer/backup to finish"
+                    foldersMutex.isLocked ->
+                        "waiting for another folder scan"
+                    !GalleryLogic.shouldAutoRefresh(
+                        nowMs = now,
+                        lastAutoRefreshMs = lastAutoRefreshMs,
+                        indexFresh = foldersScanned,
+                        alreadyRunning = false,
+                    ) -> if (foldersScanned) {
+                        // Scanned moments ago (e.g. the login scan):
+                        // this request is already satisfied.
+                        synchronized(autoRefreshLock) {
+                            autoRefreshPending = false
+                        }
+                        Diagnostics.log(
+                            "folders",
+                            "auto refresh already satisfied by " +
+                                "recent scan",
+                        )
+                        return
+                    } else {
+                        "waiting to retry a failed scan"
+                    }
+                    else -> null
+                }
+                if (deferReason != null) {
+                    if (deferReason != lastDeferReason) {
+                        lastDeferReason = deferReason
+                        Diagnostics.log(
+                            "folders",
+                            "auto refresh deferred: $deferReason",
+                        )
+                    }
+                    _autoRefreshStatus.value =
+                        "Refresh queued\u2026 ($deferReason)"
+                    delay(2_000)
+                    continue
+                }
+                synchronized(autoRefreshLock) {
+                    autoRefreshPending = false
+                }
+                lastDeferReason = null
+                lastAutoRefreshMs = now
+                _autoRefreshStatus.value = "Refreshing\u2026"
+                Diagnostics.log("folders", "auto refresh scan started")
                 try {
-                    autoRefreshFolders()
+                    val folderCount = autoRefreshFolders()
+                    Diagnostics.log(
+                        "folders",
+                        "auto refresh done: $folderCount folder(s) " +
+                            "rescanned",
+                    )
+                } catch (e: AutoRefreshDeferred) {
+                    // A transfer/backup started mid-scan: re-queue
+                    // instead of scanning alongside it.
+                    synchronized(autoRefreshLock) {
+                        autoRefreshPending = true
+                    }
+                    Diagnostics.log(
+                        "folders",
+                        "auto refresh re-queued: transfer/backup " +
+                            "started during scan",
+                    )
                 } catch (e: kotlinx.coroutines.CancellationException) {
                     throw e
                 } catch (e: Exception) {
                     Diagnostics.log(
-                        "folders", "auto refresh failed: ${e.message}",
+                        "folders",
+                        "auto refresh failed: " +
+                            "${e.javaClass.simpleName}: ${e.message}",
                     )
+                } finally {
+                    synchronized(autoRefreshLock) {
+                        if (generation == autoRefreshGeneration) {
+                            lastAutoRefreshMs =
+                                System.currentTimeMillis()
+                        }
+                    }
                 }
+            }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } finally {
+            synchronized(autoRefreshLock) {
+                if (generation == autoRefreshGeneration) {
+                    if (autoRefreshPending) {
+                        // A request landed while this scheduler was
+                        // exiting; hand it to a fresh scheduler
+                        // instead of leaving it queued forever.
+                        launchAutoRefreshSchedulerLocked()
+                    } else {
+                        // Null the handle inside the lock, before
+                        // this job completes: a request arriving
+                        // after this point launches its own
+                        // scheduler instead of coalescing into a
+                        // dying one and being lost.
+                        autoRefreshJob = null
+                        _autoRefreshStatus.value = null
+                    }
+                }
+                // Stale generation (cancelled/replaced): touch
+                // nothing — the replacement owns handle + status.
             }
         }
     }
 
-    private suspend fun autoRefreshFolders() {
+    private suspend fun autoRefreshFolders(): Int {
         val accountAtStart = accountStamp()
+        var folderCount = 0
         foldersMutex.withLock {
             // Registry first: folders created elsewhere (or by a
             // backup run) must exist before their history scans.
             syncFolders(scan = false)
             var allOk = true
-            dao.foldersForAccount(accountStamp()).forEach { folder ->
+            val folders = dao.foldersForAccount(accountStamp())
+            folderCount = folders.size
+            folders.forEach { folder ->
+                if (isTransferBusy() || isBackupTransferActive() ||
+                    app.televault.backup.BackupProgress
+                        .state.value.running
+                ) {
+                    throw AutoRefreshDeferred()
+                }
                 try {
                     scanFolder(folder.chatId)
                 } catch (e: kotlinx.coroutines.CancellationException) {
@@ -2295,6 +2480,7 @@ class TelegramRepository(
             }
         }
         resumePendingChannelOps()
+        return folderCount
     }
 
     fun refreshFolders() {
@@ -2302,9 +2488,15 @@ class TelegramRepository(
         // history of folders already known locally.
         foldersLoaded = false
         foldersScanned = false
+        val accountAtStart = accountStamp()
         scope.launch {
             runCatching { ensureFoldersScanned() }
-                .onSuccess { _fatalError.value = null }
+                .onSuccess {
+                    if (accountStamp() == accountAtStart) {
+                        lastAutoRefreshMs = System.currentTimeMillis()
+                    }
+                    _fatalError.value = null
+                }
                 .onFailure {
                     Diagnostics.log("folders", "sync failed: ${it.message}")
                     _fatalError.value =
@@ -2329,6 +2521,7 @@ class TelegramRepository(
     suspend fun ensureFoldersScanned() {
         ensureFoldersLoaded()
         if (foldersScanned) return
+        val accountAtStart = accountStamp()
         foldersMutex.withLock {
             if (foldersScanned) return
             var allOk = true
@@ -2340,8 +2533,11 @@ class TelegramRepository(
                     }
             }
             // A failed scan (offline login) must not mark the index
-            // fresh forever; next refresh retries.
-            foldersScanned = allOk
+            // fresh forever; next refresh retries. Account-guarded:
+            // never mark a switched-to account as scanned.
+            if (accountStamp() == accountAtStart) {
+                foldersScanned = allOk
+            }
             if (!allOk) {
                 throw IllegalStateException(
                     "Some folders could not be scanned (connection?). " +

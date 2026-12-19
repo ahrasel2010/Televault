@@ -37,9 +37,13 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.foundation.layout.width
+import androidx.compose.material.icons.filled.Send
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.Icons
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -438,48 +442,50 @@ internal fun SearchScreen(
 
         if (markedFiles.isNotEmpty()) {
             val allOffline = markedFiles.all { it.offline }
-            Card(modifier = Modifier.fillMaxWidth()) {
-                Column(
-                    Modifier.padding(10.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    Text(
-                        "${markedFiles.size} selected",
-                        style = MaterialTheme.typography.titleSmall,
-                    )
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        Text(
-                            "Make available offline",
-                            modifier = Modifier.weight(1f),
-                        )
-                        Switch(
-                            checked = allOffline,
-                            onCheckedChange = { offline ->
-                                markedFiles.forEach { file ->
-                                    viewModel.setFileOffline(file, offline)
-                                }
-                            },
-                        )
-                    }
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp),
-                    ) {
-                        OutlinedButton(onClick = { showShare = true }) {
-                            Text("Share to Telegram")
-                        }
-                        Button(
-                            onClick = { confirmTrash = true },
-                        ) { Text("Trash") }
-                        OutlinedButton(onClick = { marked = emptySet() }) {
-                            Text("Clear")
-                        }
-                    }
-                }
-            }
+            SelectionToolbar(
+                title = "${markedFiles.size} selected",
+                collapseSignal = searchGridState.isScrollInProgress,
+                primary = listOf(
+                    SelectionAction(
+                        label = "Select all",
+                        icon = SelectAllSelectionIcon,
+                        onClick = {
+                            marked = results.map { phase3FileKey(it) }.toSet()
+                        },
+                    ),
+                    SelectionAction(
+                        label = "Share to Telegram",
+                        icon = Icons.Filled.Send,
+                        onClick = { showShare = true },
+                    ),
+                    SelectionAction(
+                        label = "Trash",
+                        icon = Icons.Filled.Delete,
+                        destructive = true,
+                        onClick = { confirmTrash = true },
+                    ),
+                    SelectionAction(
+                        label = "Clear selection",
+                        icon = Icons.Filled.Close,
+                        onClick = { marked = emptySet() },
+                    ),
+                ),
+                more = listOf(
+                    SelectionAction(
+                        label = if (allOffline) {
+                            "Offline off"
+                        } else {
+                            "Offline on"
+                        },
+                        icon = OfflineSelectionIcon,
+                        onClick = {
+                            markedFiles.forEach { file ->
+                                viewModel.setFileOffline(file, !allOffline)
+                            }
+                        },
+                    ),
+                ),
+            )
         }
 
         val matchedPeopleForChips = remember(peopleState, queryText) {
@@ -825,6 +831,7 @@ private fun TrashDialog(viewModel: AppViewModel, onDismiss: () -> Unit) {
     var kindFilter by remember { mutableStateOf<MediaKind?>(null) }
     var marked by remember { mutableStateOf<Set<String>>(emptySet()) }
     var confirmDeleteMarked by remember { mutableStateOf(false) }
+    val trashGridState = rememberLazyGridState()
     var confirmEmpty by remember { mutableStateOf(false) }
     val nowMs = remember { System.currentTimeMillis() }
     val sorted = remember(trash) { trash.sortedBy { it.trashedAtMs } }
@@ -884,50 +891,77 @@ private fun TrashDialog(viewModel: AppViewModel, onDismiss: () -> Unit) {
                             )
                         }
                     }
-                    Text(
-                        if (markedFiles.isEmpty()) {
-                            "Tap or long-press a file to select it."
-                        } else {
-                            "${markedFiles.size} selected"
-                        },
-                        style = MaterialTheme.typography.bodySmall,
-                    )
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp),
-                    ) {
-                        OutlinedButton(
-                            onClick = {
-                                marked = visible.map { phase3FileKey(it) }.toSet()
-                            },
-                            enabled = visible.isNotEmpty(),
-                        ) { Text("Select all") }
-                        OutlinedButton(
-                            onClick = { marked = emptySet() },
-                            enabled = markedFiles.isNotEmpty(),
-                        ) { Text("Clear") }
-                        Button(
-                            onClick = {
-                                viewModel.restoreFromTrash(markedFiles)
-                                marked = emptySet()
-                            },
-                            enabled = markedFiles.isNotEmpty(),
-                        ) { Text("Restore") }
-                        TextButton(
-                            onClick = { confirmDeleteMarked = true },
-                            enabled = markedFiles.isNotEmpty(),
+                    if (markedFiles.isEmpty()) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             Text(
-                                "Delete permanently",
-                                color = MaterialTheme.colorScheme.error,
+                                "Tap or long-press a file to select it.",
+                                style = MaterialTheme.typography.bodySmall,
+                                modifier = Modifier.weight(1f),
+                            )
+                            SelectionToolbar(
+                                title = "",
+                                modifier = Modifier.width(64.dp),
+                                primary = listOf(
+                                    SelectionAction(
+                                        label = "Select all",
+                                        icon = SelectAllSelectionIcon,
+                                        enabled = visible.isNotEmpty(),
+                                        onClick = {
+                                            marked = visible
+                                                .map { phase3FileKey(it) }
+                                                .toSet()
+                                        },
+                                    ),
+                                ),
                             )
                         }
+                    } else {
+                        SelectionToolbar(
+                            title = "${markedFiles.size} selected",
+                            collapseSignal =
+                                trashGridState.isScrollInProgress,
+                            primary = listOf(
+                                SelectionAction(
+                                    label = "Select all",
+                                    icon = SelectAllSelectionIcon,
+                                    enabled = visible.isNotEmpty(),
+                                    onClick = {
+                                        marked = visible
+                                            .map { phase3FileKey(it) }
+                                            .toSet()
+                                    },
+                                ),
+                                SelectionAction(
+                                    label = "Restore",
+                                    icon = RestoreSelectionIcon,
+                                    onClick = {
+                                        viewModel.restoreFromTrash(markedFiles)
+                                        marked = emptySet()
+                                    },
+                                ),
+                                SelectionAction(
+                                    label = "Delete permanently",
+                                    icon = Icons.Filled.Delete,
+                                    destructive = true,
+                                    onClick = { confirmDeleteMarked = true },
+                                ),
+                                SelectionAction(
+                                    label = "Clear selection",
+                                    icon = Icons.Filled.Close,
+                                    onClick = { marked = emptySet() },
+                                ),
+                            ),
+                        )
                     }
                     if (visible.isEmpty()) {
                         Text("No files of this type in Trash.")
                     } else {
                         LazyVerticalGrid(
                             columns = GridCells.Fixed(3),
+                            state = trashGridState,
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                             verticalArrangement = Arrangement.spacedBy(8.dp),
                             modifier = Modifier

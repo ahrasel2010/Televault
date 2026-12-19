@@ -59,6 +59,10 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.TextButton
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.ExitToApp
+import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -1062,59 +1066,123 @@ private fun VaultContent(
         }
 
         if (selectedRecords.isNotEmpty()) {
-            Card(modifier = Modifier.fillMaxWidth()) {
-                Column(Modifier.padding(10.dp)) {
-                    Text("${selectedRecords.size} selected")
-                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        if (!showTrash) {
-                            TextButton(onClick = {
-                                vault.touch()
-                                selectedRecords.forEach {
-                                    vault.exportItem(it, removeFromVault = true)
-                                }
-                                selected = emptySet()
-                            }) { Text("Move out") }
-                            TextButton(onClick = {
-                                selectedRecords.forEach {
-                                    vault.exportItem(it, removeFromVault = false)
-                                }
-                                selected = emptySet()
-                            }) { Text("Export copy") }
-                            TextButton(onClick = {
-                                vault.touch()
-                                vault.setTrashed(selectedRecords, true)
-                                selected = emptySet()
-                            }) { Text("Trash") }
-                            // Pending items can be deleted directly
-                            // (or trashed first, above).
-                            val pendingSelected = selectedRecords.filter {
-                                it.messageId == 0L && it.parts.isEmpty()
-                            }
-                            if (pendingSelected.isNotEmpty()) {
-                                TextButton(onClick = {
-                                    confirmDelete = pendingSelected
-                                }) { Text("Delete pending") }
-                            }
-                        } else {
-                            TextButton(onClick = {
-                                vault.setTrashed(selectedRecords, false)
-                                selected = emptySet()
-                            }) { Text("Restore") }
-                            TextButton(onClick = {
-                                confirmDelete = selectedRecords
-                            }) { Text("Delete permanently") }
-                        }
-                        if (selectedRecords.size == 1) {
-                            TextButton(onClick = {
-                                renaming = selectedRecords.first()
-                            }) { Text("Rename/album") }
-                        }
-                        TextButton(onClick = { selected = emptySet() }) {
-                            Text("Clear")
+            val pendingSelected = selectedRecords.filter {
+                it.messageId == 0L && it.parts.isEmpty()
+            }
+            SelectionToolbar(
+                title = "${selectedRecords.size} selected",
+                collapseSignal = vaultGridState.isScrollInProgress,
+                primary = buildList {
+                    add(
+                        SelectionAction(
+                            label = "Select all",
+                            icon = SelectAllSelectionIcon,
+                            onClick = {
+                                selected = visible.map { it.itemId }.toSet()
+                            },
+                        ),
+                    )
+                    if (!showTrash) {
+                        add(
+                            SelectionAction(
+                                label = "Move out",
+                                icon = Icons.Filled.ExitToApp,
+                                onClick = {
+                                    vault.touch()
+                                    selectedRecords.forEach {
+                                        vault.exportItem(
+                                            it, removeFromVault = true,
+                                        )
+                                    }
+                                    selected = emptySet()
+                                },
+                            ),
+                        )
+                        add(
+                            SelectionAction(
+                                label = "Trash",
+                                icon = Icons.Filled.Delete,
+                                destructive = true,
+                                onClick = {
+                                    vault.touch()
+                                    vault.setTrashed(selectedRecords, true)
+                                    selected = emptySet()
+                                },
+                            ),
+                        )
+                    } else {
+                        add(
+                            SelectionAction(
+                                label = "Restore",
+                                icon = RestoreSelectionIcon,
+                                onClick = {
+                                    vault.setTrashed(selectedRecords, false)
+                                    selected = emptySet()
+                                },
+                            ),
+                        )
+                        add(
+                            SelectionAction(
+                                label = "Delete permanently",
+                                icon = Icons.Filled.Delete,
+                                destructive = true,
+                                onClick = {
+                                    confirmDelete = selectedRecords
+                                },
+                            ),
+                        )
+                    }
+                    add(
+                        SelectionAction(
+                            label = "Clear selection",
+                            icon = Icons.Filled.Close,
+                            onClick = { selected = emptySet() },
+                        ),
+                    )
+                },
+                more = buildList {
+                    if (!showTrash) {
+                        add(
+                            SelectionAction(
+                                label = "Export copy",
+                                icon = CopySelectionIcon,
+                                onClick = {
+                                    selectedRecords.forEach {
+                                        vault.exportItem(
+                                            it, removeFromVault = false,
+                                        )
+                                    }
+                                    selected = emptySet()
+                                },
+                            ),
+                        )
+                        // Pending items can be deleted directly
+                        // (or trashed first, above).
+                        if (pendingSelected.isNotEmpty()) {
+                            add(
+                                SelectionAction(
+                                    label = "Delete pending",
+                                    icon = Icons.Filled.Delete,
+                                    destructive = true,
+                                    onClick = {
+                                        confirmDelete = pendingSelected
+                                    },
+                                ),
+                            )
                         }
                     }
-                }
-            }
+                    add(
+                        SelectionAction(
+                            label = "Rename/album",
+                            icon = Icons.Filled.Edit,
+                            enabled = selectedRecords.size == 1,
+                            onClick = {
+                                renaming = selectedRecords.first()
+                            },
+                        ),
+                    )
+                },
+            )
         }
 
         if (visible.isEmpty()) {

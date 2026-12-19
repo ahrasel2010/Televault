@@ -55,6 +55,9 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.Icons
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -684,45 +687,61 @@ fun FileManagerScreen(
         }
 
         if (selection.isNotEmpty()) {
-            Card(modifier = Modifier.fillMaxWidth()) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(2.dp),
-                ) {
-                    Text(
-                        "${selection.size} selected",
-                        style = MaterialTheme.typography.titleSmall,
-                    )
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(2.dp),
-                    ) {
-                        TextButton(onClick = { uploadSelected() }) {
-                            Text("Upload")
-                        }
-                        TextButton(onClick = {
+            SelectionToolbar(
+                title = "${selection.size} selected",
+                collapseSignal = listState.isScrollInProgress,
+                primary = listOf(
+                    SelectionAction(
+                        label = "Upload",
+                        icon = UploadSelectionIcon,
+                        onClick = { uploadSelected() },
+                    ),
+                    SelectionAction(
+                        label = "Copy",
+                        icon = CopySelectionIcon,
+                        onClick = {
                             setClipboard(FmClipboard(
                                 selection.map { File(it) }, cut = false,
                             ))
                             selection = emptyList()
                             onNotice("Copied. Open a folder and tap Paste.")
-                        }) { Text("Copy") }
-                        TextButton(onClick = {
+                        },
+                    ),
+                    SelectionAction(
+                        label = "Cut",
+                        icon = CutSelectionIcon,
+                        onClick = {
                             setClipboard(FmClipboard(
                                 selection.map { File(it) }, cut = true,
                             ))
                             selection = emptyList()
                             onNotice("Cut. Open a folder and tap Paste.")
-                        }) { Text("Cut") }
-                        TextButton(onClick = {
+                        },
+                    ),
+                    SelectionAction(
+                        label = "Delete",
+                        icon = Icons.Filled.Delete,
+                        destructive = true,
+                        onClick = {
                             deleteTargets = selection.map { File(it) }
-                        }) { Text("Delete") }
-                        TextButton(onClick = { selection = emptyList() }) {
-                            Text("Clear")
-                        }
-                    }
-                }
-            }
+                        },
+                    ),
+                    SelectionAction(
+                        label = "Clear selection",
+                        icon = Icons.Filled.Close,
+                        onClick = { selection = emptyList() },
+                    ),
+                ),
+                more = listOf(
+                    SelectionAction(
+                        label = "Select all",
+                        icon = SelectAllSelectionIcon,
+                        onClick = {
+                            selection = visible.map { it.path }
+                        },
+                    ),
+                ),
+            )
         }
 
         when {

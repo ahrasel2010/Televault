@@ -78,6 +78,9 @@ import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -2076,95 +2079,127 @@ private fun GalleryScreen(viewModel: AppViewModel) {
         }
 
         if (markedFiles.isNotEmpty()) {
-            Card(modifier = Modifier.fillMaxWidth()) {
-                Column(
-                    Modifier.padding(10.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    Text(
-                        "${markedFiles.size} selected" +
-                            if (downloadingSelection) " • downloading…" else "",
-                        style = MaterialTheme.typography.titleSmall,
-                    )
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp),
-                    ) {
-                        OutlinedButton(
-                            onClick = { marked = visible.map { fileKey(it) }.toSet() },
-                        ) { Text("Select all") }
-                        OutlinedButton(onClick = { marked = emptySet() }) {
-                            Text("Clear")
-                        }
-                        OutlinedButton(
-                            onClick = { downloadThen(markedFiles, "download") },
-                            enabled = !downloadingSelection,
-                        ) { Text("Download") }
-                        OutlinedButton(
-                            onClick = { downloadThen(markedFiles, "share") },
-                            enabled = !downloadingSelection,
-                        ) { Text("Share") }
-                        OutlinedButton(
-                            onClick = { downloadThen(markedFiles, "open") },
-                            enabled = !downloadingSelection && markedFiles.size == 1,
-                        ) { Text("Open") }
-                        OutlinedButton(
-                            onClick = { renameTarget = markedFiles.firstOrNull() },
-                            enabled = markedFiles.size == 1,
-                        ) { Text("Rename") }
-                        OutlinedButton(
-                            onClick = { detailsTarget = markedFiles.firstOrNull() },
-                            enabled = markedFiles.size == 1,
-                        ) { Text("Details") }
-                        OutlinedButton(onClick = { showShareToTelegram = true }) {
-                            Text("Share to Telegram")
-                        }
-                        OutlinedButton(
-                            onClick = {
-                                // One target for all: mixed
-                                // selections turn fully on (or
-                                // fully off), never half-flipped.
-                                val target =
-                                    !markedFiles.all { it.offline }
-                                markedFiles.forEach {
-                                    viewModel.setFileOffline(it, target)
-                                }
+            // Compact icon toolbar (0.5.5): one slim row so the photos
+            // stay visible; the rest is behind the expand chevron and
+            // folds away again when the grid scrolls.
+            val allMarkedOffline = markedFiles.all { it.offline }
+            SelectionToolbar(
+                // Spinner (busy) shows downloading; keeping the
+                // title short stops the count itself ellipsizing
+                // on a narrow screen next to six icon buttons.
+                title = "${markedFiles.size} selected",
+                busy = downloadingSelection,
+                collapseSignal = galleryGridState.isScrollInProgress,
+                primary = listOf(
+                    SelectionAction(
+                        label = "Select all",
+                        icon = SelectAllSelectionIcon,
+                        onClick = {
+                            marked = visible.map { fileKey(it) }.toSet()
+                        },
+                    ),
+                    SelectionAction(
+                        label = "Download",
+                        icon = DownloadSelectionIcon,
+                        enabled = !downloadingSelection,
+                        onClick = { downloadThen(markedFiles, "download") },
+                    ),
+                    SelectionAction(
+                        label = "Share",
+                        icon = Icons.Filled.Share,
+                        enabled = !downloadingSelection,
+                        onClick = { downloadThen(markedFiles, "share") },
+                    ),
+                    SelectionAction(
+                        label = "Delete",
+                        icon = Icons.Filled.Delete,
+                        destructive = true,
+                        onClick = { showDeleteConfirm = true },
+                    ),
+                    SelectionAction(
+                        label = "Clear selection",
+                        icon = Icons.Filled.Close,
+                        onClick = { marked = emptySet() },
+                    ),
+                ),
+                more = listOf(
+                    SelectionAction(
+                        label = "Open",
+                        icon = OpenSelectionIcon,
+                        enabled = !downloadingSelection &&
+                            markedFiles.size == 1,
+                        onClick = { downloadThen(markedFiles, "open") },
+                    ),
+                    SelectionAction(
+                        label = "Rename",
+                        icon = Icons.Filled.Edit,
+                        enabled = markedFiles.size == 1,
+                        onClick = {
+                            renameTarget = markedFiles.firstOrNull()
+                        },
+                    ),
+                    SelectionAction(
+                        label = "Details",
+                        icon = Icons.Filled.Info,
+                        enabled = markedFiles.size == 1,
+                        onClick = {
+                            detailsTarget = markedFiles.firstOrNull()
+                        },
+                    ),
+                    SelectionAction(
+                        label = "Share to Telegram",
+                        icon = Icons.Filled.Send,
+                        onClick = { showShareToTelegram = true },
+                    ),
+                    SelectionAction(
+                        label = if (allMarkedOffline) {
+                            "Offline off"
+                        } else {
+                            "Offline on"
+                        },
+                        icon = OfflineSelectionIcon,
+                        onClick = {
+                            // One target for all: mixed
+                            // selections turn fully on (or
+                            // fully off), never half-flipped.
+                            val target = !allMarkedOffline
+                            markedFiles.forEach {
+                                viewModel.setFileOffline(it, target)
+                            }
+                            marked = emptySet()
+                        },
+                    ),
+                    SelectionAction(
+                        label = "Move to Vault",
+                        icon = Icons.Filled.Lock,
+                        onClick = {
+                            if (viewModel.vault.isUnlocked) {
+                                val album = folders.firstOrNull {
+                                    it.chatId == markedFiles.first().chatId
+                                }?.name ?: ""
+                                viewModel.vault.importTeleVaultFiles(
+                                    markedFiles, album,
+                                )
                                 marked = emptySet()
-                            },
-                        ) { Text("Offline on/off") }
-                        OutlinedButton(
-                            onClick = {
-                                if (viewModel.vault.isUnlocked) {
-                                    val album = folders.firstOrNull {
-                                        it.chatId == markedFiles.first().chatId
-                                    }?.name ?: ""
-                                    viewModel.vault.importTeleVaultFiles(
-                                        markedFiles, album,
-                                    )
-                                    marked = emptySet()
-                                    viewModel.showNotice(
-                                        "Moving to Vault — watch it in the Vault.",
-                                    )
-                                } else {
-                                    viewModel.showNotice(
-                                        "Open the Vault (Home > Private Vault) " +
-                                        "and unlock it " +
-                                            "first, then move files in. If " +
-                                            "auto-lock is Immediately, " +
-                                            "leaving the Vault locks it - " +
-                                            "add from inside the Vault, or " +
-                                            "set auto-lock to 1 minute in " +
-                                            "Vault Settings.",
-                                    )
-                                }
-                            },
-                        ) { Text("Move to Vault") }
-                        Button(onClick = { showDeleteConfirm = true }) {
-                            Text("Delete")
-                        }
-                    }
-                }
-            }
+                                viewModel.showNotice(
+                                    "Moving to Vault — watch it in the Vault.",
+                                )
+                            } else {
+                                viewModel.showNotice(
+                                    "Open the Vault (Home > Private Vault) " +
+                                    "and unlock it " +
+                                        "first, then move files in. If " +
+                                        "auto-lock is Immediately, " +
+                                        "leaving the Vault locks it - " +
+                                        "add from inside the Vault, or " +
+                                        "set auto-lock to 1 minute in " +
+                                        "Vault Settings.",
+                                )
+                            }
+                        },
+                    ),
+                ),
+            )
         } else if (visible.isNotEmpty()) {
             Text(
                 "Long-press a photo/video/file to select it for delete, " +

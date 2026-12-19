@@ -12,6 +12,11 @@ import android.os.Build
 import android.os.Environment
 import android.provider.Settings
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
@@ -66,6 +71,7 @@ import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
@@ -482,7 +488,7 @@ fun FileManagerScreen(
     // pane instead of resetting to the top on return.
     val listState = rememberLazyListState()
     val breadcrumbScroll = rememberScrollState()
-    var headerExpanded by remember { mutableStateOf(true) }
+    var headerExpanded by rememberSaveable { mutableStateOf(true) }
     var menuOpen by remember { mutableStateOf(false) }
     // Folder navigation starts at the top, not wherever the previous
     // folder was scrolled to — but the first composition (returning
@@ -499,10 +505,32 @@ fun FileManagerScreen(
         // Keep the deepest crumb visible on long paths.
         breadcrumbScroll.animateScrollTo(breadcrumbScroll.maxValue)
     }
-    LaunchedEffect(listState.firstVisibleItemIndex) {
-        val index = listState.firstVisibleItemIndex
-        if (index == 0) headerExpanded = true
-        if (index > 4) headerExpanded = false
+    // Same hysteresis as the Cloud/Search collapsing header, read
+    // through snapshotFlow so scrolling does not recompose the
+    // screen per item: fold once scrolled down, unfold only back
+    // at the exact top after scrolling stops (a barely-scrollable
+    // folder must not flicker fold/unfold as the viewport grows).
+    LaunchedEffect(listState) {
+        snapshotFlow {
+            Triple(
+                listState.firstVisibleItemIndex,
+                listState.firstVisibleItemScrollOffset,
+                listState.isScrollInProgress,
+            )
+        }.collect { (index, offset, scrolling) ->
+            when {
+                index > 4 -> headerExpanded = false
+                index == 0 && offset == 0 && !scrolling ->
+                    headerExpanded = true
+            }
+        }
+    }
+    // Empty/loading/error list has nothing to scroll: never strand
+    // the search/Paste/Up row folded with no way to bring it back.
+    LaunchedEffect(visible.isEmpty(), loading, loadError) {
+        if (visible.isEmpty() || loading || loadError != null) {
+            headerExpanded = true
+        }
     }
 
     if (!hasAccess) {
@@ -635,7 +663,14 @@ fun FileManagerScreen(
             }
         }
 
-        if (headerExpanded) {
+        // Search/actions row folds away smoothly while scrolling
+        // (headerExpanded flips on list position above) and returns
+        // at the top, same collapsing behaviour as Cloud/Search.
+        AnimatedVisibility(
+            visible = headerExpanded,
+            enter = expandVertically() + fadeIn(),
+            exit = shrinkVertically() + fadeOut(),
+        ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,

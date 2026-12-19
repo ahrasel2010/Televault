@@ -1975,6 +1975,25 @@ private fun GalleryScreen(viewModel: AppViewModel) {
         }
     }
     val galleryGridState = rememberLazyGridState()
+    // Collapsing header card (0.5.6): scrolling the photos up folds
+    // the Cloud options into one slim row; tapping it or returning
+    // to the top brings the full options back.
+    val cloudHeaderState = rememberCollapsingHeaderState {
+        Triple(
+            galleryGridState.firstVisibleItemIndex,
+            galleryGridState.firstVisibleItemScrollOffset,
+            galleryGridState.isScrollInProgress,
+        )
+    }
+    // Hoisted so the folder chips keep their horizontal scroll
+    // position across collapse/expand (the expanded content leaves
+    // composition while folded).
+    val folderChipsScroll = rememberScrollState()
+    // An empty grid has nothing to scroll: never strand the header
+    // folded (New folder must stay reachable from the empty state).
+    LaunchedEffect(visible.isEmpty()) {
+        if (visible.isEmpty()) cloudHeaderState.reset()
+    }
     // First-composition guard: only a real kind/folder change made
     // on this screen scrolls to the top. Coming back to Cloud must
     // keep the restored scroll position, not reset it.
@@ -2034,48 +2053,88 @@ private fun GalleryScreen(viewModel: AppViewModel) {
         Modifier.fillMaxSize(),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        Text("Cloud", style = MaterialTheme.typography.headlineMedium)
-        Row(
-            modifier = Modifier.horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            FilterChip(
-                selected = folderFilter == null,
-                onClick = { folderFilter = null; marked = emptySet() },
-                label = { Text("All folders") },
-            )
-            folders.forEach { folder ->
-                FilterChip(
-                    selected = folderFilter == folder.chatId,
-                    onClick = { folderFilter = folder.chatId; marked = emptySet() },
-                    label = { Text(folder.name) },
+        // All Cloud options in one card (0.5.6). Expanded at the top
+        // exactly as before; scrolling the photos up folds it to a
+        // slim row (folder • kind + Upload icon + chevron) so the
+        // photos get the space. Tap the slim card to get the full
+        // options back, or scroll to the top.
+        CollapsingHeaderCard(
+            state = cloudHeaderState,
+            title = "Cloud",
+            slimSubtitle = buildString {
+                append(
+                    folders.firstOrNull { it.chatId == folderFilter }
+                        ?.name ?: "All folders",
                 )
-            }
-        }
-        FlowRow(
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
-            modifier = Modifier.fillMaxWidth(),
+                append(" • ")
+                append(
+                    when (kind) {
+                        MediaKind.Photo -> "Photos"
+                        MediaKind.Video -> "Videos"
+                        MediaKind.File -> "Files"
+                    },
+                )
+                if (preparing) append(" • Preparing…")
+            },
+            expandLabel = "Show Cloud options",
+            collapseLabel = "Hide Cloud options",
+            slimActions = {
+                HeaderIconButton(
+                    label = if (preparing) "Preparing…" else "Upload",
+                    icon = UploadSelectionIcon,
+                    enabled = !preparing,
+                    onClick = { openUploadPicker() },
+                )
+            },
         ) {
-            listOf(MediaKind.Photo to "Photos", MediaKind.Video to "Videos", MediaKind.File to "Files")
-                .forEach { (k, label) ->
+            Row(
+                modifier = Modifier.horizontalScroll(folderChipsScroll),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                FilterChip(
+                    selected = folderFilter == null,
+                    onClick = { folderFilter = null; marked = emptySet() },
+                    label = { Text("All folders") },
+                )
+                folders.forEach { folder ->
+                    FilterChip(
+                        selected = folderFilter == folder.chatId,
+                        onClick = {
+                            folderFilter = folder.chatId
+                            marked = emptySet()
+                        },
+                        label = { Text(folder.name) },
+                    )
+                }
+            }
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                listOf(
+                    MediaKind.Photo to "Photos",
+                    MediaKind.Video to "Videos",
+                    MediaKind.File to "Files",
+                ).forEach { (k, label) ->
                     FilterChip(
                         selected = kind == k,
                         onClick = { kindName = k.name; marked = emptySet() },
                         label = { Text(label) },
                     )
                 }
-            Button(
-                onClick = { openUploadPicker() },
-                enabled = !preparing,
-            ) { Text(if (preparing) "Preparing…" else "Upload") }
-            OutlinedButton(
-                onClick = { showFolderBrowser = true },
-                enabled = !preparing,
-            ) { Text("Upload folder") }
-            OutlinedButton(
-                onClick = { showNewFolder = true },
-            ) { Text("New folder") }
+                Button(
+                    onClick = { openUploadPicker() },
+                    enabled = !preparing,
+                ) { Text(if (preparing) "Preparing…" else "Upload") }
+                OutlinedButton(
+                    onClick = { showFolderBrowser = true },
+                    enabled = !preparing,
+                ) { Text("Upload folder") }
+                OutlinedButton(
+                    onClick = { showNewFolder = true },
+                ) { Text("New folder") }
+            }
         }
 
         if (markedFiles.isNotEmpty()) {
@@ -2200,7 +2259,9 @@ private fun GalleryScreen(viewModel: AppViewModel) {
                     ),
                 ),
             )
-        } else if (visible.isNotEmpty()) {
+        } else if (visible.isNotEmpty() && !cloudHeaderState.collapsed) {
+            // Hint folds away with the header while scrolling, so
+            // the photos keep the space it would take.
             Text(
                 "Long-press a photo/video/file to select it for delete, " +
                     "rename, download or share.",

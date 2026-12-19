@@ -344,6 +344,27 @@ internal fun SearchScreen(
         }
     }
     val searchGridState = rememberLazyGridState()
+    // Collapsing filter card (0.5.6, same as Cloud): scrolling the
+    // results folds the four filter rows into one slim summary row;
+    // tapping it or returning to the top brings them back. The
+    // search field itself stays outside the card, so typing/focus
+    // is never disturbed by the fold.
+    val searchHeaderState = rememberCollapsingHeaderState {
+        Triple(
+            searchGridState.firstVisibleItemIndex,
+            searchGridState.firstVisibleItemScrollOffset,
+            searchGridState.isScrollInProgress,
+        )
+    }
+    // Hoisted so chip rows keep horizontal scroll across fold/unfold.
+    val folderChipsScroll = rememberScrollState()
+    val kindChipsScroll = rememberScrollState()
+    val dateChipsScroll = rememberScrollState()
+    val sizeChipsScroll = rememberScrollState()
+    // No results = nothing to scroll: keep filters reachable.
+    LaunchedEffect(results.isEmpty()) {
+        if (results.isEmpty()) searchHeaderState.reset()
+    }
     // First-composition guard: typing/changing a filter scrolls to
     // the top, but coming back to Search keeps the restored scroll.
     var searchFirstComposition by remember { mutableStateOf(true) }
@@ -377,66 +398,96 @@ internal fun SearchScreen(
             modifier = Modifier.fillMaxWidth(),
         )
 
-        Row(
-            modifier = Modifier.horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            FilterChip(
-                selected = folderFilter == null,
-                onClick = { folderFilter = null },
-                label = { Text("All folders") },
-            )
-            folders.forEach { folder ->
-                FilterChip(
-                    selected = folderFilter == folder.chatId,
-                    onClick = { folderFilter = folder.chatId },
-                    label = { Text(folder.name) },
+        CollapsingHeaderCard(
+            state = searchHeaderState,
+            title = "Filters",
+            slimSubtitle = buildString {
+                append(
+                    folders.firstOrNull { it.chatId == folderFilter }
+                        ?.name ?: "All folders",
                 )
+                append(" • ")
+                append(
+                    when (kindFilter) {
+                        MediaKind.Photo -> "Photos"
+                        MediaKind.Video -> "Videos"
+                        MediaKind.File -> "Files"
+                        null -> "All kinds"
+                    },
+                )
+                if (dateRange != SearchDateRange.AnyTime) {
+                    append(" • ")
+                    append(dateRange.label)
+                }
+                if (sizeRange != SearchSizeRange.AnySize) {
+                    append(" • ")
+                    append(sizeRange.label)
+                }
+            },
+            expandLabel = "Show search filters",
+            collapseLabel = "Hide search filters",
+        ) {
+            Row(
+                modifier = Modifier.horizontalScroll(folderChipsScroll),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                FilterChip(
+                    selected = folderFilter == null,
+                    onClick = { folderFilter = null },
+                    label = { Text("All folders") },
+                )
+                folders.forEach { folder ->
+                    FilterChip(
+                        selected = folderFilter == folder.chatId,
+                        onClick = { folderFilter = folder.chatId },
+                        label = { Text(folder.name) },
+                    )
+                }
             }
-        }
-        Row(
-            modifier = Modifier.horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            FilterChip(
-                selected = kindFilter == null,
-                onClick = { kindFilterName = null },
-                label = { Text("All") },
-            )
-            listOf(
-                MediaKind.Photo to "Photos",
-                MediaKind.Video to "Videos",
-                MediaKind.File to "Files",
-            ).forEach { (kind, label) ->
+            Row(
+                modifier = Modifier.horizontalScroll(kindChipsScroll),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
                 FilterChip(
-                    selected = kindFilter == kind,
-                    onClick = { kindFilterName = kind.name },
-                    label = { Text(label) },
+                    selected = kindFilter == null,
+                    onClick = { kindFilterName = null },
+                    label = { Text("All") },
                 )
+                listOf(
+                    MediaKind.Photo to "Photos",
+                    MediaKind.Video to "Videos",
+                    MediaKind.File to "Files",
+                ).forEach { (kind, label) ->
+                    FilterChip(
+                        selected = kindFilter == kind,
+                        onClick = { kindFilterName = kind.name },
+                        label = { Text(label) },
+                    )
+                }
             }
-        }
-        Row(
-            modifier = Modifier.horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            SearchDateRange.entries.forEach { range ->
-                FilterChip(
-                    selected = dateRange == range,
-                    onClick = { dateRangeName = range.name },
-                    label = { Text(range.label) },
-                )
+            Row(
+                modifier = Modifier.horizontalScroll(dateChipsScroll),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                SearchDateRange.entries.forEach { range ->
+                    FilterChip(
+                        selected = dateRange == range,
+                        onClick = { dateRangeName = range.name },
+                        label = { Text(range.label) },
+                    )
+                }
             }
-        }
-        Row(
-            modifier = Modifier.horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            SearchSizeRange.entries.forEach { range ->
-                FilterChip(
-                    selected = sizeRange == range,
-                    onClick = { sizeRangeName = range.name },
-                    label = { Text(range.label) },
-                )
+            Row(
+                modifier = Modifier.horizontalScroll(sizeChipsScroll),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                SearchSizeRange.entries.forEach { range ->
+                    FilterChip(
+                        selected = sizeRange == range,
+                        onClick = { sizeRangeName = range.name },
+                        label = { Text(range.label) },
+                    )
+                }
             }
         }
 

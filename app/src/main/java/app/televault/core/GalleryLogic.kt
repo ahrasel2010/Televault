@@ -47,6 +47,53 @@ object GalleryLogic {
     fun shouldReplaceIndex(existingCount: Int, foundCount: Int): Boolean =
         foundCount > 0 || existingCount == 0
 
+    // ---- Auto refresh on app open / foreground (0.5.3) ----
+
+    /**
+     * Minimum gap between automatic foreground rescans. Returning
+     * from the system picker or a permission dialog also resumes
+     * the app, and rescanning every folder on each of those would
+     * hammer Telegram for nothing.
+     */
+    const val AUTO_REFRESH_MIN_INTERVAL_MS = 60_000L
+
+    /**
+     * Shorter gap for retrying a stale index. Still a gap: a
+     * folder that permanently fails to scan must not turn every
+     * picker/permission resume into a full history rescan.
+     */
+    const val AUTO_REFRESH_STALE_RETRY_MS = 15_000L
+
+    /**
+     * Whether coming to the foreground should start a background
+     * folder + index rescan. The scan used to run once per login
+     * only, so with the process kept alive (HyperOS) reopening the
+     * app showed the stale index until a manual Refresh / rescan.
+     *
+     * Never while a refresh is already running (no duplicate scans)
+     * and never mid-transfer (the upload itself indexes/scans its
+     * folder when it lands, and a full rescan competing with a
+     * backup only slows both). A stale index ([indexFresh] false —
+     * never scanned, or the last scan failed offline) always
+     * retries, throttle or not, so coming back online heals itself.
+     */
+    fun shouldAutoRefresh(
+        nowMs: Long,
+        lastAutoRefreshMs: Long,
+        indexFresh: Boolean,
+        alreadyRunning: Boolean,
+        transferBusy: Boolean,
+    ): Boolean {
+        if (alreadyRunning || transferBusy) return false
+        if (lastAutoRefreshMs == 0L) return true
+        val gap = if (indexFresh) {
+            AUTO_REFRESH_MIN_INTERVAL_MS
+        } else {
+            AUTO_REFRESH_STALE_RETRY_MS
+        }
+        return nowMs - lastAutoRefreshMs >= gap
+    }
+
     // ---- Folder picker (Upload folder) ----
 
     /** Folders people usually mean, shown first in the picker. */

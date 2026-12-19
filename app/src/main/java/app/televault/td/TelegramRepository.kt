@@ -291,6 +291,7 @@ class TelegramRepository(
                 }
             }
             is TdApi.UpdateConnectionState -> {
+                val wasConnected = _connection.value == "Connected"
                 _connection.value = when (update.state) {
                     is TdApi.ConnectionStateReady -> "Connected"
                     is TdApi.ConnectionStateConnecting -> "Connecting…"
@@ -298,6 +299,15 @@ class TelegramRepository(
                     is TdApi.ConnectionStateUpdating -> "Updating…"
                     is TdApi.ConnectionStateWaitingForNetwork -> "Waiting for network"
                     else -> update.state.javaClass.simpleName
+                }
+                // Connection back after an offline spell: heal a
+                // stale index without waiting for a manual refresh.
+                // Throttled inside, and a fresh index is left alone
+                // unless the throttle window has passed.
+                if (!wasConnected && _connection.value == "Connected" &&
+                    !foldersScanned
+                ) {
+                    autoRefreshOnForeground()
                 }
             }
             is TdApi.UpdateFile -> onFileUpdate(update.file)
@@ -489,6 +499,7 @@ class TelegramRepository(
         client = null
         watchdogJob?.cancel()
         retryJob?.cancel()
+        cancelAutoRefresh()
         cancelChannelOpProcessing()
         uploadGeneration++
         synchronized(uploadQueueLock) {
@@ -612,6 +623,7 @@ class TelegramRepository(
             // the next account/session.
             watchdogJob?.cancel()
             retryJob?.cancel()
+            cancelAutoRefresh()
             cancelChannelOpProcessing()
             uploadGeneration++
             synchronized(uploadQueueLock) {
@@ -779,6 +791,7 @@ class TelegramRepository(
     suspend fun closeClient() {
         watchdogJob?.cancel()
         retryJob?.cancel()
+        cancelAutoRefresh()
         cancelChannelOpProcessing()
         uploadGeneration++
         synchronized(uploadQueueLock) {
@@ -2180,7 +2193,114 @@ class TelegramRepository(
     @Volatile private var foldersLoaded = false
     @Volatile private var foldersScanned = false
 
+    // Auto refresh (0.5.3): one background rescan at a time,
+    // throttled so picker/permission resumes do not rescan.
+    private val autoRefreshLock = Any()
+    private var autoRefreshJob: Job? = null
+    @Volatile private var lastAutoRefreshMs = 0L
+
+    /**
+     * App opened / returned to the foreground (or the connection
+     * came back): re-sync the folder list from the Registry and
+     * rescan every folder's history into the index, in the
+     * background. The UI keeps showing the cached Room index
+     * meanwhile and updates itself as scan rows land, so nothing
+     * blocks and no manual Refresh / rescan is needed to see
+     * files uploaded earlier (this phone, another phone, backup).
+     *
+     * Failure is silent here on purpose: offline, the existing
+     * offline banner already says saved files are shown, and the
+     * stale index retries on the next foreground / reconnect
+     * instead of raising a fatal error over a usable cache.
+     */
+    /** Stops a running auto refresh (account switch/close/reset). */
+    private fun cancelAutoRefresh() {
+        synchronized(autoRefreshLock) {
+            autoRefreshJob?.cancel()
+            autoRefreshJob = null
+            lastAutoRefreshMs = 0L
+        }
+    }
+
+    fun autoRefreshOnForeground() {
+        if (_authState.value != AuthState.Ready || _me.value == null) return
+        // Offline: the cached index + offline banner are the honest
+        // state, and a scan request with no timeout would hold
+        // foldersMutex (manual refresh, backup rescan) hostage
+        // until the network returns. The connection-ready trigger
+        // retries the moment it does.
+        if (!isConnected) return
+        synchronized(autoRefreshLock) {
+            val now = System.currentTimeMillis()
+            val running = autoRefreshJob?.isActive == true
+            if (!GalleryLogic.shouldAutoRefresh(
+                    nowMs = now,
+                    lastAutoRefreshMs = lastAutoRefreshMs,
+                    indexFresh = foldersScanned,
+                    alreadyRunning = running,
+                    transferBusy = isTransferBusy() ||
+                        isBackupTransferActive(),
+                )
+            ) {
+                return
+            }
+            lastAutoRefreshMs = now
+            autoRefreshJob = scope.launch {
+                try {
+                    autoRefreshFolders()
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Diagnostics.log(
+                        "folders", "auto refresh failed: ${e.message}",
+                    )
+                }
+            }
+        }
+    }
+
+    private suspend fun autoRefreshFolders() {
+        val accountAtStart = accountStamp()
+        foldersMutex.withLock {
+            // Registry first: folders created elsewhere (or by a
+            // backup run) must exist before their history scans.
+            syncFolders(scan = false)
+            var allOk = true
+            dao.foldersForAccount(accountStamp()).forEach { folder ->
+                try {
+                    scanFolder(folder.chatId)
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    allOk = false
+                    Diagnostics.log(
+                        "folders",
+                        "auto refresh scan ${folder.name} failed: " +
+                            e.message,
+                    )
+                }
+            }
+            // Only claim freshness for the account we scanned: an
+            // account switch mid-refresh reset these flags, and
+            // setting them here would mark the NEW account loaded
+            // without ever syncing it.
+            if (accountStamp() == accountAtStart) {
+                foldersLoaded = true
+                foldersScanned = allOk
+            }
+            if (!allOk) {
+                throw IllegalStateException(
+                    "Some folders could not be scanned (connection?).",
+                )
+            }
+        }
+        resumePendingChannelOps()
+    }
+
     fun refreshFolders() {
+        // Manual refresh re-reads the Registry too, not only the
+        // history of folders already known locally.
+        foldersLoaded = false
         foldersScanned = false
         scope.launch {
             runCatching { ensureFoldersScanned() }
@@ -2476,6 +2596,14 @@ class TelegramRepository(
                 "Your TeleVault Registry could not be read, so folder " +
                     "sync stopped instead of overwriting it. Check " +
                     "connection and tap Refresh / rescan.",
+            )
+        }
+        // Account switched while the Registry was loading: abort
+        // before writing rows stamped with the old account from
+        // the new account's client/registry.
+        if (accountStamp() != accountId) {
+            throw IllegalStateException(
+                "account switched during folder sync",
             )
         }
         val fromRegistry = (load as? RegistryLoad.Found)?.folders

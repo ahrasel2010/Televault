@@ -54,6 +54,17 @@ class MainActivity : FragmentActivity() {
         setContent { TeleVaultApp(viewModel) }
     }
 
+    override fun onResume() {
+        super.onResume()
+        // Opening the app / coming back to it refreshes the folder
+        // list and file index in the background (throttled, cached
+        // list stays on screen meanwhile) — no manual Refresh /
+        // rescan needed to see earlier files.
+        if (::viewModel.isInitialized) {
+            viewModel.repository.autoRefreshOnForeground()
+        }
+    }
+
     override fun onStop() {
         super.onStop()
         // Leaving the app locks the Vault (master key wiped), except

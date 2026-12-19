@@ -258,3 +258,59 @@ class CaptionLimitRegressionTest {
         assertEquals("Camera", folders?.first()?.name)
     }
 }
+
+class AutoRefreshLogicTest {
+    private fun decide(
+        nowMs: Long = 1_000_000L,
+        lastMs: Long = 0L,
+        fresh: Boolean = true,
+        running: Boolean = false,
+        busy: Boolean = false,
+    ) = GalleryLogic.shouldAutoRefresh(nowMs, lastMs, fresh, running, busy)
+
+    @Test
+    fun firstForegroundRefreshes() {
+        assertTrue(decide())
+    }
+
+    @Test
+    fun staleIndexRetriesSooner() {
+        // Offline login / failed scan: retry after the short stale
+        // gap so the index heals, but not on every resume — a
+        // permanently failing folder must not rescan constantly.
+        assertFalse(decide(lastMs = 999_000L, fresh = false))
+        assertTrue(
+            decide(
+                lastMs = 1_000_000L -
+                    GalleryLogic.AUTO_REFRESH_STALE_RETRY_MS,
+                fresh = false,
+            ),
+        )
+    }
+
+    @Test
+    fun freshIndexThrottled() {
+        // Picker / permission-dialog resumes must not rescan.
+        assertFalse(decide(lastMs = 999_000L))
+        assertFalse(
+            decide(
+                lastMs = 1_000_000L -
+                    GalleryLogic.AUTO_REFRESH_MIN_INTERVAL_MS + 1,
+            ),
+        )
+        assertTrue(
+            decide(
+                lastMs = 1_000_000L -
+                    GalleryLogic.AUTO_REFRESH_MIN_INTERVAL_MS,
+            ),
+        )
+    }
+
+    @Test
+    fun neverDuplicatesOrFightsTransfer() {
+        assertFalse(decide(running = true))
+        assertFalse(decide(busy = true))
+        assertFalse(decide(fresh = false, running = true))
+        assertFalse(decide(fresh = false, busy = true))
+    }
+}

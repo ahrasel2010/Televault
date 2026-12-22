@@ -40,6 +40,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.coroutines.resume
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -143,6 +144,28 @@ class TelegramRepository(
 
     private val _fatalError = MutableStateFlow<String?>(null)
     val fatalError: StateFlow<String?> = _fatalError.asStateFlow()
+
+    /**
+     * Live full-file download progress ("Downloading 'x.jpg' —
+     * 3.2 MB of 6.6 MB (48%)"), null when idle. Before 1.0.2 an
+     * offline/viewer download showed nothing for up to the 90 s
+     * stall timeout, then two duplicate error cards.
+     */
+    private val _downloadStatus = MutableStateFlow<String?>(null)
+    val downloadStatus: StateFlow<String?> = _downloadStatus.asStateFlow()
+
+    /** Real reason the last full download failed, for honest UI. */
+    @Volatile var lastDownloadError: String? = null
+        private set
+
+    // One download per file at a time: viewer + offline + folder
+    // sync tapping the same file used to race, and one stall-cancel
+    // killed the other's download too.
+    private val downloadMutexes =
+        java.util.concurrent.ConcurrentHashMap<String, Mutex>()
+    private fun downloadMutex(key: String): Mutex =
+        downloadMutexes.getOrPut(key) { Mutex() }
+    @Volatile private var offlineSyncRunning = false
 
     /**
      * Channel create/delete queue status (throttle + flood-wait countdown),
@@ -308,6 +331,10 @@ class TelegramRepository(
                 // Pending/throttle logic inside decides.
                 if (!wasConnected && _connection.value == "Connected") {
                     autoRefreshOnForeground(source = "connection")
+                    // Offline-marked files really do retry when the
+                    // connection returns (before 1.0.2 the banner
+                    // promised this but sync only ran at login).
+                    scope.launch { runCatching { syncOfflineFiles() } }
                 }
             }
             is TdApi.UpdateFile -> onFileUpdate(update.file)
@@ -4495,7 +4522,16 @@ class TelegramRepository(
         }
         val partFiles = ArrayList<File>()
         for (part in parts) {
-            val file = downloadFileId(part.tdFileId)
+            val freshPartId = freshFileIds(
+                entity.chatId, part.messageId, entity.accountId,
+            )?.first ?: part.tdFileId
+            val file = downloadFileId(
+                freshPartId,
+                label = "${entity.name} (part ${part.partIndex}/" +
+                    "${entity.partCount})",
+                totalBytes = part.partSizeBytes,
+                reportProgress = true,
+            )
             val path = file?.local?.path
             if (path.isNullOrEmpty() || file.local?.isDownloadingCompleted != true) {
                 Diagnostics.log("download", "part ${part.partIndex} download incomplete")
@@ -4534,20 +4570,49 @@ class TelegramRepository(
      * Downloads one TDLib file to completion, or returns null when it
      * stalls (no progress for [DOWNLOAD_STALL_MS]) or cannot download.
      */
-    private suspend fun downloadFileId(fileId: Int): TdApi.File? {
+    private suspend fun downloadFileId(
+        fileId: Int,
+        label: String = "",
+        totalBytes: Long = 0,
+        reportProgress: Boolean = false,
+    ): TdApi.File? {
         val client = requireClient()
-        var file = client.send(TdApi.DownloadFile(fileId, 16, 0, 0, false))
+        var file = try {
+            client.send(TdApi.DownloadFile(fileId, 16, 0, 0, false))
+        } catch (e: Exception) {
+            // Stale file id / expired remote reference lands here
+            // (TDLib error), not as a silent null.
+            lastDownloadError = "Telegram said: ${e.message}"
+            Diagnostics.log(
+                "download",
+                "DownloadFile failed fileId=$fileId label='$label' " +
+                    "connection=${_connection.value}: ${e.message}",
+            )
+            return null
+        }
         var lastSize = -1L
         var lastProgressAt = System.currentTimeMillis()
         while (file.local?.isDownloadingCompleted != true) {
             val downloaded = file.local?.downloadedSize ?: 0
+            if (reportProgress) {
+                _downloadStatus.value = TransferLogic
+                    .downloadProgressMessage(
+                        label, downloaded,
+                        if (totalBytes > 0) totalBytes else file.size,
+                    )
+            }
             if (downloaded != lastSize) {
                 lastSize = downloaded
                 lastProgressAt = System.currentTimeMillis()
             } else if (System.currentTimeMillis() - lastProgressAt > DOWNLOAD_STALL_MS) {
+                lastDownloadError =
+                    "No data arrived for ${DOWNLOAD_STALL_MS / 1000} " +
+                        "seconds (connection: ${_connection.value})."
                 Diagnostics.log(
                     "download",
-                    "download stalled at $downloaded bytes (fileId=$fileId); cancelling",
+                    "download stalled at $downloaded/${file.size} bytes " +
+                        "(fileId=$fileId label='$label' " +
+                        "connection=${_connection.value}); cancelling",
                 )
                 runCatching { client.send(TdApi.CancelDownloadFile(fileId, false)) }
                 return null
@@ -4555,13 +4620,76 @@ class TelegramRepository(
             if (file.local?.canBeDownloaded == false &&
                 file.local?.isDownloadingActive != true
             ) {
-                Diagnostics.log("download", "file cannot be downloaded (fileId=$fileId)")
+                lastDownloadError =
+                    "Telegram would not start this download " +
+                        "(file reference may have expired)."
+                Diagnostics.log(
+                    "download",
+                    "file cannot be downloaded (fileId=$fileId " +
+                        "label='$label' downloaded=$downloaded/" +
+                        "${file.size} canBeDownloaded=" +
+                        "${file.local?.canBeDownloaded} active=" +
+                        "${file.local?.isDownloadingActive} " +
+                        "connection=${_connection.value})",
+                )
                 return null
             }
             delay(500)
-            file = client.send(TdApi.GetFile(fileId))
+            file = try {
+                client.send(TdApi.GetFile(fileId))
+            } catch (e: Exception) {
+                lastDownloadError = "Telegram said: ${e.message}"
+                Diagnostics.log(
+                    "download",
+                    "GetFile failed fileId=$fileId label='$label': " +
+                        "${e.message}",
+                )
+                return null
+            }
         }
         return file
+    }
+
+    /**
+     * Fresh file id from the message itself (1.0.2). The id stored
+     * in Room at scan time goes stale — TDLib then refuses or
+     * stalls the download while the thumbnail still shows, which
+     * is exactly the reported "offline download failed + photo
+     * opens blurry" pair. GetMessage refreshes the remote file
+     * reference; the fresh ids are written back to the index.
+     * Returns (mainId, thumbId) or null when the fetch fails
+     * (caller falls back to the stored id).
+     */
+    private suspend fun freshFileIds(
+        chatId: Long,
+        messageId: Long,
+        accountId: String,
+    ): Pair<Int, Int>? {
+        val message = withTimeoutOrNull(20_000) {
+            runCatching {
+                requireClient().send(TdApi.GetMessage(chatId, messageId))
+            }.onFailure {
+                Diagnostics.log(
+                    "download",
+                    "GetMessage failed chat=$chatId msg=$messageId " +
+                        "connection=${_connection.value}: ${it.message}",
+                )
+            }.getOrNull()
+        } ?: return null
+        val media = mediaOf(message.content) ?: run {
+            Diagnostics.log(
+                "download",
+                "message chat=$chatId msg=$messageId has no media",
+            )
+            return null
+        }
+        runCatching {
+            dao.setTdFileIds(
+                accountId, chatId, messageId,
+                media.file.id, media.thumbFileId,
+            )
+        }
+        return media.file.id to media.thumbFileId
     }
 
     /**
@@ -4572,9 +4700,30 @@ class TelegramRepository(
      * is size- and SHA-256-verified before anyone calls it success.
      */
     suspend fun downloadToLocal(entity: FileEntity, thumbnail: Boolean = false): String? {
-        if (!thumbnail && entity.partCount > 1) return downloadSplitToLocal(entity)
-        val fileId = if (thumbnail) entity.thumbTdFileId else entity.tdFileId
-        if (fileId == 0) return null
+        val key = "${entity.accountId}:${entity.chatId}:" +
+            "${entity.messageId}:$thumbnail"
+        return downloadMutex(key).withLock {
+            downloadToLocalLocked(entity, thumbnail)
+        }
+    }
+
+    private suspend fun downloadToLocalLocked(
+        entity: FileEntity,
+        thumbnail: Boolean,
+    ): String? {
+        if (!thumbnail && entity.partCount > 1) {
+            _downloadStatus.value = "Downloading '${entity.name}'…"
+            try {
+                val joined = downloadSplitToLocal(entity)
+                if (joined == null && lastDownloadError == null) {
+                    lastDownloadError =
+                        "The parts could not be joined/verified."
+                }
+                return joined
+            } finally {
+                _downloadStatus.value = null
+            }
+        }
         // Offline: grid thumbnails must fail fast to the local cache /
         // phone-original path, not stall 90 s per cell downloading.
         if (thumbnail && !isConnected) return null
@@ -4590,36 +4739,145 @@ class TelegramRepository(
                             .equals(entity.sha256, ignoreCase = true))
             }
             if (valid) return existingPath
+            Diagnostics.log(
+                "download",
+                "local copy of '${entity.name}' invalid " +
+                    "(exists=${existing.exists()} " +
+                    "len=${if (existing.exists()) existing.length() else -1} " +
+                    "expected=${entity.sizeBytes}); re-downloading",
+            )
         }
         val client = requireClient()
-        val file = downloadFileId(fileId) ?: return null
-        val path = file.local?.path
-        if (path.isNullOrEmpty()) return null
         if (!thumbnail) {
-            val verified = withContext(Dispatchers.IO) {
-                val downloadedFile = File(path)
-                downloadedFile.exists() &&
-                    (entity.sizeBytes <= 0 ||
-                        downloadedFile.length() == entity.sizeBytes) &&
-                    (entity.sha256.isBlank() ||
-                        Hashing.sha256Hex(downloadedFile)
-                            .equals(entity.sha256, ignoreCase = true))
-            }
-            if (!verified) {
-                Diagnostics.log(
-                    "download",
-                    "download verification FAILED for '${entity.name}'; discarding",
+            lastDownloadError = null
+            _downloadStatus.value =
+                TransferLogic.downloadProgressMessage(
+                    entity.name, 0, entity.sizeBytes,
                 )
-                runCatching { client.send(TdApi.DeleteFile(fileId)) }
+        }
+        try {
+            // Main file: always start from a fresh message fetch.
+            // Thumbnail: stored id first (grid cells are many);
+            // fresh id only as the retry when that fails fast.
+            var fileId = if (thumbnail) {
+                entity.thumbTdFileId
+            } else {
+                freshFileIds(
+                    entity.chatId, entity.messageId, entity.accountId,
+                )?.first ?: entity.tdFileId
+            }
+            if (fileId == 0) {
+                if (!thumbnail) {
+                    lastDownloadError =
+                        "No Telegram file is recorded for this item."
+                    Diagnostics.log(
+                        "download",
+                        "no file id for '${entity.name}' " +
+                            "chat=${entity.chatId} msg=${entity.messageId}",
+                    )
+                }
                 return null
             }
-            dao.setLocalPath(entity.accountId, entity.chatId, entity.messageId, path)
-        } else {
-            dao.setThumbPath(entity.accountId, entity.chatId, entity.messageId, path)
+            var startedAt = System.currentTimeMillis()
+            var file = downloadFileId(
+                fileId,
+                label = entity.name,
+                totalBytes = if (thumbnail) 0 else entity.sizeBytes,
+                reportProgress = !thumbnail,
+            )
+            if (file == null &&
+                System.currentTimeMillis() - startedAt < 20_000
+            ) {
+                // Fast failure = stale id / expired reference, not a
+                // dead network (that stalls). Refresh from the
+                // message once and retry with the fresh id.
+                val fresh = freshFileIds(
+                    entity.chatId, entity.messageId, entity.accountId,
+                )
+                val retryId = if (thumbnail) fresh?.second else fresh?.first
+                if (retryId != null && retryId != 0 && retryId != fileId) {
+                    Diagnostics.log(
+                        "download",
+                        "retrying '${entity.name}' with fresh " +
+                            "fileId=$retryId (was $fileId)",
+                    )
+                    fileId = retryId
+                    startedAt = System.currentTimeMillis()
+                    file = downloadFileId(
+                        fileId,
+                        label = entity.name,
+                        totalBytes = if (thumbnail) 0 else entity.sizeBytes,
+                        reportProgress = !thumbnail,
+                    )
+                }
+            }
+            if (file == null) {
+                if (!thumbnail) {
+                    Diagnostics.log(
+                        "download",
+                        "download FAILED '${entity.name}' " +
+                            "fileId=$fileId size=${entity.sizeBytes} " +
+                            "connection=${_connection.value} " +
+                            "reason=$lastDownloadError",
+                    )
+                }
+                return null
+            }
+            val path = file.local?.path
+            if (path.isNullOrEmpty()) {
+                if (!thumbnail) {
+                    lastDownloadError =
+                        "Download finished but no local file appeared."
+                }
+                Diagnostics.log(
+                    "download",
+                    "downloaded '${entity.name}' but path empty " +
+                        "(fileId=$fileId)",
+                )
+                return null
+            }
+            if (!thumbnail) {
+                val verified = withContext(Dispatchers.IO) {
+                    val downloadedFile = File(path)
+                    downloadedFile.exists() &&
+                        (entity.sizeBytes <= 0 ||
+                            downloadedFile.length() == entity.sizeBytes) &&
+                        (entity.sha256.isBlank() ||
+                            Hashing.sha256Hex(downloadedFile)
+                                .equals(entity.sha256, ignoreCase = true))
+                }
+                if (!verified) {
+                    lastDownloadError =
+                        "The downloaded copy did not match the " +
+                            "original (size/checksum), so it was discarded."
+                    Diagnostics.log(
+                        "download",
+                        "download verification FAILED for " +
+                            "'${entity.name}' len=${File(path).length()} " +
+                            "expected=${entity.sizeBytes}; discarding",
+                    )
+                    runCatching { client.send(TdApi.DeleteFile(fileId)) }
+                    return null
+                }
+                dao.setLocalPath(
+                    entity.accountId, entity.chatId, entity.messageId, path,
+                )
+                lastDownloadError = null
+                Diagnostics.log(
+                    "download",
+                    "download OK '${entity.name}' " +
+                        "(${entity.sizeBytes} bytes)",
+                )
+            } else {
+                dao.setThumbPath(
+                    entity.accountId, entity.chatId, entity.messageId, path,
+                )
+            }
+            return path
+        } finally {
+            if (!thumbnail) _downloadStatus.value = null
         }
-        return path
     }
-
 
     // ---- Video streaming (partial download) ----
 
@@ -4660,23 +4918,42 @@ class TelegramRepository(
      * Starts (or moves) the partial download so bytes from [offset]
      * arrive first. Seeking calls this again with the new offset.
      */
+    // Fresh id per streaming session (stored id goes stale, same
+    // as full downloads); poll/cancel must use the same id.
+    private val streamFileIds =
+        java.util.concurrent.ConcurrentHashMap<String, Int>()
+
     suspend fun startStream(entity: FileEntity, offset: Long): StreamInfo {
+        val key = "${entity.chatId}:${entity.messageId}"
+        val fileId = if (offset == 0L) {
+            freshFileIds(
+                entity.chatId, entity.messageId, entity.accountId,
+            )?.first ?: entity.tdFileId
+        } else {
+            streamFileIds[key] ?: entity.tdFileId
+        }
+        streamFileIds[key] = fileId
         val file = requireClient().send(
-            TdApi.DownloadFile(entity.tdFileId, 32, offset, 0, false),
+            TdApi.DownloadFile(fileId, 32, offset, 0, false),
         )
         return streamInfoOf(file)
     }
 
     /** Current partial-download state without changing the offset. */
     suspend fun pollStream(entity: FileEntity): StreamInfo {
-        val file = requireClient().send(TdApi.GetFile(entity.tdFileId))
+        val fileId = streamFileIds["${entity.chatId}:${entity.messageId}"]
+            ?: entity.tdFileId
+        val file = requireClient().send(TdApi.GetFile(fileId))
         return streamInfoOf(file)
     }
 
     /** Stops a streaming download (player closed / seek abandoned). */
     fun cancelStream(entity: FileEntity) {
+        val fileId = streamFileIds.remove(
+            "${entity.chatId}:${entity.messageId}",
+        ) ?: entity.tdFileId
         scope.launch {
-            runCatching { requireClient().send(TdApi.CancelDownloadFile(entity.tdFileId, false)) }
+            runCatching { requireClient().send(TdApi.CancelDownloadFile(fileId, false)) }
         }
     }
 
@@ -4820,15 +5097,21 @@ class TelegramRepository(
     suspend fun setFileOffline(entity: FileEntity, offline: Boolean): Boolean {
         dao.setFileOffline(entity.accountId, entity.chatId, entity.messageId, offline)
         return if (offline) {
-            val path = downloadToLocal(entity)
-            if (path == null) {
-                _fatalError.value =
-                    "Could not download '${entity.name}' for offline use. " +
-                        "Check connection; it will retry automatically."
-                false
-            } else {
-                true
-            }
+            val path = runCatching { downloadToLocal(entity) }
+                .onFailure {
+                    lastDownloadError = it.message
+                    Diagnostics.log(
+                        "offline",
+                        "offline download '${entity.name}' threw: " +
+                            "${it.message}",
+                    )
+                }
+                .getOrNull()
+            // One honest message only, from the ViewModel (with a
+            // Retry button). The old code also set the red
+            // "Problem" banner here, so the user saw the same
+            // failure twice (screenshot, 1.0.1).
+            path != null
         } else {
             // Free the local copy; the Telegram copy stays.
             entity.localPath?.takeIf { it.isNotBlank() }?.let { path ->
@@ -4867,19 +5150,12 @@ class TelegramRepository(
                 dao.setLocalPath(file.accountId, file.chatId, file.messageId, "")
             }
         }
-        _restoreProgress.value = when {
-            failures == 0 -> null
-            offline -> "'${folder.name}': $failures file(s) could not be " +
-                "downloaded for offline use; they will retry automatically."
-            else -> "'${folder.name}': $failures local cop(ies) could not be deleted."
-        }
+        _restoreProgress.value = null
         if (failures > 0) {
             Diagnostics.log(
                 "offline",
                 "folder '${folder.name}' offline=$offline failures=$failures",
             )
-            delay(3_000)
-            _restoreProgress.value = null
         }
         return failures
     }
@@ -4892,6 +5168,16 @@ class TelegramRepository(
      * and re-downloaded then.
      */
     suspend fun syncOfflineFiles() {
+        if (offlineSyncRunning) return
+        offlineSyncRunning = true
+        try {
+            syncOfflineFilesLocked()
+        } finally {
+            offlineSyncRunning = false
+        }
+    }
+
+    private suspend fun syncOfflineFilesLocked() {
         val accountId = accountStamp()
         val folders = dao.foldersForAccount(accountId)
         for (folder in folders) {
@@ -4904,6 +5190,10 @@ class TelegramRepository(
                     local.length() > 0 &&
                     (file.sizeBytes <= 0 || local.length() == file.sizeBytes)
                 if (!sizeOk) {
+                    Diagnostics.log(
+                        "offline",
+                        "auto-retry offline download '${file.name}'",
+                    )
                     runCatching { downloadToLocal(file) }
                 }
             }
@@ -5347,7 +5637,7 @@ class TelegramRepository(
 
     companion object {
         const val TEST_CHANNEL_TITLE = "TeleVault: Phase0 Test"
-        const val APP_VERSION = "1.0.1"
+        const val APP_VERSION = "1.0.2"
         const val SEND_TIMEOUT_MS = 300_000L
         const val BUSY_WAIT_TIMEOUT_MS = 30 * 60_000L
         const val DOWNLOAD_STALL_MS = 90_000L

@@ -328,6 +328,7 @@ internal fun FullScreenFileViewer(
     var deleteTarget by remember { mutableStateOf<FileEntity?>(null) }
     var detailsTarget by remember { mutableStateOf<FileEntity?>(null) }
     var notice by remember { mutableStateOf<String?>(null) }
+    var noticeRetry by remember { mutableStateOf<(() -> Unit)?>(null) }
     if (files.isEmpty()) return
 
     fun downloadThen(file: FileEntity, then: String) {
@@ -335,7 +336,13 @@ internal fun FullScreenFileViewer(
             val path = runCatching { viewModel.ensureDownloaded(file) }
                 .getOrNull()
             if (path == null) {
-                notice = "Download failed. Check connection and try again."
+                notice = app.televault.core.TransferLogic
+                    .downloadFailureMessage(
+                        file.name,
+                        viewModel.repository.lastDownloadError,
+                        offlineMarked = false,
+                    )
+                noticeRetry = { downloadThen(file, then) }
             } else {
                 when (then) {
                     "open" -> openExternally(context, path, file.mimeType)
@@ -467,11 +474,23 @@ internal fun FullScreenFileViewer(
     }
     notice?.let { text ->
         AlertDialog(
-            onDismissRequest = { notice = null },
+            onDismissRequest = { notice = null; noticeRetry = null },
             title = { Text("TeleVault") },
             text = { Text(text) },
             confirmButton = {
-                TextButton(onClick = { notice = null }) { Text("OK") }
+                Row {
+                    noticeRetry?.let { retry ->
+                        TextButton(onClick = {
+                            notice = null
+                            noticeRetry = null
+                            retry()
+                        }) { Text("Retry") }
+                    }
+                    TextButton(onClick = {
+                        notice = null
+                        noticeRetry = null
+                    }) { Text("OK") }
+                }
             },
         )
     }
@@ -496,30 +515,52 @@ private fun ViewerFilePage(
     var downloading by remember(file.chatId, file.messageId) {
         mutableStateOf(false)
     }
+    var downloadFailed by remember(file.chatId, file.messageId) {
+        mutableStateOf(false)
+    }
+    var retryTick by remember(file.chatId, file.messageId) {
+        mutableStateOf(0)
+    }
     // Local/offline copy first; a photo without one shows its
     // thumbnail immediately and downloads the full copy behind it
     // (current page only, so swiping past does not fetch everything).
-    LaunchedEffect(file.chatId, file.messageId, file.localPath, isCurrent) {
+    LaunchedEffect(
+        file.chatId, file.messageId, file.localPath, isCurrent, retryTick,
+    ) {
         val existing = withContext(Dispatchers.IO) {
-            file.localPath?.takeIf { File(it).exists() }
+            // A same-name thumbnail-sized copy must not pose as the
+            // full photo: require the real size when it is known.
+            file.localPath?.takeIf {
+                val f = File(it)
+                f.exists() && f.length() > 0 &&
+                    (file.sizeBytes <= 0 || f.length() == file.sizeBytes)
+            }
         }
-        localPath = existing
-        if (existing == null && isCurrent &&
+        if (existing != null) localPath = existing
+        if (localPath == null && existing == null && isCurrent &&
             (kind == MediaKind.Photo || isAudioFile(file.name, file.mimeType) ||
                 isPdfFile(file.name, file.mimeType)) &&
             file.partsPresent >= file.partCount
         ) {
             downloading = true
-            localPath = runCatching { viewModel.ensureDownloaded(file) }
-                .getOrNull()
+            downloadFailed = false
+            val downloaded = runCatching {
+                viewModel.ensureDownloaded(file)
+            }.getOrNull()
+            localPath = downloaded
             downloading = false
+            // Honest state: a blurry thumbnail with no explanation
+            // reads as "the app ruined my photo" (reported 1.0.1).
+            downloadFailed = downloaded == null
         }
     }
 
     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
         when {
             kind == MediaKind.Photo -> {
-                val full = rememberBitmap(localPath, maxSize = 2048)
+                // 3072 exact-size decode: zoom stays sharp on a
+                // real camera photo instead of a 1500px sample.
+                val full = rememberBitmap(localPath, maxSize = 3072)
                 val thumb = rememberBitmap(file.thumbPath, maxSize = 1024)
                 val bitmap = full ?: thumb
                 if (bitmap != null) {
@@ -527,21 +568,50 @@ private fun ViewerFilePage(
                 } else {
                     Text(
                         if (downloading) {
-                            "Downloading from Telegram…"
+                            "Full quality loading…"
                         } else {
                             "No preview yet."
                         },
                         color = Color.White,
                     )
                 }
-                if (downloading && full == null) {
-                    CircularProgressIndicator(
+                if (full == null && (downloading || downloadFailed)) {
+                    Row(
                         modifier = Modifier
                             .align(Alignment.BottomCenter)
                             .padding(bottom = 28.dp)
-                            .size(28.dp),
-                        color = Color.White,
-                    )
+                            .background(
+                                Color.Black.copy(alpha = 0.65f),
+                                androidx.compose.foundation.shape
+                                    .RoundedCornerShape(20.dp),
+                            )
+                            .padding(horizontal = 14.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        if (downloading) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(16.dp),
+                                strokeWidth = 2.dp,
+                                color = Color.White,
+                            )
+                            Text(
+                                "Preview only — full quality loading…",
+                                color = Color.White,
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                        } else {
+                            Text(
+                                "Preview only — full quality could " +
+                                    "not be downloaded.",
+                                color = Color.White,
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                            TextButton(onClick = { retryTick++ }) {
+                                Text("Retry")
+                            }
+                        }
+                    }
                 }
             }
             kind == MediaKind.Video && file.partCount <= 1 -> {
@@ -573,11 +643,21 @@ private fun ViewerFilePage(
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
-                        CircularProgressIndicator(color = Color.White)
-                        Text(
-                            "Downloading audio from Telegram…",
-                            color = Color.White,
-                        )
+                        if (downloadFailed) {
+                            Text(
+                                "Audio could not be downloaded.",
+                                color = Color.White,
+                            )
+                            Button(onClick = { retryTick++ }) {
+                                Text("Retry")
+                            }
+                        } else {
+                            CircularProgressIndicator(color = Color.White)
+                            Text(
+                                "Downloading audio from Telegram…",
+                                color = Color.White,
+                            )
+                        }
                     }
                 } else {
                     // Playlist: audio files in this list that are
@@ -640,11 +720,21 @@ private fun ViewerFilePage(
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
-                        CircularProgressIndicator(color = Color.White)
-                        Text(
-                            "Downloading PDF from Telegram…",
-                            color = Color.White,
-                        )
+                        if (downloadFailed) {
+                            Text(
+                                "PDF could not be downloaded.",
+                                color = Color.White,
+                            )
+                            Button(onClick = { retryTick++ }) {
+                                Text("Retry")
+                            }
+                        } else {
+                            CircularProgressIndicator(color = Color.White)
+                            Text(
+                                "Downloading PDF from Telegram…",
+                                color = Color.White,
+                            )
+                        }
                     }
                 } else {
                     PdfPage(File(path))

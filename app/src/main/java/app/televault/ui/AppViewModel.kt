@@ -365,11 +365,33 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private val _notice = MutableStateFlow<String?>(null)
     val notice: StateFlow<String?> = _notice.asStateFlow()
 
+    // Optional Retry action attached to the current notice
+    // (download failures): one message, one Retry button.
+    private var noticeRetryAction: (() -> Unit)? = null
+    private val _noticeHasRetry = MutableStateFlow(false)
+    val noticeHasRetry: StateFlow<Boolean> = _noticeHasRetry.asStateFlow()
+
     fun clearNotice() {
         _notice.value = null
+        noticeRetryAction = null
+        _noticeHasRetry.value = false
+    }
+
+    fun retryNotice() {
+        val action = noticeRetryAction
+        clearNotice()
+        action?.invoke()
+    }
+
+    fun showNoticeWithRetry(text: String, retry: () -> Unit) {
+        noticeRetryAction = retry
+        _noticeHasRetry.value = true
+        _notice.value = text
     }
 
     fun showNotice(text: String) {
+        noticeRetryAction = null
+        _noticeHasRetry.value = false
         _notice.value = text
     }
 
@@ -1875,18 +1897,36 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             runCatching { repository.setFileOffline(file, offline) }
                 .onSuccess { ok ->
-                    _notice.value = when {
-                        ok && offline ->
-                            "'${file.name}' is available offline."
-                        ok -> "Offline copy of '${file.name}' removed."
-                        offline -> "Could not download '${file.name}' " +
-                            "for offline use. Check your connection " +
-                            "and try again."
-                        else -> "Could not remove the offline copy " +
-                            "of '${file.name}'."
+                    when {
+                        ok && offline -> showNotice(
+                            "'${file.name}' is available offline.",
+                        )
+                        ok -> showNotice(
+                            "Offline copy of '${file.name}' removed.",
+                        )
+                        offline -> showNoticeWithRetry(
+                            app.televault.core.TransferLogic
+                                .downloadFailureMessage(
+                                    file.name,
+                                    repository.lastDownloadError,
+                                    offlineMarked = true,
+                                ),
+                        ) { setFileOffline(file, true) }
+                        else -> showNotice(
+                            "Could not remove the offline copy " +
+                                "of '${file.name}'.",
+                        )
                     }
                 }
-                .onFailure { _notice.value = "Offline failed: ${it.message}" }
+                .onFailure {
+                    showNoticeWithRetry(
+                        app.televault.core.TransferLogic
+                            .downloadFailureMessage(
+                                file.name, it.message,
+                                offlineMarked = offline,
+                            ),
+                    ) { setFileOffline(file, offline) }
+                }
         }
     }
 
@@ -1898,8 +1938,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         failures > 0 && offline ->
                             "$failures file(s) in '${folder.name}' " +
                                 "could not be downloaded for offline " +
-                                "use. They will retry when you are " +
-                                "back online."
+                                "use. They stay marked offline and " +
+                                "retry automatically when connection " +
+                                "returns."
                         failures > 0 ->
                             "$failures offline copy(ies) in " +
                                 "'${folder.name}' could not be removed."
@@ -2010,7 +2051,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             val path = runCatching { ensureDownloaded(file) }.getOrNull()
             if (path == null) {
-                _notice.value = "Download failed. Check connection and try again."
+                showNoticeWithRetry(
+                    app.televault.core.TransferLogic
+                        .downloadFailureMessage(
+                            file.name, repository.lastDownloadError,
+                            offlineMarked = false,
+                        ),
+                ) { downloadFileToFolder(file, dir) }
                 return@launch
             }
             val result = withContext(Dispatchers.IO) {

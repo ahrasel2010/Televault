@@ -107,4 +107,38 @@ object TransferLogic {
 
     fun isStalled(lastProgressAtMs: Long, nowMs: Long, timeoutMs: Long = STALL_TIMEOUT_MS): Boolean =
         lastProgressAtMs > 0 && nowMs - lastProgressAtMs >= timeoutMs
+
+    /**
+     * Honest download-failure wording (1.0.2): name the real reason
+     * when TDLib gave one, never blame "connection" by default, and
+     * only promise automatic retry for offline-marked files (those
+     * really do retry on login / connection restore).
+     */
+    fun downloadFailureMessage(
+        name: String,
+        reason: String?,
+        offlineMarked: Boolean,
+    ): String = buildString {
+        append("Could not download '$name'")
+        if (offlineMarked) append(" for offline use")
+        append(".")
+        if (!reason.isNullOrBlank()) append(" $reason")
+        if (offlineMarked) {
+            append(" It stays marked offline and will retry " +
+                "automatically when connection returns.")
+        }
+    }
+
+    /** "Downloading 'x.jpg' — 3.2 MB of 6.6 MB (48%)" progress line. */
+    fun downloadProgressMessage(
+        name: String,
+        downloadedBytes: Long,
+        totalBytes: Long,
+    ): String {
+        if (totalBytes <= 0) return "Downloading '$name'…"
+        val pct = (downloadedBytes.coerceIn(0, totalBytes) * 100 /
+            totalBytes).toInt()
+        return "Downloading '$name' — ${formatBytes(downloadedBytes)} " +
+            "of ${formatBytes(totalBytes)} ($pct%)"
+    }
 }

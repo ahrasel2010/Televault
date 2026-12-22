@@ -242,4 +242,31 @@ class RegistryTest {
             app.televault.core.mediaKindOf("application/pdf", "doc.pdf"),
         )
     }
+
+    @Test
+    fun downloadFailureMessageIsHonest() {
+        val offline = app.televault.core.TransferLogic
+            .downloadFailureMessage(
+                "a.jpg", "Telegram said: [400] file not found",
+                offlineMarked = true,
+            )
+        assertTrue(offline.contains("for offline use"))
+        assertTrue(offline.contains("file not found"))
+        assertTrue(offline.contains("retry automatically"))
+        val plain = app.televault.core.TransferLogic
+            .downloadFailureMessage("a.jpg", null, offlineMarked = false)
+        assertEquals("Could not download 'a.jpg'.", plain)
+    }
+
+    @Test
+    fun downloadProgressMessageShowsPercent() {
+        val msg = app.televault.core.TransferLogic
+            .downloadProgressMessage("a.jpg", 50, 100)
+        assertTrue(msg.contains("(50%)"))
+        assertEquals(
+            "Downloading 'a.jpg'…",
+            app.televault.core.TransferLogic
+                .downloadProgressMessage("a.jpg", 0, 0),
+        )
+    }
 }

@@ -951,9 +951,7 @@ private fun MainScreen(
             // Overlay banners (see note above TransferCard): drawn
             // over the tab content, zero layout shift when they come
             // or go mid-upload. Notice stays until OK is tapped.
-            if (channelOpStatus != null || notice != null ||
-                autoRefreshStatus != null
-            ) {
+            run {
                 Column(
                     Modifier
                         .align(Alignment.TopCenter)
@@ -1024,7 +1022,14 @@ private fun MainScreen(
                             )
                         }
                     }
+                    // Live download progress (offline / viewer /
+                    // save-to-folder): collected in its own
+                    // composable so progress ticks do not
+                    // recompose the whole screen.
+                    DownloadStatusBanner(viewModel)
                     if (notice != null) {
+                        val noticeHasRetry by
+                            viewModel.noticeHasRetry.collectAsState()
                         Card(modifier = Modifier.fillMaxWidth()) {
                             Row(
                                 Modifier.padding(12.dp),
@@ -1032,6 +1037,11 @@ private fun MainScreen(
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 Text(notice!!, modifier = Modifier.weight(1f))
+                                if (noticeHasRetry) {
+                                    TextButton(
+                                        onClick = { viewModel.retryNotice() },
+                                    ) { Text("Retry") }
+                                }
                                 TextButton(onClick = { viewModel.clearNotice() }) {
                                     Text("OK")
                                 }
@@ -2168,7 +2178,14 @@ private fun GalleryScreen(
             downloadingSelection = false
             when {
                 downloaded.isEmpty() ->
-                    viewModel.showNotice("Download failed. Check connection and try again.")
+                    viewModel.showNoticeWithRetry(
+                        app.televault.core.TransferLogic
+                            .downloadFailureMessage(
+                                targets.first().name,
+                                viewModel.repository.lastDownloadError,
+                                offlineMarked = false,
+                            ),
+                    ) { downloadThen(targets, action) }
                 action == "share" -> shareFiles(
                     context,
                     downloaded.map { (file, path) -> path to file.mimeType },
@@ -4803,15 +4820,35 @@ internal fun rememberBitmap(path: String?, maxSize: Int = 384): Bitmap? {
                         var sample = 1
                         while (
                             maxOf(bounds.outWidth, bounds.outHeight) /
-                            sample > maxSize
+                            sample > maxSize * 2
                         ) {
                             sample *= 2
                         }
-                        val decoded = BitmapFactory.decodeFile(
+                        val rawDecoded = BitmapFactory.decodeFile(
                             path,
                             BitmapFactory.Options()
                                 .apply { inSampleSize = sample },
                         )
+                        // Exact-size downscale: power-of-two sampling
+                        // alone turned a 6000px photo into 1500px
+                        // for a 2048 cap, so zoom looked blurry.
+                        val decoded = if (rawDecoded != null &&
+                            maxOf(rawDecoded.width, rawDecoded.height) >
+                            maxSize
+                        ) {
+                            val scale = maxSize.toFloat() /
+                                maxOf(rawDecoded.width, rawDecoded.height)
+                            Bitmap.createScaledBitmap(
+                                rawDecoded,
+                                (rawDecoded.width * scale).toInt()
+                                    .coerceAtLeast(1),
+                                (rawDecoded.height * scale).toInt()
+                                    .coerceAtLeast(1),
+                                true,
+                            )
+                        } else {
+                            rawDecoded
+                        }
                         // Camera photos carry EXIF rotation;
                         // without this the full copy shows
                         // sideways while the thumbnail is right.
@@ -5013,6 +5050,31 @@ private fun ThemePreview(
                     "✓",
                     style = MaterialTheme.typography.titleMedium,
                     color = MaterialTheme.colorScheme.primary,
+                )
+            }
+        }
+    }
+}
+
+
+/** Slim live download-progress card; own collector, see MainScreen. */
+@Composable
+private fun DownloadStatusBanner(viewModel: AppViewModel) {
+    val status by viewModel.repository.downloadStatus.collectAsState()
+    if (status != null) {
+        Card(modifier = Modifier.fillMaxWidth()) {
+            Row(
+                Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(16.dp),
+                    strokeWidth = 2.dp,
+                )
+                Text(
+                    status!!,
+                    style = MaterialTheme.typography.bodySmall,
                 )
             }
         }

@@ -388,6 +388,17 @@ abstract class IndexDao {
         accountId: String, chatId: Long, messageId: Long, path: String,
     )
 
+    /** Refresh stored TDLib file ids from a fresh message fetch. */
+    @Query(
+        "UPDATE files SET tdFileId = :tdFileId, " +
+            "thumbTdFileId = :thumbTdFileId WHERE accountId = :accountId " +
+            "AND chatId = :chatId AND messageId = :messageId",
+    )
+    abstract suspend fun setTdFileIds(
+        accountId: String, chatId: Long, messageId: Long,
+        tdFileId: Int, thumbTdFileId: Int,
+    )
+
     @Query(
         "UPDATE files SET thumbPath = :path WHERE accountId = :accountId " +
             "AND chatId = :chatId AND messageId = :messageId",

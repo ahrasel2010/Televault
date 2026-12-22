@@ -14,6 +14,9 @@ import kotlinx.coroutines.launch
 
 class MainActivity : FragmentActivity() {
     private lateinit var viewModel: AppViewModel
+    // When the app last went to the background (0 = cold start).
+    private var stoppedAtMs = 0L
+    private var firstResume = true
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -57,16 +60,44 @@ class MainActivity : FragmentActivity() {
     override fun onResume() {
         super.onResume()
         // Opening the app / coming back to it refreshes the folder
-        // list and file index in the background (throttled, cached
-        // list stays on screen meanwhile) — no manual Refresh /
-        // rescan needed to see earlier files.
+        // list and file index in the background — no manual
+        // Refresh / rescan needed to see earlier files. A cold
+        // start or a real return from the background (>= 10s
+        // away) FORCES the scan (0.5.7): the old 60s throttle
+        // silently skipped app opens, with no indicator, which
+        // is why auto refresh "never worked" for the user. A
+        // quick resume (permission dialog) stays throttled but
+        // still shows its state.
         if (::viewModel.isInitialized) {
-            viewModel.repository.autoRefreshOnForeground()
+            val stoppedAt = stoppedAtMs
+            // Consume it: a later pause-only resume (permission /
+            // biometric dialog, no onStop) must not reuse this
+            // timestamp and force a full scan every time.
+            stoppedAtMs = 0L
+            val awayMs = if (stoppedAt == 0L) {
+                // Cold start, or a pause-only resume after the
+                // timestamp was consumed. Distinguish by whether
+                // this is the first resume of the process.
+                if (firstResume) Long.MAX_VALUE else 0L
+            } else {
+                System.currentTimeMillis() - stoppedAt
+            }
+            val wasFirstResume = firstResume
+            firstResume = false
+            viewModel.repository.autoRefreshOnForeground(
+                force = awayMs >= 10_000L,
+                source = when {
+                    wasFirstResume -> "cold-start"
+                    awayMs >= 10_000L -> "foreground-away-${awayMs / 1000}s"
+                    else -> "quick-resume"
+                },
+            )
         }
     }
 
     override fun onStop() {
         super.onStop()
+        stoppedAtMs = System.currentTimeMillis()
         // Leaving the app locks the Vault (master key wiped), except
         // during a short grace window for the system file picker /
         // permission dialog / document viewer we just launched.

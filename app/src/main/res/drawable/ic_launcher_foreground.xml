@@ -1,10 +1,19 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Simple folder + up-arrow mark; final logo is a Phase 6 decision. -->
+<!-- TeleVault logo (0.5.7): a white vault door (rounded-square
+     ring) with a paper plane inside — vault + Telegram, without
+     copying Telegram's blue-circle plane. Bold shapes stay
+     recognizable at small sizes; everything sits inside the
+     adaptive-icon safe zone. -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="108dp" android:height="108dp"
     android:viewportWidth="108" android:viewportHeight="108">
     <path android:fillColor="#FFFFFF"
-        android:pathData="M28,38 L44,38 L50,46 L80,46 L80,76 L28,76 Z" />
-    <path android:fillColor="#0B3D5C"
-        android:pathData="M54,50 L63,60 L57,60 L57,70 L51,70 L51,60 L45,60 Z" />
+        android:fillType="evenOdd"
+        android:pathData="M44,29h20a15,15 0 0,1 15 15v20a15,15 0 0,1 -15 15h-20a15,15 0 0,1 -15 -15v-20a15,15 0 0,1 15 -15zM46,36.5h16a9.5,9.5 0 0,1 9.5 9.5v16a9.5,9.5 0 0,1 -9.5 9.5h-16a9.5,9.5 0 0,1 -9.5 -9.5v-16a9.5,9.5 0 0,1 9.5 -9.5z" />
+    <path android:fillColor="#FFFFFF"
+        android:pathData="M66,42L42,54L52,57L55,67z" />
+    <path android:strokeColor="#101114"
+        android:strokeWidth="2.4"
+        android:strokeLineCap="round"
+        android:pathData="M52,57L66,42" />
 </vector>

@@ -312,6 +312,33 @@ class AutoRefreshLogicTest {
     }
 
     @Test
+    fun forcedForegroundAlwaysRefreshes() {
+        // 0.5.7: cold start / real return from background /
+        // login force the scan even inside the throttle window
+        // with a fresh-flagged index — the silent throttle skip
+        // is what made auto refresh look dead for three builds.
+        assertTrue(
+            GalleryLogic.shouldAutoRefresh(
+                nowMs = 1_000_000L,
+                lastAutoRefreshMs = 999_999L,
+                indexFresh = true,
+                alreadyRunning = false,
+                force = true,
+            ),
+        )
+        // Force never duplicates a running scan.
+        assertFalse(
+            GalleryLogic.shouldAutoRefresh(
+                nowMs = 1_000_000L,
+                lastAutoRefreshMs = 999_999L,
+                indexFresh = true,
+                alreadyRunning = true,
+                force = true,
+            ),
+        )
+    }
+
+    @Test
     fun firstOpenNeverThrottled() {
         // 0.5.4: first open in a process (no scan yet) always
         // refreshes, fresh flag or not; busy transfer/backup is

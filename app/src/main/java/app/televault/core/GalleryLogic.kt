@@ -84,8 +84,15 @@ object GalleryLogic {
         lastAutoRefreshMs: Long,
         indexFresh: Boolean,
         alreadyRunning: Boolean,
+        force: Boolean = false,
     ): Boolean {
         if (alreadyRunning) return false
+        // 0.5.7: a real return from the background (or cold
+        // start / login) always rescans. The throttle only
+        // covers quick resumes (picker / permission dialog);
+        // applying it to app opens is how refreshes vanished
+        // silently for three builds.
+        if (force) return true
         if (lastAutoRefreshMs == 0L) return true
         val gap = if (indexFresh) {
             AUTO_REFRESH_MIN_INTERVAL_MS

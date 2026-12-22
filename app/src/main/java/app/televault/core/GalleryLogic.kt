@@ -42,10 +42,13 @@ object GalleryLogic {
      * network hiccup, chat not opened) — replacing would make every
      * file in the folder vanish from the Gallery until the next scan.
      * Keep the old rows instead; a genuinely emptied folder is handled
-     * by explicit delete, and the next successful scan still replaces.
+     * by explicit delete. Scans merge (union) and never shrink the
+     * index: history can return incomplete, and a partial replace
+     * silently deletes files from the Gallery. Only an empty index
+     * may be "replaced" outright.
      */
     fun shouldReplaceIndex(existingCount: Int, foundCount: Int): Boolean =
-        foundCount > 0 || existingCount == 0
+        existingCount == 0
 
     // ---- Auto refresh on app open / foreground (0.5.3) ----
 

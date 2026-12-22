@@ -128,9 +128,14 @@ class ScanReplaceGuardTest {
     }
 
     @Test
-    fun normalScansReplace() {
-        assertTrue(GalleryLogic.shouldReplaceIndex(existingCount = 5, foundCount = 5))
-        assertTrue(GalleryLogic.shouldReplaceIndex(existingCount = 5, foundCount = 3))
+    fun scanNeverShrinksExistingIndex() {
+        // 0.5.8: history can return incomplete (1 file per folder
+        // while thousands exist); scans merge, never replace a
+        // non-empty index — not even with a larger found set,
+        // which could still be missing older rows.
+        assertFalse(GalleryLogic.shouldReplaceIndex(existingCount = 5, foundCount = 5))
+        assertFalse(GalleryLogic.shouldReplaceIndex(existingCount = 186, foundCount = 1))
+        assertFalse(GalleryLogic.shouldReplaceIndex(existingCount = 5, foundCount = 300))
         assertTrue(GalleryLogic.shouldReplaceIndex(existingCount = 0, foundCount = 0))
         assertTrue(GalleryLogic.shouldReplaceIndex(existingCount = 0, foundCount = 2))
     }

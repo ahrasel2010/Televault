@@ -3660,6 +3660,93 @@ class TelegramRepository(
      * Serialized per folder: concurrent scans (refresh + post-split +
      * fallback) must not overwrite each other with stale snapshots.
      */
+
+    /** Result of a full channel-history walk, with completeness stats. */
+    private data class HistoryWalk(
+        val messages: List<TdApi.Message>,
+        val pages: Int,
+        val totalCount: Int,
+        val retries: Int,
+        /** False when paging stalled before totalCount was reached. */
+        val complete: Boolean,
+    )
+
+    /**
+     * Walks a chat's whole history, newest first.
+     *
+     * TDLib may return far fewer messages than the limit even when
+     * the end of history has NOT been reached (the docs say the
+     * count is chosen by TDLib); on a chat whose history is not
+     * loaded yet the first page can be just the locally known last
+     * message. The old scan treated a page with <2 messages as the
+     * end, so every folder indexed exactly 1 file (0 when that one
+     * message was not media) and finished in milliseconds. Here a
+     * small or empty page is never the end by itself: paging
+     * continues from the oldest message seen, a page with no new
+     * message is retried after a short delay while TDLib loads
+     * history from the server (openChat triggers that load), and
+     * the walk only stops when totalCount is reached or retries
+     * are exhausted with no progress.
+     */
+    private suspend fun fetchAllHistory(chatId: Long): HistoryWalk {
+        val c = requireClient()
+        runCatching { c.send(TdApi.OpenChat(chatId)) }
+        try {
+            val seen = HashSet<Long>()
+            val all = ArrayList<TdApi.Message>()
+            var fromMessageId = 0L
+            var pages = 0
+            var retries = 0
+            var stallRetries = 0
+            var totalCount = -1
+            while (pages < 2000) {
+                val history = c.send(
+                    TdApi.GetChatHistory(chatId, fromMessageId, 0, 100, false),
+                )
+                pages++
+                if (history.totalCount > totalCount) {
+                    totalCount = history.totalCount
+                }
+                // TDLib may pad the array with nulls.
+                val pageMessages = history.messages.filterNotNull()
+                val fresh = pageMessages.filter { seen.add(it.id) }
+                all += fresh
+                if (fresh.isEmpty()) {
+                    // End of history, or TDLib has not loaded the
+                    // next chunk from the server yet. Retry with
+                    // backoff before believing it is the end; a
+                    // genuinely finished walk with totalCount
+                    // unknown costs only these retries.
+                    if (stallRetries >= 5) break
+                    delay(300L shl stallRetries)
+                    stallRetries++
+                    retries++
+                    continue
+                }
+                stallRetries = 0
+                fromMessageId = pageMessages.last().id
+                // totalCount is approximate: reaching it earns one
+                // confirming page, not an immediate stop. If that
+                // page brings nothing new, the walk is complete.
+                if (totalCount > 0 && seen.size >= totalCount) {
+                    val confirm = c.send(
+                        TdApi.GetChatHistory(chatId, fromMessageId, 0, 100, false),
+                    )
+                    pages++
+                    val confirmFresh = confirm.messages.filterNotNull()
+                        .filter { seen.add(it.id) }
+                    all += confirmFresh
+                    if (confirmFresh.isEmpty()) break
+                    fromMessageId = confirm.messages.filterNotNull().last().id
+                }
+            }
+            val complete = totalCount <= 0 || seen.size >= totalCount
+            return HistoryWalk(all, pages, totalCount, retries, complete)
+        } finally {
+            runCatching { c.send(TdApi.CloseChat(chatId)) }
+        }
+    }
+
     suspend fun scanFolder(chatId: Long) {
         scanMutexes.getOrPut(chatId) { Mutex() }.withLock {
             scanFolderLocked(chatId)
@@ -3692,74 +3779,61 @@ class TelegramRepository(
             val thumbFileId: Int,
         )
         val partMessages = mutableListOf<PartMessage>()
-        var fromMessageId = 0L
-        val seenMessageIds = HashSet<Long>()
-        while (true) {
-            val history = c.send(TdApi.GetChatHistory(chatId, fromMessageId, 0, 100, false))
-            if (history.messages.isEmpty()) break
-            // Pagination integrity: a page that brings no new
-            // message while claiming to be full means history
-            // paging stalled — the index would silently miss older
-            // files, and backup dedup would re-upload them. Fail
-            // the scan instead of replacing the index with a
-            // partial one.
-            val newInPage = history.messages.count { seenMessageIds.add(it.id) }
-            if (newInPage == 0 && history.messages.size >= 100) {
-                throw IllegalStateException(
-                    "Folder history scan stalled in folder $chatId; " +
-                        "index kept unchanged.",
-                )
+        val walk = fetchAllHistory(chatId)
+        var mediaMessages = 0
+        var skippedNonMedia = 0
+        var captionMetaCount = 0
+        for (message in walk.messages) {
+            // Every media type counts, not only documents: Telegram
+            // can store an uploaded video as MessageVideo, and
+            // skipping it made the file invisible even after rescan.
+            val media = mediaOf(message.content)
+            if (media == null) {
+                skippedNonMedia++
+                continue
             }
-            for (message in history.messages) {
-                // Every media type counts, not only documents: Telegram
-                // can store an uploaded video as MessageVideo, and
-                // skipping it made the file invisible even after rescan.
-                val media = mediaOf(message.content) ?: continue
-                val partMeta = PartMeta.decodeCaption(media.caption)
-                if (partMeta != null) {
-                    partMessages += PartMessage(
-                        partMeta, message, media.file.id, media.thumbFileId,
-                    )
-                    continue
-                }
-                val captionMeta = FileMeta.decodeCaption(media.caption)
-                val prev = existingByMessage[message.id]
-                found.add(
-                    FileEntity(
-                        chatId = chatId,
-                        messageId = message.id,
-                        name = captionMeta?.name ?: media.fileName,
-                        sizeBytes = captionMeta?.sizeBytes ?: media.file.size,
-                        sha256 = captionMeta?.sha256 ?: "",
-                        mimeType = captionMeta?.mimeType ?: media.mimeType,
-                        epochSeconds = captionMeta?.epochSeconds ?: message.date.toLong(),
-                        tdFileId = media.file.id,
-                        thumbTdFileId = media.thumbFileId,
-                        localPath = prev?.localPath,
-                        thumbPath = prev?.thumbPath?.takeIf { File(it).exists() }
-                            ?: Thumbnails.existing(context, captionMeta?.sha256 ?: "")
-                                ?.absolutePath,
-                        durationSeconds = captionMeta?.durationSeconds
-                            ?.takeIf { it > 0 } ?: media.durationSeconds
-                            .takeIf { it > 0 } ?: prev?.durationSeconds ?: 0,
-                        relativePath = captionMeta?.relativePath
-                            ?: prev?.relativePath ?: "",
-                        accountId = accountId,
-                        // Message-specific: only this message's own
-                        // previous row carries Trash state over.
-                        // Caption marker wins (survives reinstall /
-                        // new phone); local row is the fallback for
-                        // captions written before the marker existed.
-                        trashedAtMs = captionMeta?.trashedAtMs
-                            ?.takeIf { it > 0 } ?: prev?.trashedAtMs ?: 0,
-                        offline = prev?.offline ?: false,
-                    ),
+            mediaMessages++
+            val partMeta = PartMeta.decodeCaption(media.caption)
+            if (partMeta != null) {
+                partMessages += PartMessage(
+                    partMeta, message, media.file.id, media.thumbFileId,
                 )
+                continue
             }
-            val lastId = history.messages.last().id
-            if (lastId == fromMessageId) break
-            fromMessageId = lastId
-            if (history.messages.size < 2) break
+            val captionMeta = FileMeta.decodeCaption(media.caption)
+            if (captionMeta != null) captionMetaCount++
+            val prev = existingByMessage[message.id]
+            found.add(
+                FileEntity(
+                    chatId = chatId,
+                    messageId = message.id,
+                    name = captionMeta?.name ?: media.fileName,
+                    sizeBytes = captionMeta?.sizeBytes ?: media.file.size,
+                    sha256 = captionMeta?.sha256 ?: "",
+                    mimeType = captionMeta?.mimeType ?: media.mimeType,
+                    epochSeconds = captionMeta?.epochSeconds ?: message.date.toLong(),
+                    tdFileId = media.file.id,
+                    thumbTdFileId = media.thumbFileId,
+                    localPath = prev?.localPath,
+                    thumbPath = prev?.thumbPath?.takeIf { File(it).exists() }
+                        ?: Thumbnails.existing(context, captionMeta?.sha256 ?: "")
+                            ?.absolutePath,
+                    durationSeconds = captionMeta?.durationSeconds
+                        ?.takeIf { it > 0 } ?: media.durationSeconds
+                        .takeIf { it > 0 } ?: prev?.durationSeconds ?: 0,
+                    relativePath = captionMeta?.relativePath
+                        ?: prev?.relativePath ?: "",
+                    accountId = accountId,
+                    // Message-specific: only this message's own
+                    // previous row carries Trash state over.
+                    // Caption marker wins (survives reinstall /
+                    // new phone); local row is the fallback for
+                    // captions written before the marker existed.
+                    trashedAtMs = captionMeta?.trashedAtMs
+                        ?.takeIf { it > 0 } ?: prev?.trashedAtMs ?: 0,
+                    offline = prev?.offline ?: false,
+                ),
+            )
         }
         // Split groups: many part messages, ONE gallery item. One
         // consistent generation is selected (same hash uploaded with
@@ -3811,7 +3885,7 @@ class TelegramRepository(
                         prev?.relativePath ?: ""
                     },
                     partCount = totalParts,
-                    partsPresent = byIndex.size,
+                    partsPresent = maxOf(byIndex.size, prev?.partsPresent ?: 0),
                     accountId = accountId,
                     trashedAtMs = meta.trashedAtMs.takeIf { it > 0 }
                         ?: prev?.trashedAtMs ?: 0,
@@ -3846,23 +3920,61 @@ class TelegramRepository(
             )
             return
         }
-        // A scan that suddenly finds nothing while the index has files
-        // is a transient failure, not an empty folder: keep the old
-        // rows instead of making everything vanish from the Gallery.
-        if (!GalleryLogic.shouldReplaceIndex(existing.size, found.size)) {
-            Diagnostics.log(
-                "folders",
-                "scan of folder $chatId found 0 files but index has " +
-                    "${existing.size}; keeping existing index",
-            )
-            return
-        }
         // History pages overlap by one message; one row per message.
         val dedupedFound = found.distinctBy { it.messageId }
-        // One transaction: observers see the old set or the new set,
-        // never the empty gap between delete and insert.
-        dao.replaceFolderIndex(accountId, chatId, dedupedFound, fileParts)
-        Diagnostics.log("folders", "scanned folder $chatId: ${found.size} file(s)")
+        // A scan NEVER shrinks the index. History can come back
+        // incomplete (not loaded yet, connection dropped mid-walk),
+        // and replacing with a partial result silently deletes
+        // files from the Gallery and breaks backup dedup. Merge
+        // instead: found rows upsert, existing rows the scan did
+        // not see are kept. Explicit in-app delete/trash still
+        // removes rows; only a file deleted outside the app can
+        // linger until then, which is the safe direction.
+        val foundIds = dedupedFound.map { it.messageId }.toSet()
+        val foundSplitHashes = dedupedFound
+            .filter { it.partCount > 1 && it.sha256.isNotBlank() }
+            .map { it.sha256 }.toSet()
+        val keptExisting = existing.filter {
+            it.messageId !in foundIds &&
+                !(it.partCount > 1 && it.sha256 in foundSplitHashes)
+        }
+        if (dedupedFound.isNotEmpty()) dao.upsertFiles(dedupedFound)
+        if (fileParts.isNotEmpty()) dao.upsertFileParts(fileParts)
+        // A split item whose representative message changed must
+        // not appear twice: drop the stale row for the same group.
+        for (stale in existing) {
+            if (stale.partCount > 1 && stale.sha256 in foundSplitHashes &&
+                stale.messageId !in foundIds
+            ) {
+                dao.deleteFile(accountId, chatId, stale.messageId)
+            }
+        }
+        val serverCount = runCatching {
+            c.send(TdApi.GetChatMessageCount(chatId, null, null, false)).count
+        }.getOrElse { -1 }
+        Diagnostics.log(
+            "folders",
+            "scanned folder $chatId: historyMessages=${walk.messages.size} " +
+                "totalCount=${walk.totalCount} serverMessageCount=$serverCount " +
+                "pages=${walk.pages} retries=${walk.retries} " +
+                "media=$mediaMessages skippedNonMedia=$skippedNonMedia " +
+                "captionMeta=$captionMetaCount splitParts=${partMessages.size} " +
+                "foundFiles=${dedupedFound.size} " +
+                "indexBefore=${existing.size} " +
+                "indexAfter=${dedupedFound.size + keptExisting.size} " +
+                "keptNotSeen=${keptExisting.size} complete=${walk.complete}",
+        )
+        if (!walk.complete) {
+            // Found rows are merged above (index never shrinks),
+            // but an incomplete walk must not report success:
+            // auto-refresh retries and Auto Backup dedup must not
+            // trust a partial index (duplicate-upload risk).
+            throw IllegalStateException(
+                "Folder history scan incomplete in folder $chatId: " +
+                    "${walk.messages.size} of ${walk.totalCount} messages; " +
+                    "index merged, not shrunk.",
+            )
+        }
     }
 
 
@@ -4843,15 +4955,11 @@ class TelegramRepository(
 
     /** Whole Vault channel history, newest first. */
     suspend fun vaultHistory(chatId: Long): List<VaultMessage> {
-        val client = requireClient()
+        requireClient()
         val out = ArrayList<VaultMessage>()
-        var fromId = 0L
-        while (true) {
-            val history = client.send(
-                TdApi.GetChatHistory(chatId, fromId, 0, 100, false),
-            )
-            if (history.messages.isEmpty()) break
-            for (message in history.messages) {
+        val walk = fetchAllHistory(chatId)
+        run {
+            for (message in walk.messages) {
                 val media = mediaOf(message.content)
                 out += VaultMessage(
                     messageId = message.id,
@@ -4862,11 +4970,12 @@ class TelegramRepository(
                     dateEpochSeconds = message.date.toLong(),
                 )
             }
-            val lastId = history.messages.last().id
-            if (lastId == fromId) break
-            fromId = lastId
-            if (history.messages.size < 2) break
         }
+        Diagnostics.log(
+            "vault",
+            "vault history $chatId: messages=${walk.messages.size} " +
+                "totalCount=${walk.totalCount} pages=${walk.pages}",
+        )
         return out
     }
 

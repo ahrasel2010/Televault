@@ -53,9 +53,12 @@ object Thumbnails {
         sha256: String,
         mimeType: String,
         name: String,
+        // Vault passes a private cache path: a Vault thumbnail
+        // must never land in the shared Cloud thumb cache.
+        outputFile: File? = null,
     ): Generated? {
         if (sha256.isBlank() || !source.exists()) return null
-        existing(context, sha256)?.let { file ->
+        if (outputFile == null) existing(context, sha256)?.let { file ->
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             BitmapFactory.decodeFile(file.absolutePath, bounds)
             if (bounds.outWidth > 0 && bounds.outHeight > 0) {
@@ -74,7 +77,8 @@ object Thumbnails {
         } ?: return null
         return try {
             val scaled = scaleDown(bitmap)
-            val out = thumbnailFile(context, sha256)
+            val out = outputFile ?: thumbnailFile(context, sha256)
+            out.parentFile?.mkdirs()
             FileOutputStream(out).use { stream ->
                 scaled.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, stream)
             }

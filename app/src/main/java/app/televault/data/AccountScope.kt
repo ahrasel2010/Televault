@@ -19,9 +19,13 @@ object AccountScope {
             .getString(KEY_CURRENT_ACCOUNT, null)
 
     fun setCurrentAccountId(context: Context, accountId: String) {
+        // commit(), not apply(): cold start reads this to show the
+        // saved index immediately; an async write lost to a process
+        // kill left the stamp at "default" and the index invisible
+        // until login + scan finished (0.5.9 bug).
         context.applicationContext
             .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .edit().putString(KEY_CURRENT_ACCOUNT, accountId).apply()
+            .edit().putString(KEY_CURRENT_ACCOUNT, accountId).commit()
     }
 
     fun clear(context: Context) {

@@ -239,7 +239,48 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
 
     init {
-        Diagnostics.log("app", "TeleVault Phase 3 started (api source=${_apiSource.value})")
+        val startedAtMs = System.currentTimeMillis()
+        Diagnostics.log(
+            "app",
+            "TeleVault started (api source=${_apiSource.value}, " +
+                "cold-start account stamp=${_accountStamp.value})",
+        )
+        // Cold start must show the saved index at once (0.5.9):
+        // if the stored stamp is missing/stale, seed it from the
+        // accounts table for the active slot instead of waiting
+        // for TDLib login + scan to reveal 3000 files.
+        viewModelScope.launch {
+            val slotId = AccountStore.activeSlot(app)
+            val row = runCatching {
+                db.dao().accounts().firstOrNull { it.slotId == slotId }
+            }.getOrNull()
+            val knownId = row?.userId?.takeIf { it.isNotBlank() }
+            if (knownId != null && _accountStamp.value != knownId &&
+                repository.me.value == null &&
+                AccountStore.activeSlot(app) == slotId
+            ) {
+                Diagnostics.log(
+                    "app",
+                    "cold-start stamp seeded from accounts table: " +
+                        "${_accountStamp.value} -> $knownId",
+                )
+                _accountStamp.value = knownId
+            }
+        }
+        viewModelScope.launch {
+            var loggedFirstIndex = false
+            files.collect { list ->
+                if (!loggedFirstIndex && list != null) {
+                    loggedFirstIndex = true
+                    Diagnostics.log(
+                        "app",
+                        "cold-start index visible: ${list.size} file(s) " +
+                            "after ${System.currentTimeMillis() - startedAtMs}ms " +
+                            "(stamp=${_accountStamp.value})",
+                    )
+                }
+            }
+        }
         viewModelScope.launch {
             repository.me.collect { me ->
                 if (me != null && me.userId > 0) {

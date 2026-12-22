@@ -7,6 +7,7 @@ import android.os.Environment
 import android.provider.Settings
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.media.MediaMetadataRetriever
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -51,6 +52,8 @@ import androidx.compose.material3.Button
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.LinearProgressIndicator
@@ -69,6 +72,7 @@ import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.List
 import androidx.compose.material.icons.filled.Phone
 import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Send
@@ -766,6 +770,13 @@ private fun AuthStatusWithReset(viewModel: AppViewModel, text: String) {
 
 // ---- Phase 1 main UI ----
 
+/** Dashboard -> Cloud navigation request (0.5.9). */
+internal data class CloudRequest(
+    val kind: MediaKind,
+    val folderChatId: Long?,
+    val nonce: Int,
+)
+
 @Composable
 private fun MainScreen(
     viewModel: AppViewModel,
@@ -773,6 +784,10 @@ private fun MainScreen(
     onThemeChange: (ThemeChoice) -> Unit,
 ) {
     var tab by rememberSaveable { mutableStateOf(0) }
+    // Dashboard rows (0.5.9) jump into Cloud/Search pre-filtered.
+    var cloudRequest by remember { mutableStateOf<CloudRequest?>(null) }
+    var cloudNonce by remember { mutableStateOf(0) }
+    var thisMonthRequest by remember { mutableStateOf(0) }
     val tabStateHolder = rememberSaveableStateHolder()
     val connection by viewModel.repository.connection.collectAsState()
     val authState by viewModel.repository.authState.collectAsState()
@@ -893,14 +908,41 @@ private fun MainScreen(
                     when (tab) {
                         0 -> HomeScreen(viewModel, onGo = { tab = it })
                         1 -> FilesTab(viewModel, onExit = { tab = 0 })
-                        2 -> GalleryScreen(viewModel)
-                        3 -> SearchScreen(viewModel, onOpenPeople = { tab = 8 })
+                        2 -> GalleryScreen(viewModel, cloudRequest) { cloudRequest = null }
+                        3 -> SearchScreen(
+                            viewModel,
+                            onOpenPeople = { tab = 8 },
+                            thisMonthRequest = thisMonthRequest,
+                            onThisMonthRequestConsumed = {
+                                thisMonthRequest = 0
+                            },
+                        )
                         8 -> PeopleScreen(viewModel, onBack = { tab = 0 })
-                        5 -> FoldersScreen(viewModel)
+                        5 -> FoldersScreen(
+                            viewModel,
+                            onOpenFolder = { kind, folderChatId ->
+                                cloudNonce++
+                                cloudRequest = CloudRequest(
+                                    kind, folderChatId, cloudNonce,
+                                )
+                                tab = 2
+                            },
+                        )
                         7 -> SettingsScreen(
                             viewModel, themeChoice, onThemeChange,
                             onBack = { tab = 0 },
                             onOpenVault = { tab = 6 },
+                            onOpenCloud = { kind, folderChatId ->
+                                cloudNonce++
+                                cloudRequest = CloudRequest(
+                                    kind, folderChatId, cloudNonce,
+                                )
+                                tab = 2
+                            },
+                            onOpenThisMonth = {
+                                thisMonthRequest++
+                                tab = 3
+                            },
                         )
                         else -> HomeScreen(viewModel, onGo = { tab = it })
                     }
@@ -1412,6 +1454,7 @@ private fun FilesTab(viewModel: AppViewModel, onExit: () -> Unit = {}) {
         if (notice != null) refreshSignal++
     }
     var uploadFiles by remember { mutableStateOf<List<java.io.File>?>(null) }
+    var vaultFiles by remember { mutableStateOf<List<java.io.File>?>(null) }
     var downloadDir by remember { mutableStateOf<java.io.File?>(null) }
     var downloadSearch by remember { mutableStateOf("") }
 
@@ -1419,6 +1462,7 @@ private fun FilesTab(viewModel: AppViewModel, onExit: () -> Unit = {}) {
     FileManagerScreen(
         onUploadFiles = { uploadFiles = it },
         onUploadFolder = { viewModel.onFolderPathPicked(it) },
+        onMoveToVault = { vaultFiles = it },
         onUploadFolders = { viewModel.onFoldersPathPicked(it) },
         fmOperation = fmOperation,
         onTryStartOperation = { title, count ->
@@ -1520,6 +1564,52 @@ private fun FilesTab(viewModel: AppViewModel, onExit: () -> Unit = {}) {
             },
             confirmButton = {
                 TextButton(onClick = { uploadFiles = null }) { Text("Cancel") }
+            },
+        )
+    }
+
+    if (vaultFiles != null) {
+        AlertDialog(
+            onDismissRequest = { vaultFiles = null },
+            title = { Text("Move into Vault") },
+            text = {
+                Text(
+                    "${vaultFiles!!.size} file(s) will be encrypted " +
+                        "into the Private Vault. The originals are " +
+                        "deleted from this folder after the encrypted " +
+                        "upload finishes.",
+                )
+            },
+            confirmButton = {
+                Button(onClick = {
+                    if (viewModel.vault.isUnlocked) {
+                        viewModel.vault.importLocalFiles(
+                            vaultFiles!!,
+                            vaultFiles!!.first().parentFile?.name
+                                ?.takeIf { it != "0" }
+                                ?: "Internal storage",
+                        )
+                        viewModel.showNotice(
+                            "Moving into Vault — originals are " +
+                                "deleted after encrypted upload.",
+                        )
+                    } else {
+                        viewModel.showNotice(
+                            "Unlock the Vault first (Home > " +
+                                "Private Vault), then move files " +
+                                "in. If auto-lock is Immediately, " +
+                                "set it to 1 minute in Vault " +
+                                "Settings first, or add files from " +
+                                "inside the Vault.",
+                        )
+                    }
+                    vaultFiles = null
+                }) { Text("Move into Vault") }
+            },
+            dismissButton = {
+                TextButton(onClick = { vaultFiles = null }) {
+                    Text("Cancel")
+                }
             },
         )
     }
@@ -1840,7 +1930,11 @@ private fun TransferProgressBar(
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun GalleryScreen(viewModel: AppViewModel) {
+private fun GalleryScreen(
+    viewModel: AppViewModel,
+    cloudRequest: CloudRequest? = null,
+    onCloudRequestConsumed: () -> Unit = {},
+) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val foldersState by viewModel.folders.collectAsState()
@@ -1864,6 +1958,15 @@ private fun GalleryScreen(viewModel: AppViewModel) {
     var showNewFolder by remember { mutableStateOf(false) }
     // Long-press marking (multi-select).
     var marked by remember { mutableStateOf<Set<String>>(emptySet()) }
+    // Dashboard jump (0.5.9): apply kind/folder, then consume so
+    // returning to Cloud later keeps the user's own view.
+    LaunchedEffect(cloudRequest?.nonce) {
+        val request = cloudRequest ?: return@LaunchedEffect
+        kindName = request.kind.name
+        folderFilter = request.folderChatId
+        marked = emptySet()
+        onCloudRequestConsumed()
+    }
     var showDeleteConfirm by remember { mutableStateOf(false) }
     var renameTarget by remember { mutableStateOf<FileEntity?>(null) }
     var detailsTarget by remember { mutableStateOf<FileEntity?>(null) }
@@ -2283,7 +2386,8 @@ private fun GalleryScreen(viewModel: AppViewModel) {
                 },
             )
         } else {
-            LazyVerticalGrid(
+Box(Modifier.weight(1f).fillMaxWidth()) {
+                LazyVerticalGrid(
                 columns = GridCells.Fixed(3),
                 state = galleryGridState,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -2291,9 +2395,7 @@ private fun GalleryScreen(viewModel: AppViewModel) {
                 // weight(1f), not fillMaxSize: the grid takes the
                 // remaining space instead of squeezing the cards
                 // and filter rows above it.
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth(),
+                modifier = Modifier.fillMaxSize(),
             ) {
                 grouped.forEach { (_, dayFiles) ->
                     item(span = { GridItemSpan(maxLineSpan) }) {
@@ -2320,6 +2422,18 @@ private fun GalleryScreen(viewModel: AppViewModel) {
                     }
                 }
             }
+    FastScrollThumb(galleryGridState) { index ->
+                    val approx = if (visible.isEmpty()) {
+                        null
+                    } else {
+                        visible[(index.toLong() * visible.size /
+                            galleryGridState.layoutInfo.totalItemsCount
+                                .coerceAtLeast(1)).toInt()
+                            .coerceIn(0, visible.size - 1)]
+                    }
+                    approx?.let { dayLabel(it.epochSeconds) } ?: ""
+                }
+}
         }
     }
 
@@ -2505,21 +2619,26 @@ private fun GalleryScreen(viewModel: AppViewModel) {
     }
 
     selected?.let { file ->
-        // Re-read the freshest copy (rename/download updates the index).
-        val fresh = files.firstOrNull {
-            it.chatId == file.chatId && it.messageId == file.messageId
-        } ?: file
-        FileDetailDialog(
+        // Full-screen viewer over the visible list: swipe moves
+        // through exactly what the grid showed.
+        val freshByKey = files.associateBy { it.chatId to it.messageId }
+        val viewerFiles = visible.map {
+            freshByKey[it.chatId to it.messageId] ?: it
+        }.ifEmpty { listOf(file) }
+        FullScreenFileViewer(
             viewModel = viewModel,
-            file = fresh,
-            folderName = folders.firstOrNull { it.chatId == fresh.chatId }?.name,
+            files = viewerFiles,
+            initialFile = file,
+            folderNameOf = { f ->
+                folders.firstOrNull { it.chatId == f.chatId }?.name
+            },
             onClose = { selected = null },
         )
     }
 }
 
 @Composable
-private fun DeleteFilesDialog(
+internal fun DeleteFilesDialog(
     files: List<FileEntity>,
     onDismiss: () -> Unit,
     onConfirm: () -> Unit,
@@ -2553,7 +2672,7 @@ private fun DeleteFilesDialog(
 }
 
 @Composable
-private fun FileDetailsDialog(
+internal fun FileDetailsDialog(
     file: FileEntity,
     folderName: String?,
     onDismiss: () -> Unit,
@@ -3003,233 +3122,6 @@ internal fun GalleryCell(
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-internal fun FileDetailDialog(
-    viewModel: AppViewModel,
-    file: FileEntity,
-    folderName: String?,
-    onClose: () -> Unit,
-) {
-    val context = LocalContext.current
-    val scope = rememberCoroutineScope()
-    var localPath by remember(file.chatId, file.messageId) {
-        mutableStateOf<String?>(null)
-    }
-    var localChecked by remember(file.chatId, file.messageId) {
-        mutableStateOf(false)
-    }
-    // Set when streaming finished the download: recorded for the
-    // Open button, but the player keeps its stream source so
-    // playback does not restart from the beginning mid-video.
-    var streamDownloadedPath by remember(file.chatId, file.messageId) {
-        mutableStateOf<String?>(null)
-    }
-    // Existence check is disk IO: not on the main thread.
-    LaunchedEffect(file.chatId, file.messageId, file.localPath) {
-        localPath = withContext(Dispatchers.IO) {
-            file.localPath?.takeIf { File(it).exists() }
-        }
-        localChecked = true
-    }
-    var downloading by remember { mutableStateOf(false) }
-    var error by remember { mutableStateOf<String?>(null) }
-    var showDelete by remember { mutableStateOf(false) }
-    var showRename by remember { mutableStateOf(false) }
-    var showDetails by remember { mutableStateOf(false) }
-    val kind = mediaKindOf(file.mimeType, file.name)
-
-    fun download(then: String) {
-        if (downloading) return
-        downloading = true
-        error = null
-        scope.launch {
-            val path = runCatching { viewModel.ensureDownloaded(file) }.getOrNull()
-            downloading = false
-            if (path == null) {
-                error = if (file.partCount > 1) {
-                    "Download/join failed (missing part, storage, or hash " +
-                        "mismatch). Nothing corrupt was saved; check " +
-                        "connection/storage and try again."
-                } else {
-                    "Download failed. Check connection and try again."
-                }
-            } else {
-                localPath = path
-                when (then) {
-                    "open" -> openExternally(context, path, file.mimeType)
-                    "share" -> shareFiles(context, listOf(path to file.mimeType))
-                }
-            }
-        }
-    }
-
-    AlertDialog(
-        onDismissRequest = onClose,
-        title = {
-            Text(file.name, maxLines = 2, overflow = TextOverflow.Ellipsis)
-        },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(
-                    buildString {
-                        append("${formatBytes(file.sizeBytes)} • ${dayLabel(file.epochSeconds)}")
-                        if (file.durationSeconds > 0) {
-                            append(" • ${formatDuration(file.durationSeconds)}")
-                        }
-                        if (folderName != null) append(" • $folderName")
-                        if (file.relativePath.isNotBlank()) {
-                            append(" • ${file.relativePath}/")
-                        }
-                    },
-                )
-                val path = localPath
-                when {
-                    path != null && kind == MediaKind.Photo -> {
-                        val bitmap = rememberBitmap(path, maxSize = 1024)
-                        if (bitmap != null) {
-                            Image(
-                                bitmap = bitmap.asImageBitmap(),
-                                contentDescription = file.name,
-                                contentScale = ContentScale.Fit,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .heightIn(max = 360.dp),
-                            )
-                        }
-                    }
-                    kind == MediaKind.Video && file.partCount <= 1 && !localChecked -> {
-                        Text("Loading…")
-                    }
-                    kind == MediaKind.Video && file.partCount <= 1 -> {
-                        // Plays immediately: local copy if present,
-                        // otherwise streams while downloading.
-                        StreamingVideoPlayer(
-                            viewModel = viewModel,
-                            file = file,
-                            localPath = path,
-                            onDownloaded = { downloadedPath ->
-                                streamDownloadedPath = downloadedPath
-                            },
-                        )
-                    }
-                    downloading -> {
-                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-                        Text(
-                            if (file.partCount > 1) {
-                                "Downloading all ${file.partCount} parts and joining " +
-                                    "them into the original file…"
-                            } else {
-                                "Downloading from Telegram…"
-                            },
-                        )
-                    }
-                    else -> Text(
-                        when {
-                            file.partCount > 1 && file.partsPresent < file.partCount ->
-                                "Large file stored in parts: ${file.partsPresent} of " +
-                                    "${file.partCount} parts uploaded so far. Backup " +
-                                    "will finish the rest; download is possible after that."
-                            file.partCount > 1 && kind == MediaKind.Video ->
-                                "Large video stored in ${file.partCount} parts. " +
-                                    "Streaming is not available for split " +
-                                    "videos: Download joins the parts into " +
-                                    "the exact original file first, then it plays."
-                            file.partCount > 1 ->
-                                "Large file stored in ${file.partCount} parts. " +
-                                    "Download joins them into the exact original " +
-                                    "file first, then it plays/opens."
-                            else -> "Not downloaded on this phone yet."
-                        },
-                    )
-                }
-                if (error != null) {
-                    Text(error!!, color = MaterialTheme.colorScheme.error)
-                }
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    OutlinedButton(onClick = { showRename = true }) {
-                        Text("Rename")
-                    }
-                    OutlinedButton(
-                        onClick = {
-                            val existing = localPath
-                            if (existing != null) {
-                                shareFiles(context, listOf(existing to file.mimeType))
-                            } else {
-                                download(then = "share")
-                            }
-                        },
-                        enabled = !downloading,
-                    ) { Text("Share") }
-                    OutlinedButton(onClick = { showDetails = true }) {
-                        Text("Details")
-                    }
-                    OutlinedButton(onClick = { showDelete = true }) {
-                        Text("Delete")
-                    }
-                }
-            }
-        },
-        confirmButton = {
-            when {
-                localPath == null && streamDownloadedPath != null -> Button(
-                    onClick = {
-                        openExternally(context, streamDownloadedPath!!, file.mimeType)
-                    },
-                ) { Text("Open externally") }
-                localPath == null -> Button(
-                    onClick = { download(then = "none") },
-                    enabled = !downloading,
-                ) { Text("Download") }
-                kind == MediaKind.File -> Button(
-                    onClick = { openExternally(context, localPath!!, file.mimeType) },
-                ) { Text("Open") }
-                else -> Button(
-                    onClick = { openExternally(context, localPath!!, file.mimeType) },
-                ) { Text("Open externally") }
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onClose) { Text("Close") }
-        },
-    )
-
-    if (showDelete) {
-        DeleteFilesDialog(
-            files = listOf(file),
-            onDismiss = { showDelete = false },
-            onConfirm = {
-                showDelete = false
-                viewModel.deleteFiles(listOf(file))
-                onClose()
-            },
-        )
-    }
-    if (showRename) {
-        NameDialog(
-            title = "Rename file",
-            initial = file.name,
-            confirmLabel = "Rename",
-            label = "File name",
-            onDismiss = { showRename = false },
-            onConfirm = { newName ->
-                showRename = false
-                viewModel.renameFile(file, newName)
-            },
-        )
-    }
-    if (showDetails) {
-        FileDetailsDialog(
-            file = file,
-            folderName = folderName,
-            onDismiss = { showDetails = false },
-        )
-    }
-}
-
 internal fun openExternally(context: android.content.Context, path: String, mimeType: String) {
     runCatching {
         val uri = FileProvider.getUriForFile(
@@ -3245,9 +3137,25 @@ internal fun openExternally(context: android.content.Context, path: String, mime
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
+/** Folders screen view modes (0.5.9), persisted in UI prefs. */
+private enum class FolderView(val label: String) {
+    Grid("Grid"), List("List"), Card("Card"),
+}
+
+/** Folders screen sort modes (0.5.9), persisted in UI prefs. */
+private enum class FolderSort(val label: String) {
+    Name("Name"),
+    Count("Most files"),
+    Size("Largest"),
+    Recent("Recent"),
+}
+
 @Composable
-private fun FoldersScreen(viewModel: AppViewModel) {
+private fun FoldersScreen(
+    viewModel: AppViewModel,
+    onOpenFolder: (MediaKind, Long) -> Unit,
+) {
+    val context = LocalContext.current
     val foldersState by viewModel.folders.collectAsState()
     val filesState by viewModel.files.collectAsState()
     val folders = foldersState ?: emptyList()
@@ -3258,132 +3166,205 @@ private fun FoldersScreen(viewModel: AppViewModel) {
     var shareTarget by remember { mutableStateOf<FolderEntity?>(null) }
     var coverTarget by remember { mutableStateOf<FolderEntity?>(null) }
 
-    Column(
-        modifier = Modifier.verticalScroll(rememberScrollState()),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+    // View + sort choices survive restart (same prefs file as theme).
+    val prefs = remember {
+        context.applicationContext.getSharedPreferences(
+            "televault_ui_prefs", android.content.Context.MODE_PRIVATE,
+        )
+    }
+    var viewName by rememberSaveable {
+        mutableStateOf(
+            prefs.getString("folders_view", null)
+                ?.takeIf { name -> FolderView.entries.any { it.name == name } }
+                ?: FolderView.Grid.name,
+        )
+    }
+    val view = FolderView.valueOf(viewName)
+    var sortName by rememberSaveable {
+        mutableStateOf(
+            prefs.getString("folders_sort", null)
+                ?.takeIf { name -> FolderSort.entries.any { it.name == name } }
+                ?: FolderSort.Name.name,
+        )
+    }
+    val sort = FolderSort.valueOf(sortName)
+    var sortMenuOpen by remember { mutableStateOf(false) }
+
+    // Per-folder stats computed once per index change, not per card.
+    val stats = remember(files) {
+        files.groupBy { it.chatId }.mapValues { (_, folderFiles) ->
+            FolderStats(
+                count = folderFiles.size,
+                sizeBytes = folderFiles.sumOf { it.sizeBytes },
+                latestEpoch = folderFiles.maxOfOrNull { it.epochSeconds } ?: 0L,
+                coverThumbPath = folderFiles.firstOrNull {
+                    mediaKindOf(it.mimeType, it.name) == MediaKind.Photo &&
+                        !it.thumbPath.isNullOrEmpty()
+                }?.thumbPath,
+                dominantKind = folderFiles
+                    .groupingBy { mediaKindOf(it.mimeType, it.name) }
+                    .eachCount()
+                    .maxByOrNull { it.value }?.key ?: MediaKind.Photo,
+            )
+        }
+    }
+    fun statsOf(folder: FolderEntity) = stats[folder.chatId] ?: FolderStats()
+    val sorted = remember(folders, stats, sort) {
+        when (sort) {
+            FolderSort.Name ->
+                folders.sortedBy { it.name.lowercase() }
+            FolderSort.Count ->
+                folders.sortedWith(
+                    compareByDescending<FolderEntity> { statsOf(it).count }
+                        .thenBy { it.name.lowercase() },
+                )
+            FolderSort.Size ->
+                folders.sortedWith(
+                    compareByDescending<FolderEntity> { statsOf(it).sizeBytes }
+                        .thenBy { it.name.lowercase() },
+                )
+            FolderSort.Recent ->
+                folders.sortedWith(
+                    compareByDescending<FolderEntity> {
+                        maxOf(statsOf(it).latestEpoch, it.createdAtEpochSeconds)
+                    }.thenBy { it.name.lowercase() },
+                )
+        }
+    }
+
+    fun openFolder(folder: FolderEntity) {
+        // "(Photos)"/"(Videos)" backup folders open on their kind;
+        // anything else opens on the kind most of its files are.
+        val kind = when {
+            folder.name.endsWith("(Videos)", ignoreCase = true) ->
+                MediaKind.Video
+            folder.name.endsWith("(Photos)", ignoreCase = true) ->
+                MediaKind.Photo
+            else -> statsOf(folder).dominantKind
+        }
+        onOpenFolder(kind, folder.chatId)
+    }
+
+    LazyVerticalGrid(
+        columns = GridCells.Fixed(if (view == FolderView.Grid) 2 else 1),
+        state = rememberLazyGridState(),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+        modifier = Modifier.fillMaxSize(),
     ) {
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Button(onClick = { showCreate = true }) { Text("New folder") }
-            OutlinedButton(onClick = { viewModel.repository.refreshFolders() }) {
-                Text("Refresh / rescan")
-            }
-        }
-        if (foldersState == null) {
-            Text("Loading your folders…")
-        } else if (folders.isEmpty()) {
-            Text("No folders yet — they are being set up, or tap New folder.")
-        }
-        folders.forEach { folder ->
-            val folderFiles = files.filter { it.chatId == folder.chatId }
-            Card(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(24.dp),
-                colors = CardDefaults.cardColors(
-                    containerColor = MaterialTheme.colorScheme.surface,
-                    contentColor = MaterialTheme.colorScheme.onSurface,
-                ),
-                border = BorderStroke(
-                    1.dp, MaterialTheme.colorScheme.outlineVariant,
-                ),
-                elevation = CardDefaults.cardElevation(
-                    defaultElevation = 1.dp,
-                ),
-            ) {
-                Column(
-                    Modifier.padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
+        item(span = { GridItemSpan(maxLineSpan) }) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    val coverBitmap = rememberBitmap(
-                        folder.coverThumbPath
-                            ?: folderFiles.firstOrNull {
-                                mediaKindOf(it.mimeType, it.name) == MediaKind.Photo
-                            }?.thumbPath,
-                    )
-                    if (coverBitmap != null) {
-                        Image(
-                            bitmap = coverBitmap.asImageBitmap(),
-                            contentDescription = folder.name,
-                            contentScale = ContentScale.Crop,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(120.dp)
-                                .clip(RoundedCornerShape(16.dp)),
+                    Button(onClick = { showCreate = true }) {
+                        Text("New folder")
+                    }
+                    OutlinedButton(
+                        onClick = { viewModel.repository.refreshFolders() },
+                    ) { Text("Refresh / rescan") }
+                }
+                // Slim view switcher + sort: content keeps the space.
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    FolderView.entries.forEach { option ->
+                        FilterChip(
+                            selected = view == option,
+                            onClick = {
+                                viewName = option.name
+                                prefs.edit()
+                                    .putString("folders_view", option.name)
+                                    .apply()
+                            },
+                            label = { Text(option.label) },
                         )
                     }
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .size(width = 52.dp, height = 44.dp)
-                                .clip(RoundedCornerShape(14.dp))
-                                .background(
-                                    MaterialTheme.colorScheme
-                                        .primaryContainer,
-                                ),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Text(
-                                "DIR",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme
-                                    .onPrimaryContainer,
-                            )
+                    Spacer(Modifier.weight(1f))
+                    Box {
+                        TextButton(onClick = { sortMenuOpen = true }) {
+                            Text("Sort: ${sort.label}")
                         }
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                folder.name,
-                                style = MaterialTheme.typography
-                                    .titleMedium,
-                                color = MaterialTheme.colorScheme.onSurface,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            Text(
-                                "${folderFiles.size} file(s) • " +
-                                    formatBytes(
-                                        folderFiles.sumOf { it.sizeBytes },
-                                    ) +
-                                    (if (folder.offline) " • Offline" else "") +
-                                    (if (folder.shared) " • Shared" else ""),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme
-                                    .onSurfaceVariant,
-                            )
+                        DropdownMenu(
+                            expanded = sortMenuOpen,
+                            onDismissRequest = { sortMenuOpen = false },
+                        ) {
+                            FolderSort.entries.forEach { option ->
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            if (option == sort) {
+                                                "✓ ${option.label}"
+                                            } else {
+                                                option.label
+                                            },
+                                        )
+                                    },
+                                    onClick = {
+                                        sortName = option.name
+                                        prefs.edit()
+                                            .putString(
+                                                "folders_sort", option.name,
+                                            )
+                                            .apply()
+                                        sortMenuOpen = false
+                                    },
+                                )
+                            }
                         }
                     }
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp),
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        OutlinedButton(onClick = { renameTarget = folder }) { Text("Rename") }
-                        OutlinedButton(onClick = { coverTarget = folder }) { Text("Cover") }
-                        OutlinedButton(onClick = { shareTarget = folder }) { Text("Share") }
-                        OutlinedButton(
-                            onClick = {
-                                viewModel.setFolderOffline(folder, !folder.offline)
-                            },
-                        ) {
-                            Text(
-                                if (folder.offline) {
-                                    "Remove offline"
-                                } else {
-                                    "Make available offline"
-                                },
-                            )
-                        }
-                        OutlinedButton(onClick = { deleteTarget = folder }) { Text("Delete") }
-                    }
+                }
+                if (foldersState == null) {
+                    Text("Loading your folders…")
+                } else if (folders.isEmpty()) {
+                    Text(
+                        "No folders yet — they are being set up, " +
+                            "or tap New folder.",
+                    )
                 }
             }
         }
-        Text(
-            "Each folder is a private Telegram channel in your own account. " +
-                "Deleting a folder deletes that channel and its files.",
-            style = MaterialTheme.typography.bodySmall,
-        )
+        items(sorted, key = { it.chatId }) { folder ->
+            val folderStats = statsOf(folder)
+            val menu: @Composable () -> Unit = {
+                FolderActionsMenu(
+                    folder = folder,
+                    onOpen = { openFolder(folder) },
+                    onRename = { renameTarget = folder },
+                    onCover = { coverTarget = folder },
+                    onShare = { shareTarget = folder },
+                    onToggleOffline = {
+                        viewModel.setFolderOffline(folder, !folder.offline)
+                    },
+                    onDelete = { deleteTarget = folder },
+                )
+            }
+            when (view) {
+                FolderView.Grid -> FolderGridCard(
+                    folder, folderStats,
+                    onOpen = { openFolder(folder) }, menu = menu,
+                )
+                FolderView.List -> FolderListRow(
+                    folder, folderStats,
+                    onOpen = { openFolder(folder) }, menu = menu,
+                )
+                FolderView.Card -> FolderBigCard(
+                    folder, folderStats,
+                    onOpen = { openFolder(folder) }, menu = menu,
+                )
+            }
+        }
+        item(span = { GridItemSpan(maxLineSpan) }) {
+            Text(
+                "Tap a folder to open it in Cloud. Each folder is a " +
+                    "private Telegram channel in your own account. " +
+                    "Deleting a folder deletes that channel and its files.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
     }
 
     if (showCreate) {
@@ -3472,6 +3453,255 @@ private fun FoldersScreen(viewModel: AppViewModel) {
     }
 }
 
+private data class FolderStats(
+    val count: Int = 0,
+    val sizeBytes: Long = 0,
+    val latestEpoch: Long = 0,
+    val coverThumbPath: String? = null,
+    val dominantKind: MediaKind = MediaKind.Photo,
+)
+
+private fun folderSubtitle(folder: FolderEntity, stats: FolderStats): String =
+    "${stats.count} file(s) • " + formatBytes(stats.sizeBytes) +
+        (if (folder.offline) " • Offline" else "") +
+        (if (folder.shared) " • Shared" else "")
+
+/** ⋮ menu holding every folder action, so cards stay slim. */
+@Composable
+private fun FolderActionsMenu(
+    folder: FolderEntity,
+    onOpen: () -> Unit,
+    onRename: () -> Unit,
+    onCover: () -> Unit,
+    onShare: () -> Unit,
+    onToggleOffline: () -> Unit,
+    onDelete: () -> Unit,
+) {
+    var open by remember { mutableStateOf(false) }
+    Box {
+        TextButton(onClick = { open = true }) {
+            Icon(
+                Icons.Filled.MoreVert,
+                contentDescription = "Folder options for ${folder.name}",
+            )
+        }
+        DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+            DropdownMenuItem(
+                text = { Text("Open") },
+                onClick = { open = false; onOpen() },
+            )
+            DropdownMenuItem(
+                text = { Text("Rename") },
+                onClick = { open = false; onRename() },
+            )
+            DropdownMenuItem(
+                text = { Text("Cover") },
+                onClick = { open = false; onCover() },
+            )
+            DropdownMenuItem(
+                text = { Text("Share") },
+                onClick = { open = false; onShare() },
+            )
+            DropdownMenuItem(
+                text = {
+                    Text(
+                        if (folder.offline) {
+                            "Remove offline"
+                        } else {
+                            "Make available offline"
+                        },
+                    )
+                },
+                onClick = { open = false; onToggleOffline() },
+            )
+            DropdownMenuItem(
+                text = {
+                    Text(
+                        "Delete",
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                },
+                onClick = { open = false; onDelete() },
+            )
+        }
+    }
+}
+
+@Composable
+private fun FolderCover(
+    folder: FolderEntity,
+    stats: FolderStats,
+    modifier: Modifier,
+) {
+    val bitmap = rememberBitmap(folder.coverThumbPath ?: stats.coverThumbPath)
+    if (bitmap != null) {
+        Image(
+            bitmap = bitmap.asImageBitmap(),
+            contentDescription = folder.name,
+            contentScale = ContentScale.Crop,
+            modifier = modifier,
+        )
+    } else {
+        Box(
+            modifier = modifier.background(
+                MaterialTheme.colorScheme.primaryContainer,
+            ),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                "DIR",
+                style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.onPrimaryContainer,
+            )
+        }
+    }
+}
+
+@Composable
+private fun folderCardColors() = CardDefaults.cardColors(
+    containerColor = MaterialTheme.colorScheme.surface,
+    contentColor = MaterialTheme.colorScheme.onSurface,
+)
+
+@Composable
+private fun FolderGridCard(
+    folder: FolderEntity,
+    stats: FolderStats,
+    onOpen: () -> Unit,
+    menu: @Composable () -> Unit,
+) {
+    Card(
+        onClick = onOpen,
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(20.dp),
+        colors = folderCardColors(),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
+    ) {
+        Column {
+            FolderCover(
+                folder, stats,
+                Modifier
+                    .fillMaxWidth()
+                    .aspectRatio(4f / 3f),
+            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.padding(start = 12.dp),
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        folder.name,
+                        style = MaterialTheme.typography.titleSmall,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        folderSubtitle(folder, stats),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                menu()
+            }
+        }
+    }
+}
+
+@Composable
+private fun FolderListRow(
+    folder: FolderEntity,
+    stats: FolderStats,
+    onOpen: () -> Unit,
+    menu: @Composable () -> Unit,
+) {
+    Card(
+        onClick = onOpen,
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(18.dp),
+        colors = folderCardColors(),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            modifier = Modifier.padding(start = 10.dp, top = 8.dp, bottom = 8.dp),
+        ) {
+            FolderCover(
+                folder, stats,
+                Modifier
+                    .size(52.dp)
+                    .clip(RoundedCornerShape(12.dp)),
+            )
+            Column(Modifier.weight(1f)) {
+                Text(
+                    folder.name,
+                    style = MaterialTheme.typography.titleMedium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    folderSubtitle(folder, stats),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            menu()
+        }
+    }
+}
+
+@Composable
+private fun FolderBigCard(
+    folder: FolderEntity,
+    stats: FolderStats,
+    onOpen: () -> Unit,
+    menu: @Composable () -> Unit,
+) {
+    Card(
+        onClick = onOpen,
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(24.dp),
+        colors = folderCardColors(),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
+    ) {
+        Column(
+            Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            FolderCover(
+                folder, stats,
+                Modifier
+                    .fillMaxWidth()
+                    .height(120.dp)
+                    .clip(RoundedCornerShape(16.dp)),
+            )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        folder.name,
+                        style = MaterialTheme.typography.titleMedium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        folderSubtitle(folder, stats),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                menu()
+            }
+        }
+    }
+}
+
 @Composable
 internal fun NameDialog(
     title: String,
@@ -3538,6 +3768,8 @@ private fun SettingsScreen(
     onThemeChange: (ThemeChoice) -> Unit,
     onBack: (() -> Unit)? = null,
     onOpenVault: () -> Unit = {},
+    onOpenCloud: (MediaKind, Long?) -> Unit = { _, _ -> },
+    onOpenThisMonth: () -> Unit = {},
 ) {
     val me by viewModel.repository.me.collectAsState()
     val connection by viewModel.repository.connection.collectAsState()
@@ -3588,9 +3820,32 @@ private fun SettingsScreen(
             onBack = { page = null },
         ) {
             when (page) {
-                "dashboard" -> DashboardCard(viewModel)
+                "dashboard" -> DashboardCard(
+                    viewModel,
+                    onOpenKind = { kind -> onOpenCloud(kind, null) },
+                    onOpenFolder = { chatId ->
+                        // Keep current kind? Folder may hold any
+                        // kind; Photos is Cloud's home view, but a
+                        // folder of videos would look empty, so
+                        // open the kind that folder actually has.
+                        val folderFiles = liveFiles.filter {
+                            it.chatId == chatId
+                        }
+                        val kind = folderFiles
+                            .groupingBy {
+                                mediaKindOf(it.mimeType, it.name)
+                            }
+                            .eachCount()
+                            .maxByOrNull { it.value }?.key
+                            ?: MediaKind.Photo
+                        onOpenCloud(kind, chatId)
+                    },
+                    onOpenTrash = { page = "trash" },
+                    onOpenOffline = { page = "offline" },
+                    onOpenThisMonth = onOpenThisMonth,
+                )
                 "trash" -> TrashCard(viewModel)
-                "offline" -> OfflineFilesCard(offlineFiles)
+                "offline" -> OfflineFilesCard(viewModel, offlineFiles, foldersState ?: emptyList())
                 "restore" -> RestoreCard(viewModel)
                 "backup" -> AutoBackupCard(viewModel)
                 "theme" -> ThemePickerCard(themeChoice, onThemeChange)
@@ -3926,8 +4181,17 @@ private fun SettingsSubScreen(
 }
 
 /** Files kept on this phone for offline use. */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun OfflineFilesCard(offlineFiles: List<FileEntity>) {
+private fun OfflineFilesCard(
+    viewModel: AppViewModel,
+    offlineFiles: List<FileEntity>,
+    folders: List<FolderEntity>,
+) {
+    var selected by remember { mutableStateOf<FileEntity?>(null) }
+    val folderNameByChat = remember(folders) {
+        folders.associate { it.chatId to it.name }
+    }
     Card(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(28.dp),
@@ -3942,56 +4206,281 @@ private fun OfflineFilesCard(offlineFiles: List<FileEntity>) {
                 style = MaterialTheme.typography.titleMedium,
             )
             Text(
-                "These files open without internet. To add or " +
-                    "remove one, long-press it in Cloud or Search " +
-                    "and choose \"Offline on/off\". Turning it off " +
-                    "deletes only the copy on this phone; the " +
-                    "Telegram copy stays.",
+                "These files open without internet — tap one to " +
+                    "view it. Long-press (or ⋮) removes only the " +
+                    "copy on this phone; the Telegram copy stays.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
-            offlineFiles.take(50).forEach { file ->
-                Card(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(16.dp),
-                    colors = CardDefaults.cardColors(
-                        containerColor = MaterialTheme.colorScheme
-                            .surfaceVariant,
-                        contentColor = MaterialTheme.colorScheme
-                            .onSurfaceVariant,
-                    ),
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 14.dp, vertical = 10.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                    ) {
-                        Text(
-                            file.name,
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurface,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f),
-                        )
-                        Text(
-                            formatBytes(file.sizeBytes),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme
-                                .onSurfaceVariant,
-                        )
-                    }
-                }
-            }
-            if (offlineFiles.size > 50) {
+            if (offlineFiles.isEmpty()) {
                 Text(
-                    "…and ${offlineFiles.size - 50} more",
+                    "No offline files yet. Long-press a file in " +
+                        "Cloud or Search and choose \"Offline on\".",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            offlineFiles.take(100).forEach { file ->
+                OfflineFileRow(
+                    file = file,
+                    folderName = folderNameByChat[file.chatId],
+                    onOpen = { selected = file },
+                    onRemoveOffline = {
+                        viewModel.setFileOffline(file, false)
+                    },
+                )
+            }
+            if (offlineFiles.size > 100) {
+                Text(
+                    "…and ${offlineFiles.size - 100} more",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
         }
+    }
+    selected?.let { file ->
+        FullScreenFileViewer(
+            viewModel = viewModel,
+            files = offlineFiles.ifEmpty { listOf(file) },
+            initialFile = file,
+            folderNameOf = { f -> folderNameByChat[f.chatId] },
+            onClose = { selected = null },
+        )
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun OfflineFileRow(
+    file: FileEntity,
+    folderName: String?,
+    onOpen: () -> Unit,
+    onRemoveOffline: () -> Unit,
+) {
+    val kind = mediaKindOf(file.mimeType, file.name)
+    var menuOpen by remember(file.chatId, file.messageId) {
+        mutableStateOf(false)
+    }
+    var confirmRemove by remember(file.chatId, file.messageId) {
+        mutableStateOf(false)
+    }
+    // Thumbnail from the phone copy only — no internet needed.
+    // Photo: decode the local file. Video: local frame, falling
+    // back to the stored thumbnail. Other files: type label.
+    // Unconditional call (Compose slots): path is null for
+    // non-photo rows, which rememberBitmap handles.
+    val photoBitmap = rememberBitmap(
+        if (kind == MediaKind.Photo) {
+            file.localPath?.takeIf { it.isNotBlank() }
+                ?: file.thumbPath?.takeIf { it.isNotBlank() }
+        } else if (kind == MediaKind.Video) {
+            file.thumbPath?.takeIf { it.isNotBlank() }
+        } else {
+            null
+        },
+        maxSize = 256,
+    )
+    val videoBitmap by produceState<Bitmap?>(
+        null, file.chatId, file.messageId, file.localPath,
+    ) {
+        value = if (kind != MediaKind.Video) {
+            null
+        } else {
+            withContext(Dispatchers.IO) {
+                localVideoFrame(file.localPath)
+            }
+        }
+    }
+    val thumbBitmap = videoBitmap ?: photoBitmap
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(16.dp),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceVariant,
+            contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+        ),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .combinedClickable(
+                    onClick = onOpen,
+                    onLongClick = { menuOpen = true },
+                )
+                .padding(horizontal = 10.dp, vertical = 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(52.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(MaterialTheme.colorScheme.surface),
+                contentAlignment = Alignment.Center,
+            ) {
+                if (thumbBitmap != null) {
+                    Image(
+                        bitmap = thumbBitmap.asImageBitmap(),
+                        contentDescription = file.name,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                    if (kind == MediaKind.Video) {
+                        Text(
+                            "▶",
+                            color = Color.White,
+                            fontSize = 14.sp,
+                            modifier = Modifier
+                                .background(
+                                    Color.Black.copy(alpha = 0.45f),
+                                    CircleShape,
+                                )
+                                .padding(horizontal = 6.dp, vertical = 2.dp),
+                        )
+                    }
+                } else {
+                    Text(
+                        when (kind) {
+                            MediaKind.Photo -> "Photo"
+                            MediaKind.Video -> "▶"
+                            MediaKind.File -> file.name
+                                .substringAfterLast('.', "")
+                                .uppercase(Locale.US)
+                                .take(4)
+                                .ifBlank { "File" }
+                        },
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                    )
+                }
+            }
+            Column(Modifier.weight(1f)) {
+                Text(
+                    file.name,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    buildString {
+                        append(formatBytes(file.sizeBytes))
+                        if (kind == MediaKind.Video &&
+                            file.durationSeconds > 0
+                        ) {
+                            append(" • ")
+                            append(formatDuration(file.durationSeconds))
+                        }
+                        append(" • ")
+                        append(dayLabel(file.epochSeconds))
+                        if (!folderName.isNullOrBlank()) {
+                            append(" • ")
+                            append(folderName)
+                        }
+                        if (file.relativePath.isNotBlank()) {
+                            append(" • ")
+                            append(file.relativePath)
+                            append("/")
+                        }
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Box {
+                Text(
+                    "⋮",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .clickable { menuOpen = true }
+                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                )
+                DropdownMenu(
+                    expanded = menuOpen,
+                    onDismissRequest = { menuOpen = false },
+                ) {
+                    DropdownMenuItem(
+                        text = { Text("Open") },
+                        onClick = {
+                            menuOpen = false
+                            onOpen()
+                        },
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Remove offline copy") },
+                        onClick = {
+                            menuOpen = false
+                            confirmRemove = true
+                        },
+                    )
+                }
+            }
+        }
+    }
+    if (confirmRemove) {
+        AlertDialog(
+            onDismissRequest = { confirmRemove = false },
+            title = { Text("Remove offline copy?") },
+            text = {
+                Text(
+                    "Only the copy on this phone is deleted. " +
+                        "The Telegram copy stays and can be " +
+                        "downloaded again any time.",
+                )
+            },
+            confirmButton = {
+                Button(onClick = {
+                    confirmRemove = false
+                    onRemoveOffline()
+                }) { Text("Remove") }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmRemove = false }) {
+                    Text("Cancel")
+                }
+            },
+        )
+    }
+}
+
+/** One frame from a local video file, or null. IO thread only. */
+private fun localVideoFrame(path: String?): Bitmap? {
+    if (path.isNullOrBlank() || !File(path).exists()) return null
+    val retriever = MediaMetadataRetriever()
+    return try {
+        retriever.setDataSource(path)
+        val frame = retriever.getFrameAtTime(
+            0, MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+        ) ?: return null
+        // Thumbnail only: never keep a full-resolution frame
+        // per row in memory.
+        val maxSide = 256
+        val side = maxOf(frame.width, frame.height)
+        if (side <= maxSide) {
+            frame
+        } else {
+            val scale = maxSide.toFloat() / side
+            val scaled = Bitmap.createScaledBitmap(
+                frame,
+                (frame.width * scale).toInt().coerceAtLeast(1),
+                (frame.height * scale).toInt().coerceAtLeast(1),
+                true,
+            )
+            if (scaled !== frame) frame.recycle()
+            scaled
+        }
+    } catch (e: Exception) {
+        null
+    } catch (e: OutOfMemoryError) {
+        null
+    } finally {
+        runCatching { retriever.release() }
     }
 }
 
@@ -4165,6 +4654,33 @@ private fun ApiKeysCard(viewModel: AppViewModel) {
 /** Short in-app guide. */
 @Composable
 private fun GuideCard() {
+    // Phase 6 user guide (1.0.0): Bangla + English, honest limits.
+    var bangla by rememberSaveable { mutableStateOf(true) }
+    val sections: List<Pair<String, String>> = if (bangla) {
+        listOf(
+            "TeleVault কী" to "তোমার নিজের Telegram account-ই তোমার cloud। প্রতিটা folder একটা private Telegram channel; ফাইল original quality-তে ওঠে, ছবি compress হয় না। অন্য ফোনে একই account দিয়ে login করলেই folder আর ফাইল নিজে থেকে ফিরে আসবে।",
+            "নিজের api_id / api_hash" to "প্রত্যেকে নিজের api_id/api_hash ব্যবহার করে (my.telegram.org থেকে)। api_hash কখনো কারো সঙ্গে share করবে না, chat-এও পাঠাবে না।",
+            "Upload ও Auto Backup" to "Upload চাপলেই picker আসবে; যে phone-folder থেকে বাছবে, TeleVault-এ ওই নামের folder-এই উঠবে। Auto Backup চালু করলে নতুন ছবি/ভিডিও নিজে থেকে উঠবে, শুধু নতুনগুলোই। 2 GB-এর বড় ফাইল ভাগ হয়ে উঠে download-এর সময় আবার জোড়া লাগে।",
+            "দেখা ও চালানো" to "ছবি, ভিডিও, audio, PDF — সব অ্যাপের ভেতরেই খোলে। ছবিতে pinch/double-tap zoom, swipe-এ আগের/পরের। ভিডিও/audio-তে next/previous, seek, speed, repeat আছে; audio background-এও চলবে, notification থেকে control করা যাবে। লম্বা তালিকার পাশের bar ধরে টান দিলে দ্রুত উপরে/নিচে যাওয়া যায়।",
+            "Offline ফাইল" to "\"Offline on\" করা ফাইলের একটা copy ফোনে থাকে, internet ছাড়াই খোলে। Offline off করলে শুধু ফোনের copy মুছবে, Telegram-এর copy থাকবে। মনে রাখো: Telegram copy আর phone copy আলাদা — একটা মুছলে অন্যটা মুছে না, যদি না তুমি নিজে delete করো।",
+            "Private Vault" to "সত্যিকারের private ফাইল Vault-এ রাখো: PIN দিয়ে ফোনেই encrypt হয়ে ওঠে, Telegram শুধু code দেখে। Recovery Key কাগজে লিখে রাখো — PIN আর Recovery Key দুটোই হারালে Vault কেউ খুলতে পারবে না, আমরাও না। Decoy PIN দিলে আলাদা খালি Vault দেখাবে।",
+            "People" to "ছবি মুখ অনুযায়ী group হয়, সব ফোনেই। সৎ কথা: মুখ খোঁজার ML Kit Google-কে নিজের usage metrics পাঠায়, তোমার ছবি নয়। Vault-এর ছবি কখনো scan হয় না।",
+            "Trash ও delete" to "Delete করা ফাইল 30 দিন Trash-এ থাকে, তারপর স্থায়ীভাবে মুছে যায়। Folder delete করলে channel-সহ সব ফাইল মুছে যাবে, Trash-এ যাবে না।",
+            "সমস্যা হলে" to "ফাইল না দেখালে Refresh / rescan চাপ দাও। তবু সমস্যা হলে Settings > Diagnostics থেকে log copy করে পাঠাও — secret নিজে থেকে লুকানো থাকে।",
+        )
+    } else {
+        listOf(
+            "What TeleVault is" to "Your own Telegram account is your cloud. Each folder is a private Telegram channel; files upload in original quality, photos are not compressed. Log in on another phone with the same account and your folders and files come back by themselves.",
+            "Your own api_id / api_hash" to "Everyone uses their own api_id/api_hash (from my.telegram.org). Never share your api_hash with anyone, not even in chat.",
+            "Upload and Auto Backup" to "Tap Upload and pick; files go to the TeleVault folder named after their phone folder. With Auto Backup on, new photos/videos upload by themselves, only the new ones. Files over 2 GB upload in parts and join back together on download.",
+            "Viewing and playing" to "Photos, videos, audio and PDFs open inside the app. Pinch or double-tap to zoom a photo, swipe for previous/next. Video/audio have next/previous, seek, speed and repeat; audio keeps playing in the background with notification controls. Drag the bar beside long lists to jump quickly.",
+            "Offline files" to "Files marked \"Offline on\" keep a copy on this phone and open without internet. Turning offline off deletes only the phone copy; the Telegram copy stays. Remember: the Telegram copy and the phone copy are separate — deleting one does not delete the other unless you delete it yourself.",
+            "Private Vault" to "Truly private files belong in the Vault: encrypted on this phone with your PIN before upload, so Telegram only sees code. Keep the Recovery Key on paper — if both PIN and Recovery Key are lost, nobody can open the Vault, including us. A Decoy PIN opens a separate empty-looking Vault.",
+            "People" to "Photos are grouped by face, all on this phone. Honest note: ML Kit, which finds faces, sends its own usage metrics to Google, not your photos. Vault photos are never scanned.",
+            "Trash and delete" to "Deleted files wait in Trash for 30 days, then delete permanently. Deleting a folder deletes its channel and all its files; it does not go to Trash.",
+            "If something looks wrong" to "If files do not show, tap Refresh / rescan. If it still looks wrong, copy the log from Settings > Diagnostics and send it — secrets are hidden automatically.",
+        )
+    }
     Card(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(28.dp),
@@ -4173,27 +4689,19 @@ private fun GuideCard() {
             Modifier.padding(18.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            listOf(
-                "Folders" to "Each folder is a private channel in " +
-                    "your own Telegram account. Nobody else can " +
-                    "see it unless you share it.",
-                "Upload" to "Photos, videos and files upload in " +
-                    "original quality. Files over 2 GB upload in " +
-                    "parts and join back together on download.",
-                "Auto Backup" to "Turn it on in Settings and your " +
-                    "phone photos/videos back up by themselves, " +
-                    "only new ones each time.",
-                "Private Vault" to "Truly private files go in the " +
-                    "Vault: encrypted on this phone with your PIN " +
-                    "before upload, so Telegram only sees code. " +
-                    "Keep the Recovery Key on paper — without PIN " +
-                    "and Recovery Key nobody can open the Vault.",
-                "Trash" to "Deleted files wait in Trash for 30 " +
-                    "days, then delete permanently.",
-                "Your API keys" to "Everyone uses their own " +
-                    "api_id/api_hash from my.telegram.org. Never " +
-                    "share your api_hash with anyone.",
-            ).forEach { (title, body) ->
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FilterChip(
+                    selected = bangla,
+                    onClick = { bangla = true },
+                    label = { Text("বাংলা") },
+                )
+                FilterChip(
+                    selected = !bangla,
+                    onClick = { bangla = false },
+                    label = { Text("English") },
+                )
+            }
+            sections.forEach { (title, body) ->
                 Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text(title, style = MaterialTheme.typography.titleSmall)
                     Text(
@@ -4203,6 +4711,11 @@ private fun GuideCard() {
                     )
                 }
             }
+            Text(
+                "TeleVault 1.0.0",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
         }
     }
 }
@@ -4263,11 +4776,44 @@ internal fun rememberBitmap(path: String?, maxSize: Int = 384): Bitmap? {
                         ) {
                             sample *= 2
                         }
-                        BitmapFactory.decodeFile(
+                        val decoded = BitmapFactory.decodeFile(
                             path,
                             BitmapFactory.Options()
                                 .apply { inSampleSize = sample },
                         )
+                        // Camera photos carry EXIF rotation;
+                        // without this the full copy shows
+                        // sideways while the thumbnail is right.
+                        val rotation = runCatching {
+                            when (
+                                android.media.ExifInterface(path)
+                                    .getAttributeInt(
+                                        android.media.ExifInterface
+                                            .TAG_ORIENTATION,
+                                        android.media.ExifInterface
+                                            .ORIENTATION_NORMAL,
+                                    )
+                            ) {
+                                android.media.ExifInterface
+                                    .ORIENTATION_ROTATE_90 -> 90f
+                                android.media.ExifInterface
+                                    .ORIENTATION_ROTATE_180 -> 180f
+                                android.media.ExifInterface
+                                    .ORIENTATION_ROTATE_270 -> 270f
+                                else -> 0f
+                            }
+                        }.getOrDefault(0f)
+                        if (decoded != null && rotation != 0f) {
+                            val matrix = android.graphics.Matrix()
+                                .apply { postRotate(rotation) }
+                            Bitmap.createBitmap(
+                                decoded, 0, 0,
+                                decoded.width, decoded.height,
+                                matrix, true,
+                            )
+                        } else {
+                            decoded
+                        }
                     }
                 } catch (e: OutOfMemoryError) {
                     null

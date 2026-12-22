@@ -3,6 +3,7 @@ package app.televault.ui
 import android.net.Uri
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.heightIn
@@ -192,6 +193,7 @@ fun StreamingVideoPlayer(
     file: FileEntity,
     localPath: String?,
     onDownloaded: (String) -> Unit,
+    fullScreen: Boolean = false,
 ) {
     val context = LocalContext.current
     var buffering by remember(file.chatId, file.messageId) { mutableStateOf(true) }
@@ -201,7 +203,10 @@ fun StreamingVideoPlayer(
     var firstFrame by remember(file.chatId, file.messageId) { mutableStateOf(false) }
     var blackScreen by remember(file.chatId, file.messageId) { mutableStateOf(false) }
 
-    val player = remember(file.chatId, file.messageId, localPath) {
+    // NOT keyed on localPath: when the stream download finishes
+    // localPath arrives, and recreating the player would restart
+    // the video at 0 (and strand PlayerView on a released player).
+    val player = remember(file.chatId, file.messageId) {
         // Decoder fallback: if the first (hardware) decoder cannot
         // render this codec/profile — e.g. HEVC 10-bit/HDR from a
         // phone camera — ExoPlayer retries with the next decoder
@@ -315,8 +320,16 @@ fun StreamingVideoPlayer(
         }
     }
 
-    Column {
-        Box(modifier = Modifier.fillMaxWidth()) {
+    Column(
+        modifier = if (fullScreen) Modifier.fillMaxSize() else Modifier,
+    ) {
+        Box(
+            modifier = if (fullScreen) {
+                Modifier.weight(1f).fillMaxWidth()
+            } else {
+                Modifier.fillMaxWidth()
+            },
+        ) {
             AndroidView(
                 factory = { ctx ->
                     // Inflated from XML for app:surface_type=
@@ -331,18 +344,27 @@ fun StreamingVideoPlayer(
                         null,
                     ) as PlayerView).apply {
                         this.player = player
+                        if (fullScreen) useController = false
                     }
                 },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .aspectRatio(videoAspect)
-                    .heightIn(max = 360.dp),
+                update = { view -> view.player = player },
+                modifier = if (fullScreen) {
+                    Modifier.fillMaxSize()
+                } else {
+                    Modifier
+                        .fillMaxWidth()
+                        .aspectRatio(videoAspect)
+                        .heightIn(max = 360.dp)
+                },
             )
             if (buffering && error == null) {
                 CircularProgressIndicator(modifier = Modifier.align(Alignment.Center))
             }
         }
-        if (codecLine != null) {
+        if (fullScreen) {
+            VideoControlsBar(player)
+        }
+        if (!fullScreen && codecLine != null) {
             Text(codecLine!!, style = MaterialTheme.typography.bodySmall)
         }
         if (blackScreen && error == null) {
@@ -354,7 +376,7 @@ fun StreamingVideoPlayer(
         }
         if (error != null) {
             Text(error!!, color = MaterialTheme.colorScheme.error)
-        } else if (localPath == null) {
+        } else if (!fullScreen && localPath == null) {
             Text(
                 "Streaming from Telegram — playback starts while the " +
                     "rest downloads in the background.",

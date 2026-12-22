@@ -81,6 +81,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
@@ -730,6 +731,13 @@ private fun VaultContent(
     // Hoisted grid state: viewer/settings dialogs opening and
     // closing must not reset the Vault grid scroll.
     val vaultGridState = rememberLazyGridState()
+    val vaultHeaderState = rememberCollapsingHeaderState {
+        Triple(
+            vaultGridState.firstVisibleItemIndex,
+            vaultGridState.firstVisibleItemScrollOffset,
+            vaultGridState.isScrollInProgress,
+        )
+    }
 
     // Both launchers are registered unconditionally at the top of
     // the unlocked Vault (never inside a dialog/branch), so they
@@ -955,85 +963,129 @@ private fun VaultContent(
     ) { goBack() }
 
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically,
+        // Slim collapsing header (1.0.0): controls fold to one row
+        // while scrolling so the grid gets the screen; tap expands.
+        CollapsingHeaderCard(
+            state = vaultHeaderState,
+            title = if (showTrash) "Vault Trash" else "Vault",
+            slimSubtitle = "${state.liveItems.size} file(s) • " +
+                formatBytes(state.totalBytes),
+            expandLabel = "Show Vault options",
+            collapseLabel = "Hide Vault options",
+            slimActions = {
+                if (!showTrash) {
+                    TextButton(onClick = { openMediaPicker() }) {
+                        Text("+ Add")
+                    }
+                }
+                TextButton(onClick = {
+                    if (state.busy) {
+                        confirmBusyLock = true
+                    } else {
+                        vault.lock()
+                        onExit()
+                    }
+                }) { Text("Lock") }
+            },
         ) {
-            VaultBackButton(
-                if (showTrash) "Back to Vault" else "Back",
-            ) { goBack() }
-            Text(
-                if (showTrash) "Vault Trash" else "Vault",
-                style = MaterialTheme.typography.titleLarge,
-            )
-        }
-        FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-            TextButton(onClick = {
-                vault.touch()
-                showTrash = !showTrash
-                selected = emptySet()
-            }) { Text(if (showTrash) "Vault" else "Trash (${state.trashedItems.size})") }
-            TextButton(onClick = { vault.touch(); showSettings = true }) { Text("Settings") }
-            TextButton(onClick = {
-                if (state.busy) {
-                    confirmBusyLock = true
-                } else {
-                    vault.lock()
-                    onExit()
-                }
-            }) { Text("Lock & exit") }
-        }
-        Text(
-            "${state.liveItems.size} file(s) • ${formatBytes(state.totalBytes)}" +
-                if (showTrash) " • Trash deletes itself after 30 days" else "",
-            style = MaterialTheme.typography.bodySmall,
-        )
-        if (state.busy) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                CircularProgressIndicator()
-                Text("  Working…", style = MaterialTheme.typography.bodySmall)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                VaultBackButton(
+                    if (showTrash) "Back to Vault" else "Back",
+                ) { goBack() }
+                Text(
+                    "${state.liveItems.size} file(s) • " +
+                        formatBytes(state.totalBytes) +
+                        if (showTrash) {
+                            " • Trash deletes itself after 30 days"
+                        } else {
+                            ""
+                        },
+                    style = MaterialTheme.typography.bodySmall,
+                )
             }
-        }
-        if (state.message != null) {
-            Text(state.message, style = MaterialTheme.typography.bodySmall)
-        }
-
-        if (!showTrash) {
-            // Compact: one action row; the album field only appears
-            // when asked for, so the grid gets the screen.
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                Button(onClick = { openMediaPicker() }) {
-                    Text("Add photos/videos")
-                }
-                OutlinedButton(
-                    onClick = { vault.touch(); showDocumentPicker = true },
-                ) { Text("Add documents") }
-                OutlinedButton(onClick = {
-                    vault.touch()
-                    showSettings = true
-                }) { Text("Recovery Key") }
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                 TextButton(onClick = {
                     vault.touch()
-                    showAlbumField = !showAlbumField
+                    showTrash = !showTrash
+                    selected = emptySet()
                 }) {
                     Text(
-                        if (albumName.isBlank()) {
-                            "Album…"
+                        if (showTrash) {
+                            "Vault"
                         } else {
-                            "Album: $albumName"
+                            "Trash (${state.trashedItems.size})"
                         },
                     )
                 }
+                TextButton(onClick = {
+                    vault.touch(); showSettings = true
+                }) { Text("Settings") }
+                TextButton(onClick = {
+                    if (state.busy) {
+                        confirmBusyLock = true
+                    } else {
+                        vault.lock()
+                        onExit()
+                    }
+                }) { Text("Lock & exit") }
             }
-            if (showAlbumField) {
-                OutlinedTextField(
-                    value = albumName,
-                    onValueChange = { albumName = it },
-                    label = { Text("Album for new imports (optional)") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
+            if (state.busy) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    CircularProgressIndicator()
+                    Text(
+                        "  Working…",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
+            }
+            if (state.message != null) {
+                Text(
+                    state.message,
+                    style = MaterialTheme.typography.bodySmall,
                 )
+            }
+            if (!showTrash) {
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Button(onClick = { openMediaPicker() }) {
+                        Text("Add photos/videos")
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            vault.touch(); showDocumentPicker = true
+                        },
+                    ) { Text("Add documents") }
+                    OutlinedButton(onClick = {
+                        vault.touch()
+                        showSettings = true
+                    }) { Text("Recovery Key") }
+                    TextButton(onClick = {
+                        vault.touch()
+                        showAlbumField = !showAlbumField
+                    }) {
+                        Text(
+                            if (albumName.isBlank()) {
+                                "Album…"
+                            } else {
+                                "Album: $albumName"
+                            },
+                        )
+                    }
+                }
+                if (showAlbumField) {
+                    OutlinedTextField(
+                        value = albumName,
+                        onValueChange = { albumName = it },
+                        label = {
+                            Text("Album for new imports (optional)")
+                        },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
             }
         }
 
@@ -1196,7 +1248,8 @@ private fun VaultContent(
                 modifier = Modifier.padding(16.dp),
             )
         } else {
-            LazyVerticalGrid(
+Box(Modifier.fillMaxSize()) {
+                LazyVerticalGrid(
                 columns = GridCells.Fixed(3),
                 state = vaultGridState,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -1227,6 +1280,10 @@ private fun VaultContent(
                     )
                 }
             }
+    FastScrollThumb(vaultGridState) { index ->
+                    visible.getOrNull(index)?.meta?.name ?: ""
+                }
+}
         }
     }
 
@@ -1351,6 +1408,8 @@ private fun VaultContent(
     if (viewing != null) {
         VaultViewer(
             viewModel, viewing!!,
+            records = visible,
+            onNavigate = { viewing = it },
             allowScreenshots = vault.allowScreenshots(state.kind),
         ) { viewing = null }
     }
@@ -1521,6 +1580,8 @@ private fun VaultGridCell(
 private fun VaultViewer(
     viewModel: AppViewModel,
     record: VaultItemRecord,
+    records: List<VaultItemRecord> = listOf(record),
+    onNavigate: (VaultItemRecord) -> Unit = {},
     allowScreenshots: Boolean = false,
     onDismiss: () -> Unit,
 ) {
@@ -1536,6 +1597,7 @@ private fun VaultViewer(
     Dialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(
+            usePlatformDefaultWidth = false,
             securePolicy = if (allowScreenshots) {
                 SecureFlagPolicy.SecureOff
             } else {
@@ -1543,9 +1605,14 @@ private fun VaultViewer(
             },
         ),
     ) {
-        Card(modifier = Modifier.fillMaxWidth()) {
+        Card(
+            modifier = Modifier.fillMaxSize(),
+            shape = RoundedCornerShape(0.dp),
+        ) {
             Column(
-                Modifier.padding(14.dp),
+                Modifier
+                    .fillMaxSize()
+                    .padding(14.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Row(
@@ -1556,7 +1623,33 @@ private fun VaultViewer(
                     Text(
                         record.meta.name,
                         style = MaterialTheme.typography.titleMedium,
+                        modifier = Modifier.weight(1f),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
+                    val recordIndex = records.indexOfFirst {
+                        it.itemId == record.itemId
+                    }
+                    if (records.size > 1 && recordIndex >= 0) {
+                        TextButton(
+                            onClick = {
+                                vault.touch()
+                                onNavigate(records[recordIndex - 1])
+                            },
+                            enabled = recordIndex > 0,
+                        ) { Text("⏮") }
+                        Text(
+                            "${recordIndex + 1} / ${records.size}",
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                        TextButton(
+                            onClick = {
+                                vault.touch()
+                                onNavigate(records[recordIndex + 1])
+                            },
+                            enabled = recordIndex < records.size - 1,
+                        ) { Text("⏭") }
+                    }
                 }
                 Text(
                     "${formatBytes(record.meta.sizeBytes)} • " +
@@ -1589,14 +1682,11 @@ private fun VaultViewer(
                             if (value == null) error = "Could not decrypt photo."
                         }
                         if (bitmap != null) {
-                            Image(
-                                bitmap = bitmap!!.asImageBitmap(),
-                                contentDescription = record.meta.name,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .heightIn(max = 420.dp),
-                                contentScale = ContentScale.Fit,
-                            )
+                            Box(Modifier.weight(1f)) {
+                                ZoomableImage(
+                                    bitmap!!, record.meta.name, {}, {},
+                                )
+                            }
                         } else if (error == null) {
                             CircularProgressIndicator()
                             Text(
@@ -1609,6 +1699,37 @@ private fun VaultViewer(
                         error = it
                     }
                     MediaKind.File -> {
+                        if (isAudioFile(record.meta.name, record.meta.mimeType) ||
+                            isPdfFile(record.meta.name, record.meta.mimeType)
+                        ) {
+                            var tempFile by remember(record.itemId) {
+                                mutableStateOf<java.io.File?>(null)
+                            }
+                            LaunchedEffect(record.itemId) {
+                                vault.touch()
+                                tempFile = vault.decryptToTemp(record)
+                                if (tempFile == null) {
+                                    error = "Could not decrypt file."
+                                }
+                            }
+                            val temp = tempFile
+                            if (temp != null) {
+                                Box(Modifier.weight(1f)) {
+                                    LocalMediaPage(
+                                        file = temp,
+                                        isCurrent = true,
+                                        onTap = {},
+                                        onZoomedChange = {},
+                                    )
+                                }
+                            } else if (error == null) {
+                                CircularProgressIndicator()
+                                Text(
+                                    "Decrypting…",
+                                    style = MaterialTheme.typography.bodySmall,
+                                )
+                            }
+                        } else {
                         Text(
                             "Documents open in another app after " +
                                 "decrypting to a temporary file (deleted " +
@@ -1651,6 +1772,7 @@ private fun VaultViewer(
                                 }
                             },
                         ) { Text(if (opening) "Decrypting…" else "Open document") }
+                        }
                     }
                 }
                 if (error != null) {
@@ -1820,7 +1942,7 @@ private fun VaultVideoPlayer(
                 app.televault.R.layout.player_texture, null,
             ) as PlayerView).apply { this.player = player }
         },
-        modifier = Modifier.fillMaxWidth().heightIn(max = 360.dp),
+        modifier = Modifier.fillMaxSize(),
     )
 }
 

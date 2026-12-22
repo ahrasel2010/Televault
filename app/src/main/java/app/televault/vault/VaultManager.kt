@@ -26,6 +26,7 @@ import app.televault.data.IndexDb
 import app.televault.data.VaultEntity
 import app.televault.data.VaultItemEntity
 import app.televault.data.VaultPartEntity
+import app.televault.media.AudioPlayback
 import app.televault.media.Thumbnails
 import app.televault.td.TelegramRepository
 import kotlinx.coroutines.CoroutineScope
@@ -213,6 +214,7 @@ class VaultManager(
     private fun cleanupPlaintextTemps() {
         runCatching { File(context.cacheDir, "vault-open").deleteRecursively() }
         runCatching { File(context.cacheDir, "vault-import").deleteRecursively() }
+        runCatching { File(context.cacheDir, "vault-thumb").deleteRecursively() }
     }
 
     /** Acquires the master key; pair with [releaseMaster]. */
@@ -820,7 +822,15 @@ class VaultManager(
             activeDecryptors.forEach { runCatching { it.close() } }
             activeDecryptors.clear()
         }
-        // Plaintext temp files must not outlive the unlocked session.
+        // Plaintext temp files must not outlive the unlocked session,
+        // and neither may audio playing from one (the open file
+        // would keep playing after deletion, title in notification).
+        if (AudioPlayback.state.value.tracks.any {
+                it.uri.contains("vault-open")
+            }
+        ) {
+            AudioPlayback.stop(context)
+        }
         cleanupPlaintextTemps()
         scope.launch {
             val vaults = runCatching { dao.vaultsForAccount(accountId()) }
@@ -2460,6 +2470,11 @@ class VaultManager(
                 Thumbnails.generate(
                     context, prepared.file, record.meta.sha256,
                     record.meta.mimeType, record.meta.name,
+                    outputFile = File(
+                        File(context.cacheDir, "vault-thumb")
+                            .apply { mkdirs() },
+                        "${UUID.randomUUID()}.jpg",
+                    ),
                 )
             } ?: return record
             val plainThumb = try {
@@ -2620,12 +2635,84 @@ class VaultManager(
         return null
     }
 
-    /** Decrypted thumbnail bitmap, or null (documents / not ready). */
+    private val thumbBackfillInFlight =
+        java.util.Collections.synchronizedSet(mutableSetOf<String>())
+    // One backfill at a time: a grid full of old items must not
+    // download/decrypt dozens of files at once.
+    private val thumbBackfillMutex = kotlinx.coroutines.sync.Mutex()
+
+    /**
+     * Decrypted thumbnail bitmap, or null (documents / not ready).
+     * Old items without an encrypted thumbnail get one backfilled
+     * while unlocked (1.0.0): decrypt to temp, generate, encrypt,
+     * upload, persist — so the grid stops showing "Photo"
+     * placeholders. Plain temp/thumb files are deleted after.
+     */
     suspend fun thumbnail(recordIn: VaultItemRecord): Bitmap? {
         val session = captureSession() ?: return null
         return runCatching {
             var record = remapRecord(recordIn, session)
-            if (record.thumbTdFileId == 0) return@runCatching null
+            if (record.thumbTdFileId == 0) {
+                val kind = mediaKindOf(record.meta.mimeType, record.meta.name)
+                val pending = record.messageId == 0L && record.parts.isEmpty()
+                if (kind == MediaKind.File || pending ||
+                    record.meta.sizeBytes > 500L * 1024 * 1024 ||
+                    !thumbBackfillInFlight.add(record.itemId)
+                ) {
+                    return@runCatching null
+                }
+                if (!thumbBackfillMutex.tryLock()) {
+                    thumbBackfillInFlight.remove(record.itemId)
+                    return@runCatching null
+                }
+                try {
+                    val temp = decryptToTemp(record)
+                        ?: return@runCatching null
+                    try {
+                        val updated = uploadThumbnail(
+                            record,
+                            PreparedSource(
+                                file = temp,
+                                meta = record.meta,
+                                deleteAfter = { false },
+                                cleanupPlainCopy = false,
+                            ),
+                            session,
+                        )
+                        if (updated.thumbMessageId == 0L) {
+                            return@runCatching null
+                        }
+                        val master = acquireMaster()
+                        try {
+                            persistRecord(
+                                updated, pending = false, session, master,
+                            )
+                        } finally {
+                            if (master != null) releaseMaster()
+                        }
+                        publishItems(
+                            currentItems().map {
+                                if (it.itemId == updated.itemId) {
+                                    updated
+                                } else {
+                                    it
+                                }
+                            },
+                            session,
+                        )
+                        markManifestDirty(session)
+                        if (sessionValid(session)) {
+                            runCatching { pushManifest(session) }
+                        }
+                        record = updated
+                    } finally {
+                        temp.delete()
+                    }
+                } finally {
+                    thumbBackfillMutex.unlock()
+                    thumbBackfillInFlight.remove(record.itemId)
+                }
+            }
             var blob = repository.downloadVaultBlob(
                 record.thumbTdFileId, record.thumbSha256,
             )
@@ -2668,15 +2755,23 @@ class VaultManager(
             ).apply { mkdirs() }
             val safeName = record.meta.name.replace(Regex("[/\\\\]"), "_")
             val target = File(dir, "${UUID.randomUUID()}-$safeName")
-            val result = withMasterSuspend { master ->
-                withContext(Dispatchers.IO) {
-                    encrypted.inputStream().use { input ->
-                        target.outputStream().use { out ->
-                            VaultCrypto.decryptStream(input, out, master)
+            val result = try {
+                withMasterSuspend { master ->
+                    withContext(Dispatchers.IO) {
+                        encrypted.inputStream().use { input ->
+                            target.outputStream().use { out ->
+                                VaultCrypto.decryptStream(
+                                    input, out, master,
+                                )
+                            }
                         }
                     }
+                    target
                 }
-                target
+            } catch (e: Exception) {
+                // Never leave a partial plaintext file behind.
+                target.delete()
+                throw e
             }
             if (result == null || !sessionValid(session)) {
                 target.delete()

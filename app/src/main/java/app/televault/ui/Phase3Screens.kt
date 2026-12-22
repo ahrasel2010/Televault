@@ -1,9 +1,11 @@
 package app.televault.ui
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -39,6 +41,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.material.icons.filled.Send
 import androidx.compose.material.icons.filled.Delete
@@ -56,6 +59,9 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.input.KeyboardType
@@ -89,10 +95,26 @@ import java.time.ZoneId
 private fun phase3FileKey(file: FileEntity) = "${file.chatId}:${file.messageId}"
 
 @Composable
-private fun StatRow(label: String, value: String) {
-    // Mini card row, same style as Files/Folders cards.
+private fun StatRow(
+    label: String,
+    value: String,
+    onClick: (() -> Unit)? = null,
+    thumbPath: String? = null,
+) {
+    // Mini card row, same style as Files/Folders cards. Rows with
+    // an onClick show a chevron so it is obvious they open
+    // something (0.5.9: dashboard rows used to look tappable but
+    // did nothing).
     Card(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier
+            .fillMaxWidth()
+            .then(
+                if (onClick != null) {
+                    Modifier.clickable { onClick() }
+                } else {
+                    Modifier
+                },
+            ),
         shape = RoundedCornerShape(16.dp),
         colors = CardDefaults.cardColors(
             containerColor = MaterialTheme.colorScheme.surfaceVariant,
@@ -103,9 +125,22 @@ private fun StatRow(label: String, value: String) {
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 14.dp, vertical = 10.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
+            if (thumbPath != null) {
+                val bitmap = rememberBitmap(thumbPath, maxSize = 192)
+                if (bitmap != null) {
+                    Image(
+                        bitmap = bitmap.asImageBitmap(),
+                        contentDescription = label,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier
+                            .size(40.dp)
+                            .clip(RoundedCornerShape(10.dp)),
+                    )
+                }
+            }
             Text(
                 label,
                 modifier = Modifier.weight(1f),
@@ -117,6 +152,13 @@ private fun StatRow(label: String, value: String) {
                 value,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
+            if (onClick != null) {
+                Text(
+                    "›",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
         }
     }
 }
@@ -178,6 +220,10 @@ private fun searchDateFromEpochSeconds(range: SearchDateRange): Long {
 internal fun SearchScreen(
     viewModel: AppViewModel,
     onOpenPeople: () -> Unit = {},
+    // Dashboard "Uploaded this month" (0.5.9): each new nonce
+    // resets Search to this month's files.
+    thisMonthRequest: Int = 0,
+    onThisMonthRequestConsumed: () -> Unit = {},
 ) {
     val foldersState by viewModel.folders.collectAsState()
     val filesState by viewModel.files.collectAsState()
@@ -217,6 +263,17 @@ internal fun SearchScreen(
     var marked by remember { mutableStateOf<Set<String>>(emptySet()) }
     var selected by remember { mutableStateOf<FileEntity?>(null) }
     var showShare by remember { mutableStateOf(false) }
+    LaunchedEffect(thisMonthRequest) {
+        if (thisMonthRequest > 0) {
+            queryText = ""
+            folderFilter = null
+            kindFilterName = null
+            sizeRangeName = SearchSizeRange.AnySize.name
+            dateRangeName = SearchDateRange.ThisMonth.name
+            marked = emptySet()
+            onThisMonthRequestConsumed()
+        }
+    }
     var confirmTrash by remember { mutableStateOf(false) }
 
     fun toggleMarked(file: FileEntity) {
@@ -251,10 +308,18 @@ internal fun SearchScreen(
     // Filtering runs off the main thread, debounced while typing;
     // a new keystroke/filter cancels the previous pass.
     var searching by remember { mutableStateOf(false) }
+    // Person-name matching only matters with text in the box;
+    // keying on people/faces/backupItems unconditionally restarted
+    // the 3000-file filter on every cold-start emission and kept
+    // Search empty until they settled (0.5.9).
+    val personInputs = if (searchQuery.text.isBlank()) {
+        null
+    } else {
+        Triple(peopleState, facesState, backupItems)
+    }
     val results by produceState(
         initialValue = emptyList<FileEntity>(),
-        files, folderNameByChat, searchQuery,
-        peopleState, facesState, backupItems,
+        files, folderNameByChat, searchQuery, personInputs,
     ) {
         searching = true
         if (searchQuery.text.isNotBlank()) delay(250)
@@ -594,14 +659,13 @@ internal fun SearchScreen(
                         style = MaterialTheme.typography.bodySmall,
                     )
                 }
-                LazyVerticalGrid(
+Box(Modifier.weight(1f).fillMaxWidth()) {
+                    LazyVerticalGrid(
                     columns = GridCells.Fixed(3),
                     state = searchGridState,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxWidth(),
+                    modifier = Modifier.fillMaxSize(),
                 ) {
                     items(results, key = { phase3FileKey(it) }) { file ->
                         GalleryCell(
@@ -619,19 +683,26 @@ internal fun SearchScreen(
                         )
                     }
                 }
+    FastScrollThumb(searchGridState) { index ->
+                        results.getOrNull(index)
+                            ?.let { dayLabel(it.epochSeconds) } ?: ""
+                    }
+}
             }
         }
     }
 
     selected?.let { file ->
-        // Re-read the freshest copy (rename/download updates the index).
-        val fresh = files.firstOrNull {
-            it.chatId == file.chatId && it.messageId == file.messageId
-        } ?: file
-        FileDetailDialog(
+        // Full-screen viewer over the search results.
+        val freshByKey = files.associateBy { it.chatId to it.messageId }
+        val viewerFiles = results.map {
+            freshByKey[it.chatId to it.messageId] ?: it
+        }.ifEmpty { listOf(file) }
+        FullScreenFileViewer(
             viewModel = viewModel,
-            file = fresh,
-            folderName = folderNameByChat[fresh.chatId],
+            files = viewerFiles,
+            initialFile = file,
+            folderNameOf = { f -> folderNameByChat[f.chatId] },
             onClose = { selected = null },
         )
     }
@@ -665,12 +736,19 @@ internal fun SearchScreen(
 // 2. Dashboard
 // ---------------------------------------------------------------------
 
+private data class DashboardFolderRow(
+    val folder: FolderEntity,
+    val count: Int,
+    val bytes: Long,
+    val coverPath: String?,
+)
+
 private data class DashboardStats(
     val totalBytes: Long,
     val fileCount: Int,
     val kindCounts: Map<MediaKind, Int>,
     val kindBytes: Map<MediaKind, Long>,
-    val folderRows: List<Pair<String, Pair<Int, Long>>>,
+    val folderRows: List<DashboardFolderRow>,
     val trashCount: Int,
     val trashBytes: Long,
     val offlineCount: Int,
@@ -681,7 +759,14 @@ private data class DashboardStats(
 )
 
 @Composable
-internal fun DashboardCard(viewModel: AppViewModel) {
+internal fun DashboardCard(
+    viewModel: AppViewModel,
+    onOpenKind: (MediaKind) -> Unit = {},
+    onOpenFolder: (Long) -> Unit = {},
+    onOpenTrash: () -> Unit = {},
+    onOpenOffline: () -> Unit = {},
+    onOpenThisMonth: () -> Unit = {},
+) {
     val foldersState by viewModel.folders.collectAsState()
     val filesState by viewModel.files.collectAsState()
     // Phase 5: searching a person's name finds their photos.
@@ -701,7 +786,6 @@ internal fun DashboardCard(viewModel: AppViewModel) {
     // Memoized: aggregating thousands of rows on every recomposition
     // (e.g. each upload progress tick) would jank.
     val stats = remember(files, folders, trash) {
-        val folderNameByChat = folders.associate { it.chatId to it.name }
         val byKind = files.groupBy { mediaKindOf(it.mimeType, it.name) }
         val byFolder = files.groupBy { it.chatId }
         val monthStart = YearMonth.now().atDay(1)
@@ -715,9 +799,17 @@ internal fun DashboardCard(viewModel: AppViewModel) {
             kindBytes = byKind.mapValues { entry -> entry.value.sumOf { it.sizeBytes } },
             folderRows = folders.map { folder ->
                 val folderFiles = byFolder[folder.chatId] ?: emptyList()
-                (folderNameByChat[folder.chatId] ?: folder.name) to
-                    (folderFiles.size to folderFiles.sumOf { it.sizeBytes })
-            }.sortedByDescending { it.second.second },
+                DashboardFolderRow(
+                    folder = folder,
+                    count = folderFiles.size,
+                    bytes = folderFiles.sumOf { it.sizeBytes },
+                    coverPath = folder.coverThumbPath?.takeIf { it.isNotBlank() }
+                        ?: folderFiles.firstOrNull {
+                            mediaKindOf(it.mimeType, it.name) ==
+                                MediaKind.Photo
+                        }?.let { f -> f.thumbPath?.takeIf { it.isNotBlank() } ?: f.localPath?.takeIf { it.isNotBlank() } },
+                )
+            }.sortedByDescending { it.bytes },
             trashCount = trash.size,
             trashBytes = trash.sumOf { it.sizeBytes },
             offlineCount = offline.size,
@@ -729,6 +821,7 @@ internal fun DashboardCard(viewModel: AppViewModel) {
     }
     // Re-read when the index changes (downloads/uploads move free space).
     val freeSpace = remember(files.size) { viewModel.freeSpaceBytes() }
+    var largestSelected by remember { mutableStateOf<FileEntity?>(null) }
 
     Card(modifier = Modifier.fillMaxWidth()) {
         Column(
@@ -794,19 +887,23 @@ internal fun DashboardCard(viewModel: AppViewModel) {
                         label,
                         "${stats.kindCounts[kind] ?: 0} • " +
                             formatBytes(stats.kindBytes[kind] ?: 0L),
+                        onClick = { onOpenKind(kind) },
                     )
                 }
                 StatRow(
                     "Uploaded this month",
                     "${stats.thisMonthCount} • ${formatBytes(stats.thisMonthBytes)}",
+                    onClick = onOpenThisMonth,
                 )
                 StatRow(
                     "Available offline on this phone",
                     "${stats.offlineCount} • ${formatBytes(stats.offlineBytes)}",
+                    onClick = onOpenOffline,
                 )
                 StatRow(
                     "Trash",
                     "${stats.trashCount} • ${formatBytes(stats.trashBytes)}",
+                    onClick = onOpenTrash,
                 )
                 StatRow("Free space on this phone", formatBytes(freeSpace))
                 // Vault size is shown only while the Vault is unlocked;
@@ -825,10 +922,12 @@ internal fun DashboardCard(viewModel: AppViewModel) {
                 if (stats.folderRows.isNotEmpty()) {
                     HorizontalDivider()
                     Text("By folder", style = MaterialTheme.typography.titleSmall)
-                    stats.folderRows.forEach { (name, countAndBytes) ->
+                    stats.folderRows.forEach { row ->
                         StatRow(
-                            name,
-                            "${countAndBytes.first} • ${formatBytes(countAndBytes.second)}",
+                            row.folder.name,
+                            "${row.count} • ${formatBytes(row.bytes)}",
+                            onClick = { onOpenFolder(row.folder.chatId) },
+                            thumbPath = row.coverPath,
                         )
                     }
                 }
@@ -837,11 +936,28 @@ internal fun DashboardCard(viewModel: AppViewModel) {
                     HorizontalDivider()
                     Text("Largest files", style = MaterialTheme.typography.titleSmall)
                     stats.largest.forEach { file ->
-                        StatRow(file.name, formatBytes(file.sizeBytes))
+                        StatRow(
+                            file.name,
+                            formatBytes(file.sizeBytes),
+                            onClick = { largestSelected = file },
+                            thumbPath = file.thumbPath?.takeIf { it.isNotBlank() }
+                                ?: file.localPath?.takeIf { it.isNotBlank() },
+                        )
                     }
                 }
             }
         }
+    }
+    largestSelected?.let { file ->
+        FullScreenFileViewer(
+            viewModel = viewModel,
+            files = stats.largest.ifEmpty { listOf(file) },
+            initialFile = file,
+            folderNameOf = { f ->
+                folders.firstOrNull { it.chatId == f.chatId }?.name
+            },
+            onClose = { largestSelected = null },
+        )
     }
 }
 
@@ -884,6 +1000,7 @@ private fun TrashDialog(viewModel: AppViewModel, onDismiss: () -> Unit) {
     var confirmDeleteMarked by remember { mutableStateOf(false) }
     val trashGridState = rememberLazyGridState()
     var confirmEmpty by remember { mutableStateOf(false) }
+    var viewing by remember { mutableStateOf<FileEntity?>(null) }
     val nowMs = remember { System.currentTimeMillis() }
     val sorted = remember(trash) { trash.sortedBy { it.trashedAtMs } }
     val visible = remember(sorted, kindFilter) {
@@ -911,8 +1028,8 @@ private fun TrashDialog(viewModel: AppViewModel, onDismiss: () -> Unit) {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
                     "Files here are deleted permanently after 30 days. " +
-                        "Tap files to select them, then Restore brings them " +
-                        "back to their folder.",
+                        "Tap a file to view it full-screen; long-press to " +
+                        "select, then Restore brings selected files back.",
                     style = MaterialTheme.typography.bodySmall,
                 )
                 if (sorted.isEmpty()) {
@@ -948,7 +1065,7 @@ private fun TrashDialog(viewModel: AppViewModel, onDismiss: () -> Unit) {
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             Text(
-                                "Tap or long-press a file to select it.",
+                                "Tap to view, long-press to select.",
                                 style = MaterialTheme.typography.bodySmall,
                                 modifier = Modifier.weight(1f),
                             )
@@ -1010,21 +1127,26 @@ private fun TrashDialog(viewModel: AppViewModel, onDismiss: () -> Unit) {
                     if (visible.isEmpty()) {
                         Text("No files of this type in Trash.")
                     } else {
-                        LazyVerticalGrid(
+Box(Modifier.fillMaxWidth().heightIn(max = 380.dp)) {
+                            LazyVerticalGrid(
                             columns = GridCells.Fixed(3),
                             state = trashGridState,
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                             verticalArrangement = Arrangement.spacedBy(8.dp),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(max = 380.dp),
+                            modifier = Modifier.fillMaxSize(),
                         ) {
                             items(visible, key = { phase3FileKey(it) }) { file ->
                                 GalleryCell(
                                     viewModel = viewModel,
                                     file = file,
                                     marked = phase3FileKey(file) in marked,
-                                    onClick = { toggleMarked(file) },
+                                    onClick = {
+                                        if (marked.isEmpty()) {
+                                            viewing = file
+                                        } else {
+                                            toggleMarked(file)
+                                        }
+                                    },
                                     onLongClick = { toggleMarked(file) },
                                     extraLine = Phase3Logic.trashDaysLabel(
                                         file.trashedAtMs,
@@ -1033,6 +1155,12 @@ private fun TrashDialog(viewModel: AppViewModel, onDismiss: () -> Unit) {
                                 )
                             }
                         }
+    FastScrollThumb(trashGridState) { index ->
+                                visible.getOrNull(index)
+                                    ?.let { dayLabel(it.epochSeconds) }
+                                    ?: ""
+                            }
+}
                     }
                 }
             }
@@ -1049,6 +1177,17 @@ private fun TrashDialog(viewModel: AppViewModel, onDismiss: () -> Unit) {
             TextButton(onClick = onDismiss) { Text("Close") }
         },
     )
+
+    viewing?.let { file ->
+        FullScreenFileViewer(
+            viewModel = viewModel,
+            files = visible.ifEmpty { listOf(file) },
+            initialFile = file,
+            folderNameOf = { null },
+            inTrash = true,
+            onClose = { viewing = null },
+        )
+    }
 
     if (confirmDeleteMarked && markedFiles.isNotEmpty()) {
         Phase3ConfirmDialog(

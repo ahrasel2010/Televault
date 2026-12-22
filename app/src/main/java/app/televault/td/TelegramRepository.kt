@@ -2527,6 +2527,11 @@ class TelegramRepository(
             // Registry first: folders created elsewhere (or by a
             // backup run) must exist before their history scans.
             syncFolders(scan = false)
+            val indexBefore = dao.filesForAccount(accountStamp()).size
+            Diagnostics.log(
+                "folders",
+                "auto refresh index before scan: $indexBefore file(s)",
+            )
             var allOk = true
             val folders = dao.foldersForAccount(accountStamp())
             folderCount = folders.size
@@ -2549,6 +2554,11 @@ class TelegramRepository(
                 }
             }
             fileCount = dao.filesForAccount(accountStamp()).size
+            Diagnostics.log(
+                "folders",
+                "auto refresh index after scan: $fileCount file(s) " +
+                    "(before=$indexBefore)",
+            )
             // Only claim freshness for the account we scanned: an
             // account switch mid-refresh reset these flags, and
             // setting them here would mark the NEW account loaded

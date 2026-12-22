@@ -62,6 +62,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.Icons
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -121,6 +122,7 @@ import kotlinx.coroutines.sync.withPermit
 fun FileManagerScreen(
     onUploadFiles: (List<File>) -> Unit,
     onUploadFolder: (File) -> Unit,
+    onMoveToVault: (List<File>) -> Unit = {},
     onDownloadHere: (File) -> Unit,
     onNotice: (String) -> Unit,
     onExit: () -> Unit = {},
@@ -194,6 +196,7 @@ fun FileManagerScreen(
     }
 
     var renameTarget by remember { mutableStateOf<File?>(null) }
+    var viewingPath by remember { mutableStateOf<String?>(null) }
     var deleteTargets by remember { mutableStateOf<List<File>?>(null) }
     var propertiesTarget by remember { mutableStateOf<File?>(null) }
     var showNewFolder by remember { mutableStateOf(false) }
@@ -292,18 +295,7 @@ fun FileManagerScreen(
         }
     }
 
-    fun openEntry(file: File) {
-        if (FmSafety.isSymlink(file) && !file.exists()) {
-            onNotice(
-                "\"${file.name}\" is a broken link — its target no " +
-                    "longer exists. You can delete the link itself.",
-            )
-            return
-        }
-        if (file.isDirectory) {
-            navigateTo(file)
-            return
-        }
+    fun openEntryExternal(file: File) {
         scope.launch {
             val uri = withContext(Dispatchers.IO) { uriForOpen(context, file) }
             if (uri == null) {
@@ -320,6 +312,32 @@ fun FileManagerScreen(
                 onNotice("No app on this phone can open ${file.name}.")
             }
         }
+    }
+
+    fun openEntry(file: File) {
+        if (FmSafety.isSymlink(file) && !file.exists()) {
+            onNotice(
+                "\"${file.name}\" is a broken link — its target no " +
+                    "longer exists. You can delete the link itself.",
+            )
+            return
+        }
+        if (file.isDirectory) {
+            navigateTo(file)
+            return
+        }
+        // Photos/videos/audio/PDF open inside TeleVault (0.5.9),
+        // never in another app by default.
+        val kind = app.televault.core.mediaKindOf(
+            FileManagerLogic.mimeTypeFor(file.name), file.name,
+        )
+        if (kind != app.televault.core.MediaKind.File ||
+            isAudioFile(file.name) || isPdfFile(file.name)
+        ) {
+            viewingPath = file.absolutePath
+            return
+        }
+        openEntryExternal(file)
     }
 
     fun uploadSelected() {
@@ -769,6 +787,22 @@ fun FileManagerScreen(
                 ),
                 more = listOf(
                     SelectionAction(
+                        label = "Move to Vault",
+                        icon = Icons.Filled.Lock,
+                        onClick = {
+                            val files = selection.map { File(it) }
+                                .filter { it.isFile }
+                            if (files.isEmpty()) {
+                                onNotice(
+                                    "Only files can move into the " +
+                                        "Vault, not folders.",
+                                )
+                            } else {
+                                onMoveToVault(files)
+                            }
+                        },
+                    ),
+                    SelectionAction(
                         label = "Select all",
                         icon = SelectAllSelectionIcon,
                         onClick = {
@@ -791,9 +825,10 @@ fun FileManagerScreen(
                 },
             )
             else -> {
-                LazyColumn(
+Box(Modifier.weight(1f)) {
+                    LazyColumn(
                     state = listState,
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier.fillMaxSize(),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                     contentPadding = androidx.compose.foundation.layout
                         .PaddingValues(vertical = 6.dp),
@@ -837,9 +872,98 @@ fun FileManagerScreen(
                             onRename = { renameTarget = File(entry.path) },
                             onDelete = { deleteTargets = listOf(File(entry.path)) },
                             onProperties = { propertiesTarget = File(entry.path) },
+                            onMoveToVault = {
+                                onMoveToVault(listOf(File(entry.path)))
+                            },
                         )
                     }
                 }
+    FastScrollThumb(listState) { index ->
+                        visible.getOrNull(index)?.name ?: ""
+                    }
+}
+            }
+        }
+    }
+
+    // Full-screen viewer over this folder's media (0.5.9).
+    viewingPath?.let { path ->
+        val mediaEntries = visible.filter { entry ->
+            !entry.isDirectory && (
+                app.televault.core.mediaKindOf(
+                    FileManagerLogic.mimeTypeFor(entry.name), entry.name,
+                ) != app.televault.core.MediaKind.File ||
+                    isAudioFile(entry.name) || isPdfFile(entry.name)
+                )
+        }
+        if (mediaEntries.isNotEmpty()) {
+            FullScreenPager(
+                count = mediaEntries.size,
+                initialPage = mediaEntries.indexOfFirst { it.path == path }
+                    .coerceAtLeast(0),
+                title = { mediaEntries[it].name },
+                subtitle = {
+                    FileManagerLogic.formatSize(mediaEntries[it].sizeBytes)
+                },
+                menuItems = { index ->
+                    val entry = mediaEntries[index]
+                    val file = File(entry.path)
+                    listOf(
+                        "Open externally" to { openEntryExternal(file) },
+                        "Upload to TeleVault" to {
+                            onUploadFiles(listOf(file))
+                        },
+                        "Move to Vault" to { onMoveToVault(listOf(file)) },
+                        "Copy" to {
+                            setClipboard(
+                                FmClipboard(listOf(file), cut = false),
+                            )
+                            onNotice("Copied \"${entry.name}\".")
+                        },
+                        "Cut" to {
+                            setClipboard(
+                                FmClipboard(listOf(file), cut = true),
+                            )
+                            onNotice("Cut \"${entry.name}\".")
+                        },
+                        "Rename" to { renameTarget = file },
+                        "Properties" to { propertiesTarget = file },
+                        "Delete" to { deleteTargets = listOf(file) },
+                    )
+                },
+                onClose = { viewingPath = null },
+            ) { pageIndex, isCurrent, onTap, onZoomedChange, goToPage ->
+                val audioEntries = mediaEntries.filter {
+                    isAudioFile(it.name)
+                }
+                LocalMediaPage(
+                    file = File(mediaEntries[pageIndex].path),
+                    isCurrent = isCurrent,
+                    onTap = onTap,
+                    onZoomedChange = onZoomedChange,
+                    audioTracks = audioEntries.map {
+                        app.televault.media.AudioTrack(
+                            it.name,
+                            android.net.Uri.fromFile(File(it.path))
+                                .toString(),
+                        )
+                    },
+                    audioIndex = audioEntries.indexOfFirst {
+                        it.path == mediaEntries[pageIndex].path
+                    }.coerceAtLeast(0),
+                    onNextPage = {
+                        val next = mediaEntries
+                            .drop(pageIndex + 1)
+                            .indexOfFirst { isAudioFile(it.name) }
+                        if (next >= 0) goToPage(pageIndex + 1 + next)
+                    },
+                    onPreviousPage = {
+                        val prev = mediaEntries
+                            .take(pageIndex)
+                            .indexOfLast { isAudioFile(it.name) }
+                        if (prev >= 0) goToPage(prev)
+                    },
+                )
             }
         }
     }
@@ -1138,6 +1262,7 @@ private fun EntryRow(
     onRename: () -> Unit,
     onDelete: () -> Unit,
     onProperties: () -> Unit,
+    onMoveToVault: () -> Unit = {},
 ) {
     var menuOpen by remember { mutableStateOf(false) }
     // One rounded card per folder/file (owner's direction): theme
@@ -1300,6 +1425,12 @@ private fun EntryRow(
                         text = { Text("Rename") },
                         onClick = { menuOpen = false; onRename() },
                     )
+                    if (!entry.isDirectory) {
+                        DropdownMenuItem(
+                            text = { Text("Move to Vault") },
+                            onClick = { menuOpen = false; onMoveToVault() },
+                        )
+                    }
                     DropdownMenuItem(
                         text = { Text("Properties") },
                         onClick = { menuOpen = false; onProperties() },

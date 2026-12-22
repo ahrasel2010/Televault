@@ -35,6 +35,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Person
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.foundation.BorderStroke
@@ -113,6 +114,15 @@ internal fun PeopleScreen(viewModel: AppViewModel, onBack: () -> Unit) {
     // person and coming Back must land at the same place in the
     // People grid, not reset to the top.
     val peopleGridState = rememberLazyGridState()
+    // Collapsing info header (0.5.9), same behaviour as Cloud:
+    // scrolling the people grid folds the big card to one slim row.
+    val peopleHeaderState = rememberCollapsingHeaderState {
+        Triple(
+            peopleGridState.firstVisibleItemIndex,
+            peopleGridState.firstVisibleItemScrollOffset,
+            peopleGridState.isScrollInProgress,
+        )
+    }
 
     BackHandler(enabled = selectedPerson != null) { selectedPersonId = null }
 
@@ -137,17 +147,49 @@ internal fun PeopleScreen(viewModel: AppViewModel, onBack: () -> Unit) {
             verticalAlignment = Alignment.CenterVertically,
         ) {
             TextButton(onClick = onBack) { Text("← Back") }
-            Text("People", style = MaterialTheme.typography.headlineSmall)
         }
 
-        Card(
-            modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(24.dp),
+        val scanSummary = when {
+            mediaAccess == MediaAccess.None ->
+                "Photo permission needed"
+            scanState.running && scanState.totalToDo > 0 ->
+                "Scanning ${scanState.finishedThisRun} of " +
+                    "${scanState.totalToDo} · " +
+                    "${scanState.facesFoundThisRun} faces grouped"
+            scanState.running ->
+                scanState.message.ifBlank { "Scanning…" }
+            else -> scanState.message.ifBlank {
+                FaceScanPrefs.lastSummary(context)
+            }.ifBlank {
+                if (scannedCount == 0) {
+                    "Not scanned yet"
+                } else {
+                    "$scannedCount photo(s)/video(s) scanned"
+                }
+            }
+        }
+        CollapsingHeaderCard(
+            state = peopleHeaderState,
+            title = "People",
+            slimSubtitle = scanSummary,
+            expandLabel = "Show People scan options",
+            collapseLabel = "Hide People scan options",
+            slimActions = {
+                if (mediaAccess != MediaAccess.None &&
+                    !scanState.running
+                ) {
+                    HeaderIconButton(
+                        label = if (scannedCount == 0) {
+                            "Scan my photos"
+                        } else {
+                            "Scan new photos"
+                        },
+                        icon = Icons.Filled.Refresh,
+                        onClick = { FaceScanScheduler.scanNow(context) },
+                    )
+                }
+            },
         ) {
-            Column(
-                Modifier.padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
                 Text(
                     "Photos grouped by face, on this phone",
                     style = MaterialTheme.typography.titleMedium,
@@ -274,6 +316,50 @@ internal fun PeopleScreen(viewModel: AppViewModel, onBack: () -> Unit) {
                         )
                     }
                 }
+        }
+        // Scan progress stays visible even while the header is slim.
+        if (peopleHeaderState.collapsed && scanState.running) {
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                if (scanState.totalToDo > 0) {
+                    LinearProgressIndicator(
+                        progress = { scanState.fraction },
+                        modifier = Modifier.fillMaxWidth(),
+                        color = MaterialTheme.colorScheme.primary,
+                        trackColor = MaterialTheme.colorScheme.surfaceVariant,
+                    )
+                } else {
+                    LinearProgressIndicator(
+                        modifier = Modifier.fillMaxWidth(),
+                        color = MaterialTheme.colorScheme.primary,
+                        trackColor = MaterialTheme.colorScheme.surfaceVariant,
+                    )
+                }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        scanSummary,
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.weight(1f),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    TextButton(
+                        onClick = {
+                            if (scanState.paused) {
+                                FaceScanScheduler.resume()
+                            } else {
+                                FaceScanScheduler.pause()
+                            }
+                        },
+                    ) {
+                        Text(if (scanState.paused) "Resume" else "Pause")
+                    }
+                    TextButton(
+                        onClick = { FaceScanScheduler.cancel(context) },
+                    ) { Text("Stop") }
+                }
             }
         }
 
@@ -302,14 +388,13 @@ internal fun PeopleScreen(viewModel: AppViewModel, onBack: () -> Unit) {
         }
 
         if (visiblePeople.isNotEmpty() || hiddenPeople.isNotEmpty()) {
-            LazyVerticalGrid(
+Box(Modifier.weight(1f).fillMaxWidth()) {
+                LazyVerticalGrid(
                 columns = GridCells.Fixed(3),
                 state = peopleGridState,
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth(),
+                modifier = Modifier.fillMaxSize(),
             ) {
                 items(visiblePeople, key = { it.personId }) { person ->
                     PersonCell(
@@ -350,6 +435,12 @@ internal fun PeopleScreen(viewModel: AppViewModel, onBack: () -> Unit) {
                     }
                 }
             }
+    FastScrollThumb(peopleGridState) { index ->
+                    visiblePeople.getOrNull(index)
+                        ?.let { personDisplayName(it, visiblePeople) }
+                        ?: ""
+                }
+}
         }
     }
 }
@@ -505,14 +596,13 @@ private fun PersonDetail(
                 style = MaterialTheme.typography.bodyMedium,
             )
         } else {
-            LazyVerticalGrid(
+Box(Modifier.weight(1f).fillMaxWidth()) {
+                LazyVerticalGrid(
                 columns = GridCells.Fixed(3),
                 state = detailGridState,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth(),
+                modifier = Modifier.fillMaxSize(),
             ) {
                 items(mediaFaces, key = { it.faceId }) { face ->
                     Box(
@@ -557,6 +647,12 @@ private fun PersonDetail(
                     }
                 }
             }
+    FastScrollThumb(detailGridState) { index ->
+                    mediaFaces.getOrNull(index)?.let {
+                        dayLabel(it.dateTakenMs / 1000)
+                    } ?: ""
+                }
+}
         }
     }
 
@@ -659,49 +755,51 @@ private fun PersonDetail(
     }
 
     viewing?.let { face ->
-        Dialog(onDismissRequest = { viewing = null }) {
-            Card(shape = RoundedCornerShape(20.dp)) {
-                Column(
-                    Modifier.padding(14.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    val big = rememberMediaThumb(face, maxPx = 1024)
+        // Full-screen viewer over this group: swipe through the
+        // same photos, zoom, "Not $label" in the menu.
+        FullScreenPager(
+            count = mediaFaces.size,
+            initialPage = mediaFaces.indexOfFirst {
+                it.faceId == face.faceId
+            }.coerceAtLeast(0),
+            title = { mediaFaces[it].displayName.ifBlank { label } },
+            subtitle = { label },
+            menuItems = { index ->
+                listOf(
+                    "Not $label" to {
+                        viewing = null
+                        removeTarget = mediaFaces[index]
+                    },
+                )
+            },
+            onClose = { viewing = null },
+        ) { pageIndex, isCurrent, onTap, onZoomedChange, goToPage ->
+            val pageFace = mediaFaces[pageIndex]
+            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                if (pageFace.kind == "Video" && isCurrent) {
+                    LocalVideoPlayer(
+                        android.net.Uri.parse(pageFace.uri),
+                    )
+                } else {
+                    val big = rememberMediaThumb(pageFace, maxPx = 2048)
                     if (big != null) {
-                        Image(
-                            bitmap = big.asImageBitmap(),
-                            contentDescription = face.displayName,
-                            contentScale = ContentScale.Fit,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .aspectRatio(
-                                    big.width.toFloat() /
-                                        max(1, big.height),
-                                ),
+                        ZoomableImage(
+                            big, pageFace.displayName, onTap, onZoomedChange,
                         )
                     } else {
                         Text(
                             "Could not open this photo. It may have " +
                                 "been moved or deleted from the phone.",
+                            color = androidx.compose.ui.graphics.Color.White,
+                            modifier = Modifier.padding(24.dp),
                         )
                     }
-                    Text(
-                        face.displayName,
-                        style = MaterialTheme.typography.titleSmall,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OutlinedButton(
-                            onClick = {
-                                viewing = null
-                                removeTarget = face
-                            },
-                            modifier = Modifier.weight(1f),
-                        ) { Text("Not $label") }
-                        Button(
-                            onClick = { viewing = null },
-                            modifier = Modifier.weight(1f),
-                        ) { Text("Close") }
+                    if (pageFace.kind == "Video") {
+                        Text(
+                            "▶",
+                            color = androidx.compose.ui.graphics.Color.White,
+                            style = MaterialTheme.typography.headlineMedium,
+                        )
                     }
                 }
             }

@@ -265,9 +265,7 @@ internal fun ZoomableImage(
     // on 1.0.0 — swiping did not change the picture). Unzoomed
     // drags fall through to the HorizontalPager; pinch zoom
     // still works, and once zoomed drags pan the photo.
-    val transformState = rememberTransformableState(
-        canPan = { scale > 1f },
-    ) { zoomChange, panChange, _ ->
+    val transformState = rememberTransformableState { zoomChange, panChange, _ ->
         scale = (scale * zoomChange).coerceIn(1f, 6f)
         offset = if (scale <= 1f) Offset.Zero else offset + panChange
     }
@@ -288,7 +286,7 @@ internal fun ZoomableImage(
                     },
                 )
             }
-            .transformable(transformState),
+            .transformable(transformState, canPan = { scale > 1f }),
         contentAlignment = Alignment.Center,
     ) {
         Image(

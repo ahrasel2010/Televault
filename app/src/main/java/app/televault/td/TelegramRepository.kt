@@ -697,6 +697,14 @@ class TelegramRepository(
             }
             foldersLoaded = false
             foldersScanned = false
+            // Scan boundaries belong to the wiped account's index.
+            runCatching {
+                val editor = scanStatePrefs.edit()
+                scanStatePrefs.all.keys
+                    .filter { it.startsWith("$accountId:") }
+                    .forEach { editor.remove(it) }
+                editor.apply()
+            }
             storeToClear.clearAll()
             _me.value = null
             credentials = null
@@ -1206,8 +1214,9 @@ class TelegramRepository(
         // Index the completed group as one gallery item, and verify:
         // reporting success for a group the index cannot see whole is
         // how split files "disappear".
-        runCatching { scanFolder(chatId) }
-            .onFailure { Diagnostics.log("upload", "post-split scan failed: ${it.message}") }
+        runCatching {
+            scanFolder(chatId, GalleryLogic.FolderScanMode.FULL)
+        }.onFailure { Diagnostics.log("upload", "post-split scan failed: ${it.message}") }
         val indexedParts = runCatching {
             dao.fileParts(accountStamp(), chatId, meta.sha256)
                 .filter { it.totalParts == plan.size }
@@ -1978,7 +1987,12 @@ class TelegramRepository(
                 // Last resort: rebuild from channel history and check
                 // the message actually landed in the index. Only then
                 // may anyone call this upload a success.
-                runCatching { scanFolder(message.chatId) }
+                runCatching {
+                    scanFolder(
+                        message.chatId,
+                        GalleryLogic.FolderScanMode.FULL,
+                    )
+                }
                 indexed = runCatching {
                     dao.filesInFolder(accountStamp(), message.chatId)
                         .any { it.messageId == message.id }
@@ -2104,7 +2118,11 @@ class TelegramRepository(
                 } else if (SplitLogic.needsSplit(meta.sizeBytes, splitThresholdBytes)) {
                     // Resume an interrupted manual split: parts already in the
                     // channel (found by rescan) are not uploaded again.
-                    runCatching { scanFolder(chatId) }
+                    runCatching {
+                        scanFolder(
+                            chatId, GalleryLogic.FolderScanMode.FULL,
+                        )
+                    }
                     val alreadyDone = dao.fileParts(
                         next.accountId, chatId, meta.sha256,
                     ).filter {
@@ -2220,9 +2238,10 @@ class TelegramRepository(
     //    an upload runs;
     //  - the only wait left is login (Ready + me), shown as
     //    "Refresh queued… (waiting for login)";
-    //  - success/failure both show briefly, failures retry a
-    //    bounded number of times, and every step is logged to
-    //    Diagnostics so a fourth failure carries its own cause.
+    //  - success/failure both show briefly; failure stops with
+    //    an honest incomplete pill (tap to retry) instead of a
+    //    whole-scan retry loop (1.0.1), and every step is logged
+    //    to Diagnostics so a failure carries its own cause.
     private val autoRefreshLock = Any()
     private var autoRefreshJob: Job? = null
     private var autoRefreshPending = false
@@ -2233,6 +2252,7 @@ class TelegramRepository(
     // handle of its replacement.
     private var autoRefreshGeneration = 0
     @Volatile private var lastAutoRefreshMs = 0L
+    @Volatile private var manualRefreshing = false
     // Callers waiting for the in-flight refresh to finish
     // (post-login trash purge / offline sync).
     private val autoRefreshWaiters =
@@ -2429,30 +2449,28 @@ class TelegramRepository(
                     }
                     if (!again) return
                 } catch (e: kotlinx.coroutines.TimeoutCancellationException) {
-                    // Scan timed out: count it as a failure and
-                    // retry, do not kill the scheduler.
+                    // 1.0.1: never retry the whole scan in a loop —
+                    // that is what kept the pill up for many
+                    // minutes on a 3000-file account. The index on
+                    // screen is the last good scan; say so, offer
+                    // tap-to-retry on the pill, and stop. The next
+                    // app open refreshes again anyway.
                     failures++
                     synchronized(autoRefreshLock) {
                         autoRefreshScanning = false
                     }
                     Diagnostics.log(
                         "folders",
-                        "auto refresh timed out (attempt $failures)",
+                        "auto refresh timed out after " +
+                            "${System.currentTimeMillis() - startedAt}ms; " +
+                            "showing last scan",
                     )
-                    if (failures >= MAX_AUTO_REFRESH_FAILURES) {
-                        _autoRefreshStatus.value =
-                            "Refresh failed \u2014 tap Refresh / rescan"
-                        completeAutoRefreshWaiters(false)
-                        delay(4_000)
-                        return
-                    }
-                    synchronized(autoRefreshLock) {
-                        autoRefreshPending = true
-                        autoRefreshForce = true
-                    }
                     _autoRefreshStatus.value =
-                        "Refresh failed \u2014 retrying\u2026"
-                    delay(AUTO_REFRESH_RETRY_MS)
+                        "Refresh incomplete \u2014 files shown from " +
+                            "last scan. Tap to retry"
+                    completeAutoRefreshWaiters(false)
+                    delay(8_000)
+                    return
                 } catch (e: kotlinx.coroutines.CancellationException) {
                     throw e
                 } catch (e: Exception) {
@@ -2462,26 +2480,18 @@ class TelegramRepository(
                     }
                     Diagnostics.log(
                         "folders",
-                        "auto refresh failed (attempt $failures): " +
+                        "auto refresh incomplete after " +
+                            "${System.currentTimeMillis() - startedAt}ms: " +
                             "${e.javaClass.simpleName}: ${e.message}",
                     )
-                    if (failures >= MAX_AUTO_REFRESH_FAILURES) {
-                        _autoRefreshStatus.value =
-                            "Refresh failed \u2014 tap Refresh / rescan"
-                        completeAutoRefreshWaiters(false)
-                        delay(4_000)
-                        return
-                    }
-                    // Retry: a transient connection drop must heal
-                    // without the user reopening the app. Force so
-                    // the throttle cannot call this satisfied.
-                    synchronized(autoRefreshLock) {
-                        autoRefreshPending = true
-                        autoRefreshForce = true
-                    }
+                    // Same honest stop as the timeout path: no
+                    // whole-scan retry loop behind a stuck pill.
                     _autoRefreshStatus.value =
-                        "Refresh failed \u2014 retrying\u2026"
-                    delay(AUTO_REFRESH_RETRY_MS)
+                        "Refresh incomplete \u2014 files shown from " +
+                            "last scan. Tap to retry"
+                    completeAutoRefreshWaiters(false)
+                    delay(8_000)
+                    return
                 }
             }
         } catch (e: kotlinx.coroutines.CancellationException) {
@@ -2497,7 +2507,9 @@ class TelegramRepository(
                         launchAutoRefreshSchedulerLocked()
                     } else {
                         autoRefreshJob = null
-                        _autoRefreshStatus.value = null
+                        if (!manualRefreshing) {
+                            _autoRefreshStatus.value = null
+                        }
                     }
                 }
                 // Stale generation (cancelled/replaced): touch
@@ -2533,26 +2545,79 @@ class TelegramRepository(
                 "auto refresh index before scan: $indexBefore file(s)",
             )
             var allOk = true
+            var incomplete = 0
+            var slowestName = ""
+            var slowestMs = 0L
+            // Least-recently-attempted first: if the whole-scan
+            // timeout cuts a run short, the folders it never
+            // reached go first next time instead of starving.
             val folders = dao.foldersForAccount(accountStamp())
+                .sortedBy { folder ->
+                    scanStatePrefs.getLong(
+                        "${accountStamp()}:${folder.chatId}:attemptMs",
+                        0L,
+                    )
+                }
             folderCount = folders.size
             Diagnostics.log(
                 "folders",
-                "auto refresh scanning $folderCount folder(s)",
+                "auto refresh scanning $folderCount folder(s) " +
+                    "(incremental where indexed)",
             )
-            folders.forEach { folder ->
+            folders.forEachIndexed { index, folder ->
+                // Visible progress: the pill must show the scan
+                // advancing folder by folder, not spin blind.
+                _autoRefreshStatus.value =
+                    "Refreshing\u2026 folder ${index + 1}/$folderCount"
+                val folderStartedAt = System.currentTimeMillis()
+                scanStatePrefs.edit().putLong(
+                    "${accountStamp()}:${folder.chatId}:attemptMs",
+                    folderStartedAt,
+                ).apply()
                 try {
-                    scanFolder(folder.chatId)
+                    kotlinx.coroutines.withTimeout(
+                        AUTO_REFRESH_FOLDER_TIMEOUT_MS,
+                    ) { scanFolder(folder.chatId) }
+                } catch (e: kotlinx.coroutines.TimeoutCancellationException) {
+                    // One stuck folder must not hold the other
+                    // folders (or the pill) hostage. Its index
+                    // rows stay as the last scan left them.
+                    allOk = false
+                    incomplete++
+                    Diagnostics.log(
+                        "folders",
+                        "auto refresh folder ${folder.name} timed out " +
+                            "after ${AUTO_REFRESH_FOLDER_TIMEOUT_MS}ms; " +
+                            "keeping its last-scan index",
+                    )
                 } catch (e: kotlinx.coroutines.CancellationException) {
                     throw e
                 } catch (e: Exception) {
                     allOk = false
+                    incomplete++
                     Diagnostics.log(
                         "folders",
                         "auto refresh scan ${folder.name} failed: " +
                             e.message,
                     )
                 }
+                val folderMs =
+                    System.currentTimeMillis() - folderStartedAt
+                if (folderMs > slowestMs) {
+                    slowestMs = folderMs
+                    slowestName = folder.name
+                }
+                Diagnostics.log(
+                    "folders",
+                    "auto refresh folder ${index + 1}/$folderCount " +
+                        "${folder.name} took ${folderMs}ms",
+                )
             }
+            Diagnostics.log(
+                "folders",
+                "auto refresh slowest folder: $slowestName " +
+                    "${slowestMs}ms, incomplete=$incomplete",
+            )
             fileCount = dao.filesForAccount(accountStamp()).size
             Diagnostics.log(
                 "folders",
@@ -2585,7 +2650,20 @@ class TelegramRepository(
         val accountAtStart = accountStamp()
         _autoRefreshStatus.value = "Refreshing\u2026"
         scope.launch {
-            runCatching { ensureFoldersScanned() }
+            runCatching {
+                manualRefreshing = true
+                try {
+                    ensureFoldersScanned(
+                        onProgress = { done, total ->
+                            _autoRefreshStatus.value =
+                                "Refreshing\u2026 folder $done/$total"
+                        },
+                        force = true,
+                    )
+                } finally {
+                    manualRefreshing = false
+                }
+            }
                 .onSuccess {
                     if (accountStamp() == accountAtStart) {
                         lastAutoRefreshMs = System.currentTimeMillis()
@@ -2601,11 +2679,17 @@ class TelegramRepository(
                     }
                 }
                 .onFailure {
-                    _autoRefreshStatus.value = null
                     Diagnostics.log("folders", "sync failed: ${it.message}")
-                    _fatalError.value =
-                        "Folder sync failed: ${it.message} " +
-                            "Check connection and try Refresh / rescan again."
+                    _autoRefreshStatus.value =
+                        "Refresh incomplete \u2014 files shown from " +
+                            "last scan. Tap to retry"
+                    delay(8_000)
+                    if (!synchronized(autoRefreshLock) {
+                            autoRefreshPending || autoRefreshScanning
+                        }
+                    ) {
+                        _autoRefreshStatus.value = null
+                    }
                 }
         }
     }
@@ -2621,20 +2705,39 @@ class TelegramRepository(
         resumePendingChannelOps()
     }
 
-    /** Folder list + full history scan into the local index, once per login. */
-    suspend fun ensureFoldersScanned() {
+    /**
+     * Folder list + FULL history scan into the local index.
+     * Manual Refresh / rescan only (1.0.1): auto refresh is
+     * incremental, so this is the path that also catches files
+     * deleted or edited outside the app.
+     */
+    suspend fun ensureFoldersScanned(
+        onProgress: ((done: Int, total: Int) -> Unit)? = null,
+        force: Boolean = false,
+    ) {
         ensureFoldersLoaded()
-        if (foldersScanned) return
+        if (foldersScanned && !force) return
         val accountAtStart = accountStamp()
         foldersMutex.withLock {
-            if (foldersScanned) return
+            // Manual rescan must run FULL even if an auto
+            // incremental scan just marked the index fresh.
+            if (foldersScanned && !force) return
             var allOk = true
-            dao.foldersForAccount(accountStamp()).forEach { folder ->
-                runCatching { scanFolder(folder.chatId) }
-                    .onFailure {
-                        allOk = false
-                        Diagnostics.log("folders", "scan ${folder.name} failed: ${it.message}")
+            val folders = dao.foldersForAccount(accountStamp())
+            folders.forEachIndexed { index, folder ->
+                onProgress?.invoke(index + 1, folders.size)
+                runCatching {
+                    scanFolder(
+                        folder.chatId,
+                        GalleryLogic.FolderScanMode.FULL,
+                    )
+                }.onFailure {
+                    if (it is kotlinx.coroutines.CancellationException) {
+                        throw it
                     }
+                    allOk = false
+                    Diagnostics.log("folders", "scan ${folder.name} failed: ${it.message}")
+                }
             }
             // A failed scan (offline login) must not mark the index
             // fresh forever; next refresh retries. Account-guarded:
@@ -2666,14 +2769,21 @@ class TelegramRepository(
         foldersMutex.withLock {
             var allOk = true
             dao.foldersForAccount(accountStamp()).forEach { folder ->
-                runCatching { scanFolder(folder.chatId) }
-                    .onFailure {
-                        allOk = false
-                        Diagnostics.log(
-                            "folders",
-                            "force rescan ${folder.name} failed: ${it.message}",
-                        )
+                runCatching {
+                    scanFolder(
+                        folder.chatId,
+                        GalleryLogic.FolderScanMode.FULL,
+                    )
+                }.onFailure {
+                    if (it is kotlinx.coroutines.CancellationException) {
+                        throw it
                     }
+                    allOk = false
+                    Diagnostics.log(
+                        "folders",
+                        "force rescan ${folder.name} failed: ${it.message}",
+                    )
+                }
             }
             foldersScanned = allOk
             if (!allOk) {
@@ -3679,6 +3789,8 @@ class TelegramRepository(
         val retries: Int,
         /** False when paging stalled before totalCount was reached. */
         val complete: Boolean,
+        /** Newest message id seen, 0 when the walk saw nothing. */
+        val newestMessageId: Long = 0L,
     )
 
     /**
@@ -3698,7 +3810,15 @@ class TelegramRepository(
      * the walk only stops when totalCount is reached or retries
      * are exhausted with no progress.
      */
-    private suspend fun fetchAllHistory(chatId: Long): HistoryWalk {
+    private suspend fun fetchAllHistory(
+        chatId: Long,
+        knownNewestMessageId: Long = 0L,
+    ): HistoryWalk {
+        // Incremental walk (1.0.1): stop as soon as a page reaches
+        // messages already indexed. Stall retries are shorter —
+        // the boundary, not the end of history, is the target.
+        val incremental = knownNewestMessageId > 0L
+        val maxStallRetries = if (incremental) 2 else 5
         val c = requireClient()
         runCatching { c.send(TdApi.OpenChat(chatId)) }
         try {
@@ -3721,13 +3841,21 @@ class TelegramRepository(
                 val pageMessages = history.messages.filterNotNull()
                 val fresh = pageMessages.filter { seen.add(it.id) }
                 all += fresh
+                if (incremental &&
+                    GalleryLogic.incrementalBoundaryReached(
+                        pageMessages.map { it.id },
+                        knownNewestMessageId,
+                    )
+                ) {
+                    break
+                }
                 if (fresh.isEmpty()) {
                     // End of history, or TDLib has not loaded the
                     // next chunk from the server yet. Retry with
                     // backoff before believing it is the end; a
                     // genuinely finished walk with totalCount
                     // unknown costs only these retries.
-                    if (stallRetries >= 5) break
+                    if (stallRetries >= maxStallRetries) break
                     delay(300L shl stallRetries)
                     stallRetries++
                     retries++
@@ -3750,20 +3878,122 @@ class TelegramRepository(
                     fromMessageId = confirm.messages.filterNotNull().last().id
                 }
             }
-            val complete = totalCount <= 0 || seen.size >= totalCount
-            return HistoryWalk(all, pages, totalCount, retries, complete)
+            val boundaryReached = incremental &&
+                GalleryLogic.incrementalBoundaryReached(
+                    all.map { it.id },
+                    knownNewestMessageId,
+                )
+            // Incremental: stalling short of the boundary is
+            // incomplete even when totalCount is unknown —
+            // calling it complete would move the boundary over
+            // unread messages. Genuine end (boundary message
+            // deleted, walk reached totalCount) still completes.
+            val complete = if (incremental) {
+                boundaryReached ||
+                    (totalCount > 0 && seen.size >= totalCount)
+            } else {
+                totalCount <= 0 || seen.size >= totalCount
+            }
+            return HistoryWalk(
+                all, pages, totalCount, retries, complete,
+                newestMessageId = all.maxOfOrNull { it.id } ?: 0L,
+            )
         } finally {
             runCatching { c.send(TdApi.CloseChat(chatId)) }
         }
     }
 
-    suspend fun scanFolder(chatId: Long) {
+    /**
+     * Scans one folder into the index. [mode] null = auto:
+     * incremental when the folder already has indexed files
+     * (only newer messages are read), full otherwise. Manual
+     * rescan and Auto Backup pass FULL explicitly.
+     */
+    suspend fun scanFolder(
+        chatId: Long,
+        mode: GalleryLogic.FolderScanMode? = null,
+    ) {
         scanMutexes.getOrPut(chatId) { Mutex() }.withLock {
-            scanFolderLocked(chatId)
+            scanFolderLocked(chatId, mode)
         }
     }
 
-    private suspend fun scanFolderLocked(chatId: Long) {
+    // Per-account+folder newest scanned message id, so auto
+    // refresh can read only the tail. Seeded from the index
+    // itself on first run after the update, so a 3000-file
+    // account goes incremental immediately instead of paying
+    // one more full walk.
+    private val scanStatePrefs
+        get() = context.getSharedPreferences(
+            "televault_scan_state", Context.MODE_PRIVATE,
+        )
+
+    private fun knownNewestMessageId(
+        accountId: String,
+        chatId: Long,
+        existing: List<FileEntity>,
+    ): Long {
+        val stored = scanStatePrefs.getLong(
+            "$accountId:$chatId:newest", 0L,
+        )
+        if (stored > 0L) return stored
+        // Seed once from the existing index (1.0.0 already paid
+        // the full walk that built it) and persist it: from then
+        // on the boundary only ever moves on a COMPLETE walk.
+        // Taking max(index) every time would let an incomplete
+        // walk's partial merge jump the boundary over the gap,
+        // and the files in between would never be read again.
+        val indexed = existing.maxOfOrNull { it.messageId } ?: 0L
+        if (indexed > 0L) {
+            scanStatePrefs.edit()
+                .putLong("$accountId:$chatId:newest", indexed)
+                .apply()
+            Diagnostics.log(
+                "folders",
+                "scan state seeded for folder $chatId " +
+                    "at message $indexed from existing index",
+            )
+        }
+        return indexed
+    }
+
+    /** True when the last walk of this folder was incomplete. */
+    private fun scanGapPending(accountId: String, chatId: Long): Boolean =
+        scanStatePrefs.getBoolean("$accountId:$chatId:gap", false)
+
+    private fun recordScanGap(
+        accountId: String,
+        chatId: Long,
+        gap: Boolean,
+    ) {
+        scanStatePrefs.edit()
+            .putBoolean("$accountId:$chatId:gap", gap)
+            .apply()
+    }
+
+    private fun recordScanState(
+        accountId: String,
+        chatId: Long,
+        newestMessageId: Long,
+        full: Boolean,
+    ) {
+        if (newestMessageId <= 0L) return
+        val editor = scanStatePrefs.edit()
+            .putLong("$accountId:$chatId:newest", newestMessageId)
+        if (full) {
+            editor.putLong(
+                "$accountId:$chatId:fullMs",
+                System.currentTimeMillis(),
+            )
+        }
+        editor.apply()
+    }
+
+    private suspend fun scanFolderLocked(
+        chatId: Long,
+        requestedMode: GalleryLogic.FolderScanMode? = null,
+    ) {
+        val scanStartedAt = System.currentTimeMillis()
         val c = requireClient()
         // Capture the account for the whole scan: rows are stamped
         // with it, and if the account switches mid-scan the result
@@ -3789,7 +4019,25 @@ class TelegramRepository(
             val thumbFileId: Int,
         )
         val partMessages = mutableListOf<PartMessage>()
-        val walk = fetchAllHistory(chatId)
+        val knownNewest = knownNewestMessageId(
+            accountId, chatId, existing,
+        )
+        val mode = requestedMode ?: GalleryLogic.folderScanMode(
+            // An incomplete earlier walk left a possible gap
+            // below the boundary: only a full walk closes it.
+            manualFull = scanGapPending(accountId, chatId),
+            knownNewestMessageId = knownNewest,
+            indexedFiles = existing.size,
+        )
+        val walk = fetchAllHistory(
+            chatId,
+            knownNewestMessageId =
+                if (mode == GalleryLogic.FolderScanMode.INCREMENTAL) {
+                    knownNewest
+                } else {
+                    0L
+                },
+        )
         var mediaMessages = 0
         var skippedNonMedia = 0
         var captionMetaCount = 0
@@ -3874,7 +4122,27 @@ class TelegramRepository(
                 ?.takeIf { it.partCount == totalParts }
                 ?: existingByMessage[representative.message.id]
                     ?.takeIf { it.partCount > 1 }
-            found.add(
+            // Incremental walk may see only the newest parts of a
+            // split file; the previous row already represents the
+            // whole file, so keep it instead of re-pointing the
+            // row at a part message. Part rows still upsert below.
+            val keepPrevSplitRow =
+                mode == GalleryLogic.FolderScanMode.INCREMENTAL &&
+                    byIndex.size < totalParts && prev != null
+            if (keepPrevSplitRow) {
+                val unionParts = (
+                    dao.fileParts(accountId, chatId, groupSha)
+                        .filter { it.totalParts == totalParts }
+                        .map { it.partIndex } + byIndex.keys
+                    ).toSet()
+                found.add(
+                    prev!!.copy(
+                        partsPresent = maxOf(
+                            prev.partsPresent, unionParts.size,
+                        ),
+                    ),
+                )
+            } else found.add(
                 FileEntity(
                     chatId = chatId,
                     messageId = representative.message.id,
@@ -3962,9 +4230,22 @@ class TelegramRepository(
         val serverCount = runCatching {
             c.send(TdApi.GetChatMessageCount(chatId, null, null, false)).count
         }.getOrElse { -1 }
+        recordScanGap(accountId, chatId, gap = !walk.complete)
+        if (walk.complete) {
+            recordScanState(
+                accountId, chatId,
+                newestMessageId = maxOf(
+                    walk.newestMessageId, knownNewest,
+                ),
+                full = mode == GalleryLogic.FolderScanMode.FULL,
+            )
+        }
         Diagnostics.log(
             "folders",
-            "scanned folder $chatId: historyMessages=${walk.messages.size} " +
+            "scanned folder $chatId: mode=$mode " +
+                "knownNewest=$knownNewest " +
+                "tookMs=${System.currentTimeMillis() - scanStartedAt} " +
+                "historyMessages=${walk.messages.size} " +
                 "totalCount=${walk.totalCount} serverMessageCount=$serverCount " +
                 "pages=${walk.pages} retries=${walk.retries} " +
                 "media=$mediaMessages skippedNonMedia=$skippedNonMedia " +
@@ -4648,8 +4929,12 @@ class TelegramRepository(
             folders.forEachIndexed { index, folder ->
                 _restoreProgress.value =
                     "Restoring ${folder.name} (${index + 1}/${folders.size})…"
-                runCatching { scanFolder(folder.chatId) }
-                    .onFailure {
+                runCatching {
+                    scanFolder(
+                        folder.chatId,
+                        GalleryLogic.FolderScanMode.FULL,
+                    )
+                }.onFailure {
                         scanFailures++
                         Diagnostics.log(
                             "restore", "scan ${folder.name} failed: ${it.message}",
@@ -5062,15 +5347,17 @@ class TelegramRepository(
 
     companion object {
         const val TEST_CHANNEL_TITLE = "TeleVault: Phase0 Test"
-        const val APP_VERSION = "0.5.7-phase5"
+        const val APP_VERSION = "1.0.1"
         const val SEND_TIMEOUT_MS = 300_000L
         const val BUSY_WAIT_TIMEOUT_MS = 30 * 60_000L
         const val DOWNLOAD_STALL_MS = 90_000L
-        const val MAX_AUTO_REFRESH_FAILURES = 3
-        const val AUTO_REFRESH_RETRY_MS = 15_000L
-        // A hung TDLib request must not wedge the scheduler,
-        // foldersMutex and login waiters forever: time the
-        // scan out and let the bounded retry take over.
-        const val AUTO_REFRESH_SCAN_TIMEOUT_MS = 10 * 60_000L
+        // 1.0.1: incremental auto refresh is seconds of work.
+        // The old 10-minute timeout (x3 whole-scan retries) is
+        // what left "Refreshing…" on screen indefinitely on a
+        // 3000-file account. Bound the whole auto scan and each
+        // folder inside it; on timeout the pill says the files
+        // shown are from the last scan instead of spinning.
+        const val AUTO_REFRESH_SCAN_TIMEOUT_MS = 120_000L
+        const val AUTO_REFRESH_FOLDER_TIMEOUT_MS = 15_000L
     }
 }

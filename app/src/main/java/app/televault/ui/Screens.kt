@@ -962,7 +962,36 @@ private fun MainScreen(
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     if (autoRefreshStatus != null) {
-                        Card(modifier = Modifier.fillMaxWidth()) {
+                        // Incomplete pill is tappable: retry the
+                        // (incremental) refresh. Spinner only while
+                        // a scan is actually running — a finished or
+                        // incomplete state must not look stuck.
+                        val refreshIncomplete =
+                            autoRefreshStatus!!.startsWith(
+                                "Refresh incomplete",
+                            )
+                        val refreshRunning =
+                            autoRefreshStatus!!.startsWith("Refreshing") ||
+                                autoRefreshStatus!!.startsWith(
+                                    "Refresh queued",
+                                )
+                        Card(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .then(
+                                    if (refreshIncomplete) {
+                                        Modifier.clickable {
+                                            viewModel.repository
+                                                .autoRefreshOnForeground(
+                                                    force = true,
+                                                    source = "pill-retry",
+                                                )
+                                        }
+                                    } else {
+                                        Modifier
+                                    },
+                                ),
+                        ) {
                             Row(
                                 Modifier.padding(
                                     horizontal = 12.dp, vertical = 8.dp,
@@ -972,10 +1001,12 @@ private fun MainScreen(
                                 horizontalArrangement =
                                     Arrangement.spacedBy(10.dp),
                             ) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(16.dp),
-                                    strokeWidth = 2.dp,
-                                )
+                                if (refreshRunning) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(16.dp),
+                                        strokeWidth = 2.dp,
+                                    )
+                                }
                                 Text(
                                     autoRefreshStatus!!,
                                     style = MaterialTheme

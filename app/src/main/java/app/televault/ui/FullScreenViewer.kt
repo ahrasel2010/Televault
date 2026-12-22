@@ -259,7 +259,15 @@ internal fun ZoomableImage(
 ) {
     var scale by remember(bitmap) { mutableStateOf(1f) }
     var offset by remember(bitmap) { mutableStateOf(Offset.Zero) }
-    val transformState = rememberTransformableState { zoomChange, panChange, _ ->
+    // canPan only while zoomed: at scale 1 the transformable
+    // detector otherwise eats every one-finger drag itself, so
+    // the pager's swipe to the next photo never fires (reported
+    // on 1.0.0 — swiping did not change the picture). Unzoomed
+    // drags fall through to the HorizontalPager; pinch zoom
+    // still works, and once zoomed drags pan the photo.
+    val transformState = rememberTransformableState(
+        canPan = { scale > 1f },
+    ) { zoomChange, panChange, _ ->
         scale = (scale * zoomChange).coerceIn(1f, 6f)
         offset = if (scale <= 1f) Offset.Zero else offset + panChange
     }

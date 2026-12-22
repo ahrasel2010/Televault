@@ -344,6 +344,52 @@ class AutoRefreshLogicTest {
     }
 
     @Test
+    fun autoScanIsIncrementalWhenIndexed() {
+        // 1.0.1: cold start must not re-walk 3000 files of
+        // history; only the tail newer than the index is read.
+        assertEquals(
+            GalleryLogic.FolderScanMode.INCREMENTAL,
+            GalleryLogic.folderScanMode(
+                manualFull = false,
+                knownNewestMessageId = 5000L,
+                indexedFiles = 3064,
+            ),
+        )
+        // First scan / empty index / manual rescan stay full.
+        assertEquals(
+            GalleryLogic.FolderScanMode.FULL,
+            GalleryLogic.folderScanMode(false, 0L, 0),
+        )
+        assertEquals(
+            GalleryLogic.FolderScanMode.FULL,
+            GalleryLogic.folderScanMode(false, 5000L, 0),
+        )
+        assertEquals(
+            GalleryLogic.FolderScanMode.FULL,
+            GalleryLogic.folderScanMode(true, 5000L, 3064),
+        )
+    }
+
+    @Test
+    fun incrementalWalkStopsAtKnownBoundary() {
+        assertTrue(
+            GalleryLogic.incrementalBoundaryReached(
+                listOf(5010L, 5005L, 5000L), 5000L,
+            ),
+        )
+        assertFalse(
+            GalleryLogic.incrementalBoundaryReached(
+                listOf(5010L, 5005L), 5000L,
+            ),
+        )
+        assertFalse(
+            GalleryLogic.incrementalBoundaryReached(
+                listOf(10L), 0L,
+            ),
+        )
+    }
+
+    @Test
     fun firstOpenNeverThrottled() {
         // 0.5.4: first open in a process (no scan yet) always
         // refreshes, fresh flag or not; busy transfer/backup is

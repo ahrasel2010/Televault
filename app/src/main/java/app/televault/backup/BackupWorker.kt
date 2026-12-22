@@ -1,6 +1,7 @@
 package app.televault.backup
 
 import android.content.Context
+import app.televault.core.GalleryLogic
 import android.content.pm.ServiceInfo
 import android.net.Uri
 import android.os.Build
@@ -1207,7 +1208,10 @@ class BackupWorker(
             return false
         }
         // Skip parts already copied by an interrupted earlier attempt.
-        runCatching { repository.scanFolder(targetChatId) }
+        runCatching { repository.scanFolder(
+                        targetChatId,
+                        GalleryLogic.FolderScanMode.FULL,
+                    ) }
         val alreadyThere = dao.fileParts(accountId, targetChatId, existing.sha256)
             .filter { it.totalParts == existing.partCount }
             .map { it.partIndex }.toSet()
@@ -1249,7 +1253,10 @@ class BackupWorker(
             }
         }
         currentPartName = ""
-        runCatching { repository.scanFolder(targetChatId) }
+        runCatching { repository.scanFolder(
+                        targetChatId,
+                        GalleryLogic.FolderScanMode.FULL,
+                    ) }
         // Verify the target index now holds the complete group;
         // reporting success for a partial copy marked the item DONE
         // with parts missing.
@@ -1268,8 +1275,11 @@ class BackupWorker(
     ): ItemOutcome {
         val context = applicationContext
         val plan = SplitLogic.plan(meta.sizeBytes, repository.splitThresholdBytes)
-        runCatching { repository.scanFolder(chatId) }
-            .onFailure { Diagnostics.log("backup", "pre-split scan failed: ${it.message}") }
+        runCatching {
+            repository.scanFolder(
+                chatId, GalleryLogic.FolderScanMode.FULL,
+            )
+        }.onFailure { Diagnostics.log("backup", "pre-split scan failed: ${it.message}") }
         val present = dao.fileParts(accountId, chatId, meta.sha256)
         present.forEach { part ->
             dao.upsertBackupPart(

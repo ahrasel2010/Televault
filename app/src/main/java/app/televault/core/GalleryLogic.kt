@@ -105,6 +105,44 @@ object GalleryLogic {
         return nowMs - lastAutoRefreshMs >= gap
     }
 
+    /** How much of a folder's history a scan reads (1.0.1). */
+    enum class FolderScanMode { FULL, INCREMENTAL }
+
+    /**
+     * 1.0.0 re-walked every folder's whole history on every cold
+     * start: 22 folders / 3000+ files, stall retries at each
+     * folder's end, and an incomplete walk retried the WHOLE scan
+     * — the "Refreshing…" pill sat there for many minutes. Auto
+     * refresh now reads only messages newer than the newest one
+     * already indexed; the full walk is for first scan (empty
+     * index / nothing known yet), manual Refresh / rescan, and
+     * Auto Backup's dedup rescan, which must not trust a partial
+     * index. The index merges and never shrinks either way.
+     */
+    fun folderScanMode(
+        manualFull: Boolean,
+        knownNewestMessageId: Long,
+        indexedFiles: Int,
+    ): FolderScanMode =
+        if (manualFull || knownNewestMessageId <= 0L || indexedFiles == 0) {
+            FolderScanMode.FULL
+        } else {
+            FolderScanMode.INCREMENTAL
+        }
+
+    /**
+     * Incremental walk stop rule: once a page contains a message
+     * at or below the known-newest boundary, everything older is
+     * already indexed. Message ids grow with time inside a chat,
+     * so newer-than-boundary is exactly the not-yet-indexed tail.
+     */
+    fun incrementalBoundaryReached(
+        pageMessageIds: List<Long>,
+        knownNewestMessageId: Long,
+    ): Boolean =
+        knownNewestMessageId > 0L &&
+            pageMessageIds.any { it <= knownNewestMessageId }
+
     // ---- Folder picker (Upload folder) ----
 
     /** Folders people usually mean, shown first in the picker. */

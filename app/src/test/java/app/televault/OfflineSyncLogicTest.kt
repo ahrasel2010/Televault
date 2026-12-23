@@ -100,16 +100,17 @@ class OfflineSyncLogicTest {
     @Test
     fun pendingSumsSizes() {
         val pending = OfflineSyncLogic.pendingOf(
-            listOf(337_700_000L, 6_600_000L, -1L),
+            listOf(354_000_000L, 6_600_000L, -1L),
         )
         assertEquals(3, pending.count)
-        assertEquals(344_300_000L, pending.totalBytes)
+        assertEquals(360_600_000L, pending.totalBytes)
     }
 
     @Test
     fun promptShowsCountSizeAndMobileWarning() {
         val message = OfflineSyncLogic.promptMessage(
-            OfflinePending(count = 1, totalBytes = 337_700_000L),
+            // ~354 MB on disk formats as "337.6 MB" (1024-based).
+            OfflinePending(count = 1, totalBytes = 354_000_000L),
             onMobile = true,
         )
         assertTrue(message.contains("1 offline file"))

@@ -15,6 +15,11 @@ import app.televault.BuildConfig
 import app.televault.core.PartMeta
 import app.televault.core.Phase3Logic
 import app.televault.core.Registry
+import app.televault.core.RestoreDestination
+import app.televault.core.RestoreLogic
+import app.televault.core.RestorePhase
+import app.televault.core.RestoreState
+import app.televault.core.formatBytes
 import app.televault.core.SplitLogic
 import app.televault.core.TransferLogic
 import app.televault.data.AccountEntity
@@ -26,6 +31,7 @@ import app.televault.data.FilePartEntity
 import app.televault.data.FolderEntity
 import app.televault.data.IndexDb
 import app.televault.data.SecretStore
+import app.televault.media.GallerySaver
 import app.televault.media.Thumbnails
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -128,6 +134,44 @@ class TelegramRepository(
     /** Restore All progress text for the UI, null when idle. */
     private val _restoreProgress = MutableStateFlow<String?>(null)
     val restoreProgress: StateFlow<String?> = _restoreProgress.asStateFlow()
+
+    /**
+     * Full restore job state (1.0.4): phase, counts, bytes and the
+     * Pause/Resume/Cancel controls read this. It lives here, not in
+     * a screen, so leaving Restore and coming back still shows the
+     * running job; the finished summary stays until the next run.
+     */
+    private val _restoreState = MutableStateFlow<RestoreState?>(null)
+    val restoreState: StateFlow<RestoreState?> =
+        _restoreState.asStateFlow()
+    @Volatile private var restorePauseRequested = false
+    @Volatile private var restoreCancelRequested = false
+    /** True only while restore itself is inside a download, so
+     * pause/cancel interrupting that download never touches a
+     * viewer/offline download the user started separately. */
+    @Volatile private var restoreDownloading = false
+
+    fun pauseRestore() {
+        if (_restoreState.value?.isRunning == true) {
+            restorePauseRequested = true
+        }
+    }
+
+    fun resumeRestore() {
+        restorePauseRequested = false
+    }
+
+    fun cancelRestore() {
+        if (_restoreState.value?.isRunning == true) {
+            restoreCancelRequested = true
+            restorePauseRequested = false
+        }
+    }
+
+    private fun setRestoreState(state: RestoreState?) {
+        _restoreState.value = state
+        _restoreProgress.value = state?.message
+    }
     private var updatesJob: Job? = null
 
     private val _authState = MutableStateFlow<AuthState>(AuthState.Starting)
@@ -4192,6 +4236,7 @@ class TelegramRepository(
                     trashedAtMs = captionMeta?.trashedAtMs
                         ?.takeIf { it > 0 } ?: prev?.trashedAtMs ?: 0,
                     offline = prev?.offline ?: false,
+                    savedUri = prev?.savedUri,
                 ),
             )
         }
@@ -4270,6 +4315,7 @@ class TelegramRepository(
                     trashedAtMs = meta.trashedAtMs.takeIf { it > 0 }
                         ?: prev?.trashedAtMs ?: 0,
                     offline = prev?.offline ?: false,
+                    savedUri = prev?.savedUri,
                 ),
             )
             byIndex.values.forEach { part ->
@@ -4668,6 +4714,23 @@ class TelegramRepository(
         var lastSize = -1L
         var lastProgressAt = System.currentTimeMillis()
         while (file.local?.isDownloadingCompleted != true) {
+            // Restore Pause/Cancel stops the current file too, not
+            // only the next one: a 68 MB video must not hold the
+            // job hostage. TDLib keeps the partial download, so
+            // Resume continues instead of starting over.
+            if (reportProgress && restoreDownloading &&
+                (restorePauseRequested || restoreCancelRequested)
+            ) {
+                lastDownloadError = if (restoreCancelRequested) {
+                    "Restore cancelled."
+                } else {
+                    "Restore paused."
+                }
+                runCatching {
+                    client.send(TdApi.CancelDownloadFile(fileId, false))
+                }
+                return null
+            }
             val downloaded = file.local?.downloadedSize ?: 0
             if (reportProgress) {
                 _downloadStatus.value = TransferLogic
@@ -5252,7 +5315,22 @@ class TelegramRepository(
         }
     }
 
+    /** Marks already-downloaded files offline (1.0.4 backfill). */
+    suspend fun backfillOfflineFlags() {
+        runCatching {
+            val marked = dao.backfillOfflineFromLocalPath(accountStamp())
+            if (marked > 0) {
+                Diagnostics.log(
+                    "offline",
+                    "backfilled offline flag for $marked file(s) " +
+                        "that already had a local copy",
+                )
+            }
+        }
+    }
+
     private suspend fun syncOfflineFilesLocked() {
+        backfillOfflineFlags()
         val accountId = accountStamp()
         val folders = dao.foldersForAccount(accountId)
         for (folder in folders) {
@@ -5276,78 +5354,457 @@ class TelegramRepository(
     }
 
     /**
-     * Restore All: rebuild the folder list from the Registry and rescan
-     * every folder into the index, reporting progress. With
-     * [downloadAll], also download every file to this phone (caller
-     * warns about space first). Failures are counted and reported
-     * honestly: "Restore complete" only when everything succeeded.
+     * Restore All: rebuild the folder list from the Registry and
+     * rescan every folder into the index. With [downloadAll], also
+     * download every file — by default straight to the phone's
+     * gallery / public folders (Pictures/TeleVault,
+     * Movies/TeleVault, Download/TeleVault) so the files are
+     * reachable from the gallery and file manager, or into the
+     * app's private offline copy when [destination] says so.
+     *
+     * Pause stops the current download and waits; Resume continues
+     * (finished files are skipped); Cancel stops and keeps what
+     * already landed. The end message counts saved / already-there
+     * / failed honestly and names the destination folders.
      */
-    suspend fun restoreAll(downloadAll: Boolean) {
+    suspend fun restoreAll(
+        downloadAll: Boolean,
+        destination: RestoreDestination = RestoreDestination.Gallery,
+    ) {
+        if (_restoreState.value?.isRunning == true) return
+        restorePauseRequested = false
+        restoreCancelRequested = false
+        var scanFailures = 0
         try {
-            _restoreProgress.value = "Reading your folder list from Telegram…"
+            setRestoreState(
+                RestoreState(
+                    phase = RestorePhase.Scanning,
+                    message = "Reading your folder list from Telegram…",
+                    destination = destination,
+                    downloadAll = downloadAll,
+                ),
+            )
             foldersLoaded = false
             foldersScanned = false
             ensureFoldersLoaded()
             val accountId = accountStamp()
             val folders = dao.foldersForAccount(accountId)
-            var scanFailures = 0
-            folders.forEachIndexed { index, folder ->
-                _restoreProgress.value =
-                    "Restoring ${folder.name} (${index + 1}/${folders.size})…"
+            for ((index, folder) in folders.withIndex()) {
+                if (!awaitRestoreControl()) break
+                setRestoreState(
+                    RestoreState(
+                        phase = RestorePhase.Scanning,
+                        message = "Restoring ${folder.name} " +
+                            "(${index + 1}/${folders.size})…",
+                        destination = destination,
+                        downloadAll = downloadAll,
+                    ),
+                )
                 runCatching {
                     scanFolder(
                         folder.chatId,
                         GalleryLogic.FolderScanMode.FULL,
                     )
                 }.onFailure {
-                        scanFailures++
-                        Diagnostics.log(
-                            "restore", "scan ${folder.name} failed: ${it.message}",
+                    scanFailures++
+                    Diagnostics.log(
+                        "restore",
+                        "scan ${folder.name} failed: ${it.message}",
+                    )
+                }
+            }
+            foldersScanned = scanFailures == 0 &&
+                !restoreCancelRequested
+            if (folders.isEmpty()) {
+                setRestoreState(
+                    RestoreState(
+                        phase = RestorePhase.Finished,
+                        message = "Restore finished: no folders " +
+                            "found in your Registry.",
+                        destination = destination,
+                        downloadAll = downloadAll,
+                    ),
+                )
+                return
+            }
+            if (!downloadAll) {
+                val cancelled = restoreCancelRequested
+                setRestoreState(
+                    RestoreState(
+                        phase = if (cancelled) {
+                            RestorePhase.Cancelled
+                        } else {
+                            RestorePhase.Finished
+                        },
+                        message = when {
+                            cancelled ->
+                                "Restore cancelled. Run Restore " +
+                                    "index again to finish."
+                            scanFailures > 0 ->
+                                "Index restored, but $scanFailures " +
+                                    "of ${folders.size} folder(s) " +
+                                    "could not be scanned. Check " +
+                                    "connection and run Restore again."
+                            else ->
+                                "Restore complete: ${folders.size} " +
+                                    "folder(s) are back in the index."
+                        },
+                        destination = destination,
+                        downloadAll = false,
+                    ),
+                )
+                return
+            }
+
+            // Files an earlier restore already downloaded show in
+            // Offline files and are skipped below, not re-fetched.
+            backfillOfflineFlags()
+            val folderNameByChat = folders.associate {
+                it.chatId to it.name
+            }
+            val all = folders.flatMap {
+                dao.filesInFolder(accountId, it.chatId)
+            }.filter { it.trashedAtMs == 0L }
+            val totalBytes = all.sumOf { it.sizeBytes }
+            // Space check before a multi-GB run starts: gallery
+            // restore holds the private download AND the public
+            // copy, so it needs roughly twice the size of files
+            // that are not already saved/local.
+            val freeBytes = runCatching {
+                android.os.StatFs(
+                    android.os.Environment
+                        .getExternalStorageDirectory().absolutePath,
+                ).availableBytes
+            }.getOrDefault(Long.MAX_VALUE)
+            setRestoreState(
+                RestoreState(
+                    phase = RestorePhase.Scanning,
+                    message = "Found ${all.size} file(s) " +
+                        "(${formatBytes(totalBytes)}). " +
+                        "Checking free space…",
+                    destination = destination,
+                    downloadAll = true,
+                    totalFiles = all.size,
+                    totalBytes = totalBytes,
+                ),
+            )
+            var neededBytes = 0L
+            for (file in all) {
+                val alreadySaved = destination ==
+                    RestoreDestination.Gallery &&
+                    withContext(Dispatchers.IO) {
+                        GallerySaver.verifySaved(
+                            context, file.savedUri, file.sizeBytes,
                         )
                     }
-            }
-            foldersScanned = scanFailures == 0
-            var downloadFailures = 0
-            var downloadTotal = 0
-            if (downloadAll) {
-                val all = folders.flatMap {
-                    dao.filesInFolder(accountId, it.chatId)
-                }.filter { it.trashedAtMs == 0L }
-                downloadTotal = all.size
-                all.forEachIndexed { index, file ->
-                    _restoreProgress.value =
-                        "Downloading ${file.name} (${index + 1}/${all.size})…"
-                    val path = runCatching { downloadToLocal(file) }.getOrNull()
-                    if (path == null) downloadFailures++
+                if (alreadySaved) continue
+                val localOk = file.localPath
+                    ?.takeIf { it.isNotBlank() }
+                    ?.let { File(it) }
+                    ?.let {
+                        it.exists() &&
+                            (file.sizeBytes <= 0 ||
+                                it.length() == file.sizeBytes)
+                    } == true
+                neededBytes += when {
+                    destination == RestoreDestination.AppOffline ->
+                        if (localOk) 0 else file.sizeBytes
+                    localOk -> file.sizeBytes
+                    else -> file.sizeBytes * 2
                 }
             }
-            _restoreProgress.value = when {
-                folders.isEmpty() ->
-                    "Restore finished: no folders found in your Registry."
-                scanFailures == 0 && downloadFailures == 0 ->
-                    "Restore complete."
-                else -> buildString {
-                    append("Restore finished with problems: ")
-                    if (scanFailures > 0) {
-                        append("$scanFailures of ${folders.size} folder(s) " +
-                            "could not be scanned. ")
-                    }
-                    if (downloadFailures > 0) {
-                        append("$downloadFailures of $downloadTotal file(s) " +
-                            "could not be downloaded. ")
-                    }
-                    append("Check connection and run Restore again.")
+            if (neededBytes > freeBytes) {
+                setRestoreState(
+                    RestoreState(
+                        phase = RestorePhase.Failed,
+                        message = "Index restored, but downloading " +
+                            "needs about ${formatBytes(neededBytes)} " +
+                            "free and this phone has " +
+                            "${formatBytes(freeBytes)}. Free some " +
+                            "space and run Restore again — finished " +
+                            "files are skipped.",
+                        destination = destination,
+                        downloadAll = true,
+                        totalFiles = all.size,
+                        totalBytes = totalBytes,
+                    ),
+                )
+                return
+            }
+
+            var saved = 0
+            var skipped = 0
+            var failed = 0
+            var doneBytes = 0L
+            var index = 0
+            while (index < all.size) {
+                if (!awaitRestoreControl(
+                        totalFiles = all.size,
+                        doneFiles = saved,
+                        skippedFiles = skipped,
+                        failedFiles = failed,
+                        totalBytes = totalBytes,
+                        doneBytes = doneBytes,
+                        destination = destination,
+                    )
+                ) {
+                    break
                 }
+                val file = all[index]
+                setRestoreState(
+                    RestoreState(
+                        phase = RestorePhase.Downloading,
+                        message = "Downloading ${file.name} " +
+                            "(${index + 1}/${all.size}) — " +
+                            "${formatBytes(doneBytes)} of " +
+                            "${formatBytes(totalBytes)}",
+                        destination = destination,
+                        downloadAll = true,
+                        totalFiles = all.size,
+                        doneFiles = saved,
+                        skippedFiles = skipped,
+                        failedFiles = failed,
+                        totalBytes = totalBytes,
+                        doneBytes = doneBytes,
+                        currentName = file.name,
+                    ),
+                )
+                val outcome = restoreOneFile(
+                    file,
+                    folderNameByChat[file.chatId],
+                    destination,
+                )
+                // Paused mid-file: the download was interrupted on
+                // purpose; wait, then retry the same file.
+                if (outcome == RestoreOne.PausedRetry) {
+                    continue
+                }
+                when (outcome) {
+                    RestoreOne.Saved -> saved++
+                    RestoreOne.AlreadyThere -> skipped++
+                    RestoreOne.Failed -> failed++
+                    RestoreOne.PausedRetry -> Unit
+                }
+                doneBytes += file.sizeBytes
+                index++
             }
-            if (scanFailures > 0 || downloadFailures > 0) {
-                _fatalError.value = _restoreProgress.value
-            }
-            delay(3_000)
+            val cancelled = restoreCancelRequested
+            val summary = RestoreLogic.summary(
+                cancelled = cancelled,
+                destination = destination,
+                total = all.size,
+                saved = saved,
+                skipped = skipped,
+                failed = failed,
+                scanFailures = scanFailures,
+            )
+            setRestoreState(
+                RestoreState(
+                    phase = when {
+                        cancelled -> RestorePhase.Cancelled
+                        failed > 0 || scanFailures > 0 ->
+                            RestorePhase.Failed
+                        else -> RestorePhase.Finished
+                    },
+                    message = summary,
+                    destination = destination,
+                    downloadAll = true,
+                    totalFiles = all.size,
+                    doneFiles = saved,
+                    skippedFiles = skipped,
+                    failedFiles = failed,
+                    totalBytes = totalBytes,
+                    doneBytes = doneBytes,
+                ),
+            )
+            Diagnostics.log("restore", summary)
         } catch (e: Exception) {
-            _restoreProgress.value = "Restore failed: ${e.message}"
-            delay(5_000)
+            setRestoreState(
+                RestoreState(
+                    phase = RestorePhase.Failed,
+                    message = "Restore failed: ${e.message}",
+                    destination = destination,
+                    downloadAll = downloadAll,
+                ),
+            )
         } finally {
-            _restoreProgress.value = null
+            restoreDownloading = false
+            restorePauseRequested = false
+            restoreCancelRequested = false
+        }
+    }
+
+    private enum class RestoreOne {
+        Saved, AlreadyThere, Failed, PausedRetry,
+    }
+
+    /**
+     * Waits while paused (showing the Paused state); returns false
+     * when the job was cancelled and the caller must stop.
+     */
+    private suspend fun awaitRestoreControl(
+        totalFiles: Int = 0,
+        doneFiles: Int = 0,
+        skippedFiles: Int = 0,
+        failedFiles: Int = 0,
+        totalBytes: Long = 0,
+        doneBytes: Long = 0,
+        destination: RestoreDestination = RestoreDestination.Gallery,
+    ): Boolean {
+        while (restorePauseRequested && !restoreCancelRequested) {
+            val prev = _restoreState.value
+            setRestoreState(
+                RestoreState(
+                    phase = RestorePhase.Paused,
+                    message = if (totalFiles > 0) {
+                        "Paused — $doneFiles saved, " +
+                            "$skippedFiles already there, " +
+                            "$failedFiles failed of $totalFiles. " +
+                            "Tap Resume to continue."
+                    } else {
+                        "Paused. Tap Resume to continue."
+                    },
+                    destination = destination,
+                    downloadAll = prev?.downloadAll ?: true,
+                    totalFiles = totalFiles,
+                    doneFiles = doneFiles,
+                    skippedFiles = skippedFiles,
+                    failedFiles = failedFiles,
+                    totalBytes = totalBytes,
+                    doneBytes = doneBytes,
+                    currentName = prev?.currentName ?: "",
+                ),
+            )
+            delay(400)
+        }
+        return !restoreCancelRequested
+    }
+
+    /** One file of a restore run; never throws. */
+    private suspend fun restoreOneFile(
+        file: FileEntity,
+        folderName: String?,
+        destination: RestoreDestination,
+    ): RestoreOne {
+        if (destination == RestoreDestination.Gallery) {
+            val already = withContext(Dispatchers.IO) {
+                GallerySaver.verifySaved(
+                    context, file.savedUri, file.sizeBytes,
+                )
+            }
+            if (already) {
+                dao.setFileOffline(
+                    file.accountId, file.chatId, file.messageId, true,
+                )
+                return RestoreOne.AlreadyThere
+            }
+        } else {
+            val local = file.localPath?.takeIf { it.isNotBlank() }
+                ?.let { File(it) }
+            if (local != null && local.exists() &&
+                (file.sizeBytes <= 0 ||
+                    local.length() == file.sizeBytes)
+            ) {
+                dao.setFileOffline(
+                    file.accountId, file.chatId, file.messageId, true,
+                )
+                return RestoreOne.AlreadyThere
+            }
+        }
+        restoreDownloading = true
+        val path = try {
+            runCatching { downloadToLocal(file) }.getOrNull()
+        } finally {
+            restoreDownloading = false
+        }
+        if (path == null) {
+            return if (restorePauseRequested &&
+                !restoreCancelRequested
+            ) {
+                RestoreOne.PausedRetry
+            } else if (restoreCancelRequested) {
+                // Counted by the loop as handled; the summary says
+                // cancelled, and a re-run picks this file up again.
+                RestoreOne.Failed
+            } else {
+                Diagnostics.log(
+                    "restore",
+                    "download failed '${file.name}': " +
+                        "$lastDownloadError",
+                )
+                RestoreOne.Failed
+            }
+        }
+        // Downloaded by restore = available offline, whichever
+        // destination the public copy went to.
+        dao.setFileOffline(
+            file.accountId, file.chatId, file.messageId, true,
+        )
+        if (destination == RestoreDestination.AppOffline) {
+            return RestoreOne.Saved
+        }
+        return runCatching {
+            val outcome = withContext(Dispatchers.IO) {
+                GallerySaver.save(context, File(path), file, folderName)
+            }
+            dao.setSavedUri(
+                file.accountId, file.chatId, file.messageId,
+                outcome.uri,
+            )
+            if (outcome.alreadyThere) {
+                RestoreOne.AlreadyThere
+            } else {
+                RestoreOne.Saved
+            }
+        }.getOrElse {
+            Diagnostics.log(
+                "restore",
+                "gallery save failed '${file.name}': ${it.message}",
+            )
+            RestoreOne.Failed
+        }
+    }
+
+    /**
+     * "Save to gallery" for one file (viewer / offline menu):
+     * downloads if needed (split files are joined first), then
+     * copies to Pictures/Movies/Download TeleVault folder.
+     * Returns a message naming exactly where it landed.
+     */
+    suspend fun saveFileToPhone(
+        file: FileEntity,
+        folderName: String?,
+    ): String {
+        val already = withContext(Dispatchers.IO) {
+            GallerySaver.verifySaved(
+                context, file.savedUri, file.sizeBytes,
+            )
+        }
+        val kind = app.televault.core.mediaKindOf(
+            file.mimeType, file.name,
+        )
+        val dir = RestoreLogic.relativeDirFor(
+            kind, folderName, file.relativePath,
+        )
+        if (already) {
+            return "'${file.name}' is already in $dir."
+        }
+        val path = downloadToLocal(file)
+            ?: throw IllegalStateException(
+                lastDownloadError
+                    ?: "Download failed. Check connection.",
+            )
+        val outcome = withContext(Dispatchers.IO) {
+            GallerySaver.save(context, File(path), file, folderName)
+        }
+        dao.setSavedUri(
+            file.accountId, file.chatId, file.messageId, outcome.uri,
+        )
+        return if (outcome.alreadyThere) {
+            "'${file.name}' is already in ${outcome.displayPath}."
+        } else {
+            "Saved to ${outcome.displayPath} — open it from the " +
+                "gallery or file manager."
         }
     }
 
@@ -5712,7 +6169,7 @@ class TelegramRepository(
 
     companion object {
         const val TEST_CHANNEL_TITLE = "TeleVault: Phase0 Test"
-        const val APP_VERSION = "1.0.3"
+        const val APP_VERSION = "1.0.4"
         const val SEND_TIMEOUT_MS = 300_000L
         const val BUSY_WAIT_TIMEOUT_MS = 30 * 60_000L
         const val DOWNLOAD_STALL_MS = 90_000L

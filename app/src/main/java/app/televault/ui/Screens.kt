@@ -4002,7 +4002,11 @@ private fun SettingsScreen(
     val vaultState by viewModel.vault.state.collectAsState()
     val liveFiles = (filesState ?: emptyList())
         .filter { it.trashedAtMs == 0L }
-    val offlineFiles = liveFiles.filter { it.offline }
+    val offlineFiles = liveFiles.filter {
+        app.televault.core.RestoreLogic.isOfflineAvailable(
+            it.offline, it.localPath,
+        )
+    }
     var page by rememberSaveable { mutableStateOf<String?>(null) }
     var confirmLogout by remember { mutableStateOf(false) }
     val context = LocalContext.current
@@ -4449,6 +4453,9 @@ private fun OfflineFilesCard(
                     onRemoveOffline = {
                         viewModel.setFileOffline(file, false)
                     },
+                    onSaveToGallery = {
+                        viewModel.saveToGallery(file)
+                    },
                 )
             }
             if (offlineFiles.size > 100) {
@@ -4478,6 +4485,7 @@ private fun OfflineFileRow(
     folderName: String?,
     onOpen: () -> Unit,
     onRemoveOffline: () -> Unit,
+    onSaveToGallery: () -> Unit = {},
 ) {
     val kind = mediaKindOf(file.mimeType, file.name)
     var menuOpen by remember(file.chatId, file.messageId) {
@@ -4634,6 +4642,21 @@ private fun OfflineFileRow(
                         },
                     )
                     DropdownMenuItem(
+                        text = {
+                            Text(
+                                if (kind == MediaKind.File) {
+                                    "Save to Download folder"
+                                } else {
+                                    "Save to gallery"
+                                },
+                            )
+                        },
+                        onClick = {
+                            menuOpen = false
+                            onSaveToGallery()
+                        },
+                    )
+                    DropdownMenuItem(
                         text = { Text("Remove offline copy") },
                         onClick = {
                             menuOpen = false
@@ -4708,8 +4731,7 @@ private fun localVideoFrame(path: String?): Bitmap? {
 /** Restore All (also inside Accounts; same actions). */
 @Composable
 private fun RestoreCard(viewModel: AppViewModel) {
-    val restoreProgress by viewModel.restoreProgress.collectAsState()
-    var confirmDownloadAll by remember { mutableStateOf(false) }
+    val filesState by viewModel.files.collectAsState()
     Card(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(28.dp),
@@ -4718,54 +4740,8 @@ private fun RestoreCard(viewModel: AppViewModel) {
             Modifier.padding(18.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            Text(
-                "Rebuild this phone's index from your Telegram " +
-                    "folders — for example on a new phone. Your " +
-                    "files stay on Telegram either way.",
-                style = MaterialTheme.typography.bodyMedium,
-            )
-            if (restoreProgress != null) {
-                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-                Text(
-                    restoreProgress!!,
-                    style = MaterialTheme.typography.bodySmall,
-                )
-            }
-            OutlinedButton(
-                onClick = { viewModel.restoreAll(false) },
-                enabled = restoreProgress == null,
-                modifier = Modifier.fillMaxWidth(),
-            ) { Text("Restore index") }
-            OutlinedButton(
-                onClick = { confirmDownloadAll = true },
-                enabled = restoreProgress == null,
-                modifier = Modifier.fillMaxWidth(),
-            ) { Text("Restore + download all") }
+            RestoreSection(viewModel, filesState ?: emptyList())
         }
-    }
-    if (confirmDownloadAll) {
-        AlertDialog(
-            onDismissRequest = { confirmDownloadAll = false },
-            title = { Text("Download everything?") },
-            text = {
-                Text(
-                    "Every file in this account will download to " +
-                        "this phone. That can take a long time and " +
-                        "a lot of space and data.",
-                )
-            },
-            confirmButton = {
-                Button(onClick = {
-                    confirmDownloadAll = false
-                    viewModel.restoreAll(true)
-                }) { Text("Download all") }
-            },
-            dismissButton = {
-                TextButton(onClick = { confirmDownloadAll = false }) {
-                    Text("Cancel")
-                }
-            },
-        )
     }
 }
 

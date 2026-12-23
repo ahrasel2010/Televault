@@ -396,6 +396,13 @@ internal fun FullScreenFileViewer(
                         }
                     },
                     "Details" to { detailsTarget = file },
+                    (if (mediaKindOf(file.mimeType, file.name) ==
+                        MediaKind.File
+                    ) {
+                        "Save to Download folder"
+                    } else {
+                        "Save to gallery"
+                    }) to { viewModel.saveToGallery(file) },
                     "Open externally" to { downloadThen(file, "open") },
                     "Delete" to { deleteTarget = file },
                 )

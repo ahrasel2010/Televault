@@ -791,7 +791,11 @@ internal fun DashboardCard(
         val monthStart = YearMonth.now().atDay(1)
             .atStartOfDay(ZoneId.systemDefault()).toEpochSecond()
         val thisMonth = files.filter { it.epochSeconds >= monthStart }
-        val offline = files.filter { it.localPath != null }
+        val offline = files.filter {
+            app.televault.core.RestoreLogic.isOfflineAvailable(
+                it.offline, it.localPath,
+            )
+        }
         DashboardStats(
             totalBytes = files.sumOf { it.sizeBytes },
             fileCount = files.size,
@@ -1223,11 +1227,181 @@ Box(Modifier.fillMaxWidth().heightIn(max = 380.dp)) {
 // 4. Accounts + restore
 // ---------------------------------------------------------------------
 
+/**
+ * Restore controls (1.0.4), shared by Settings → Restore and the
+ * Accounts card: destination choice (gallery/phone folders by
+ * default, so files are reachable directly from the phone),
+ * live progress with counts and bytes, and Pause / Resume /
+ * Cancel while the job runs. State lives in the repository, so
+ * leaving and returning keeps the controls and the summary.
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun RestoreSection(
+    viewModel: AppViewModel,
+    knownFiles: List<FileEntity>,
+) {
+    val state by viewModel.restoreState.collectAsState()
+    var destinationName by rememberSaveable {
+        mutableStateOf(
+            app.televault.core.RestoreDestination.Gallery.name,
+        )
+    }
+    val destination = runCatching {
+        app.televault.core.RestoreDestination.valueOf(destinationName)
+    }.getOrDefault(app.televault.core.RestoreDestination.Gallery)
+    var confirmDownloadAll by remember { mutableStateOf(false) }
+    val running = state?.isRunning == true
+
+    Text(
+        "Rebuild this phone's index from your Telegram folders — " +
+            "for example on a new phone. Your files stay on " +
+            "Telegram either way.",
+        style = MaterialTheme.typography.bodySmall,
+    )
+    Text(
+        "Downloaded files go to:",
+        style = MaterialTheme.typography.titleSmall,
+    )
+    FlowRow(
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        FilterChip(
+            selected = destination ==
+                app.televault.core.RestoreDestination.Gallery,
+            onClick = {
+                destinationName =
+                    app.televault.core.RestoreDestination.Gallery.name
+            },
+            enabled = !running,
+            label = { Text("Gallery + phone folders") },
+        )
+        FilterChip(
+            selected = destination ==
+                app.televault.core.RestoreDestination.AppOffline,
+            onClick = {
+                destinationName =
+                    app.televault.core.RestoreDestination.AppOffline.name
+            },
+            enabled = !running,
+            label = { Text("Inside TeleVault only") },
+        )
+    }
+    Text(
+        when (destination) {
+            app.televault.core.RestoreDestination.Gallery ->
+                "Photos → Pictures/TeleVault/<folder>, videos → " +
+                    "Movies/TeleVault/<folder>, other files → " +
+                    "Download/TeleVault/<folder>. You can open " +
+                    "them directly from the gallery or file " +
+                    "manager, with their original names."
+            app.televault.core.RestoreDestination.AppOffline ->
+                "Files stay inside the app (Offline files) and " +
+                    "do not appear in the gallery."
+        },
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
+    state?.let { s ->
+        if (s.totalFiles > 0) {
+            LinearProgressIndicator(
+                progress = { s.fraction },
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Text(
+                "${s.handledFiles}/${s.totalFiles} file(s) • " +
+                    "${s.percent}% • " +
+                    "${formatBytes(s.doneBytes)} of " +
+                    formatBytes(s.totalBytes) +
+                    " • ${s.doneFiles} saved, " +
+                    "${s.skippedFiles} already there, " +
+                    "${s.failedFiles} failed",
+                style = MaterialTheme.typography.bodySmall,
+            )
+        } else if (s.isRunning) {
+            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+        }
+        Text(s.message, style = MaterialTheme.typography.bodySmall)
+    }
+    if (running) {
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            if (state?.phase ==
+                app.televault.core.RestorePhase.Paused
+            ) {
+                Button(onClick = { viewModel.resumeRestore() }) {
+                    Text("Resume")
+                }
+            } else {
+                OutlinedButton(
+                    onClick = { viewModel.pauseRestore() },
+                ) { Text("Pause") }
+            }
+            OutlinedButton(
+                onClick = { viewModel.cancelRestore() },
+            ) {
+                Text(
+                    "Cancel",
+                    color = MaterialTheme.colorScheme.error,
+                )
+            }
+        }
+    } else {
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            OutlinedButton(
+                onClick = { viewModel.restoreAll(false) },
+            ) { Text("Restore index") }
+            OutlinedButton(
+                onClick = { confirmDownloadAll = true },
+            ) { Text("Restore + download all") }
+        }
+    }
+    if (confirmDownloadAll) {
+        val totalBytes = knownFiles.sumOf { it.sizeBytes }
+        val free = viewModel.freeSpaceBytes()
+        val sizeLine = if (knownFiles.isNotEmpty()) {
+            "This downloads all ${knownFiles.size} file(s) " +
+                "(${formatBytes(totalBytes)}). " +
+                "Free space on this phone: ${formatBytes(free)}." +
+                if (totalBytes > free) {
+                    " That is not enough — free space first, or " +
+                        "the restore will stop and tell you."
+                } else {
+                    ""
+                }
+        } else {
+            "This restores the index, then downloads every file. " +
+                "The exact count and size appear as it runs. " +
+                "Free space on this phone: ${formatBytes(free)}."
+        }
+        Phase3ConfirmDialog(
+            title = "Download everything?",
+            text = sizeLine + " " +
+                app.televault.core.RestoreLogic
+                    .destinationLabel(destination) +
+                ". Files already on this phone are skipped. " +
+                "You can Pause or Cancel any time and continue " +
+                "later. Wi-Fi is recommended.",
+            confirmLabel = "Restore + download",
+            onDismiss = { confirmDownloadAll = false },
+            onConfirm = {
+                confirmDownloadAll = false
+                viewModel.restoreAll(true, destination)
+            },
+        )
+    }
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun AccountsCard(viewModel: AppViewModel) {
     val accounts by viewModel.accounts.collectAsState()
-    val restoreProgress by viewModel.restoreProgress.collectAsState()
     val filesState by viewModel.files.collectAsState()
     val files = filesState ?: emptyList()
 
@@ -1235,7 +1409,6 @@ internal fun AccountsCard(viewModel: AppViewModel) {
     var apiHash by remember { mutableStateOf("") }
     var showAddAccount by remember { mutableStateOf(false) }
     var removeTarget by remember { mutableStateOf<String?>(null) }
-    var confirmDownloadAll by remember { mutableStateOf(false) }
 
     Card(modifier = Modifier.fillMaxWidth()) {
         Column(
@@ -1364,28 +1537,7 @@ internal fun AccountsCard(viewModel: AppViewModel) {
 
             HorizontalDivider()
             Text("Restore", style = MaterialTheme.typography.titleSmall)
-            Text(
-                "Rebuild this phone's index from your Telegram folders — " +
-                    "for example on a new phone. Your files stay on Telegram either way.",
-                style = MaterialTheme.typography.bodySmall,
-            )
-            if (restoreProgress != null) {
-                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-                Text(restoreProgress!!, style = MaterialTheme.typography.bodySmall)
-            }
-            FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
-                OutlinedButton(
-                    onClick = { viewModel.restoreAll(false) },
-                    enabled = restoreProgress == null,
-                ) { Text("Restore index") }
-                OutlinedButton(
-                    onClick = { confirmDownloadAll = true },
-                    enabled = restoreProgress == null,
-                ) { Text("Restore + download all") }
-            }
+            RestoreSection(viewModel, files)
         }
     }
 
@@ -1410,22 +1562,6 @@ internal fun AccountsCard(viewModel: AppViewModel) {
         )
     }
 
-    if (confirmDownloadAll) {
-        val totalBytes = files.sumOf { it.sizeBytes }
-        Phase3ConfirmDialog(
-            title = "Download everything?",
-            text = "This restores the index and downloads all ${files.size} " +
-                "file(s) (${formatBytes(totalBytes)}) to this phone. " +
-                "Free space here: ${formatBytes(viewModel.freeSpaceBytes())}. " +
-                "It can take a long time and a lot of data — Wi-Fi is recommended.",
-            confirmLabel = "Restore + download",
-            onDismiss = { confirmDownloadAll = false },
-            onConfirm = {
-                confirmDownloadAll = false
-                viewModel.restoreAll(true)
-            },
-        )
-    }
 }
 
 // ---------------------------------------------------------------------

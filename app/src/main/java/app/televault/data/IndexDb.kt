@@ -76,6 +76,13 @@ data class FileEntity(
     @ColumnInfo(defaultValue = "0") val trashedAtMs: Long = 0,
     /** "Make available offline": keep a local copy on this phone. */
     @ColumnInfo(defaultValue = "0") val offline: Boolean = false,
+    /**
+     * MediaStore URI of the copy saved to the phone gallery /
+     * Download folder by Restore or "Save to gallery" (1.0.4).
+     * The marker that stops a re-run copying the same file twice;
+     * verified (exists + size) before it is trusted.
+     */
+    @ColumnInfo(defaultValue = "NULL") val savedUri: String? = null,
 )
 
 /** One uploaded part of a split file, as found in a folder channel. */
@@ -388,6 +395,14 @@ abstract class IndexDao {
         accountId: String, chatId: Long, messageId: Long, path: String,
     )
 
+    @Query(
+        "UPDATE files SET savedUri = :uri WHERE accountId = :accountId " +
+            "AND chatId = :chatId AND messageId = :messageId",
+    )
+    abstract suspend fun setSavedUri(
+        accountId: String, chatId: Long, messageId: Long, uri: String?,
+    )
+
     /** Refresh stored TDLib file ids from a fresh message fetch. */
     @Query(
         "UPDATE files SET tdFileId = :tdFileId, " +
@@ -642,6 +657,21 @@ abstract class IndexDao {
     abstract suspend fun setFileOffline(
         accountId: String, chatId: Long, messageId: Long, offline: Boolean,
     )
+
+    /**
+     * 1.0.4 backfill: files downloaded by Restore before the
+     * offline flag was set have a localPath but offline=0, so
+     * they never showed in Offline files. Mark them; the copies
+     * are already on the phone, nothing re-downloads.
+     */
+    @Query(
+        "UPDATE files SET offline = 1 WHERE accountId = :accountId " +
+            "AND trashedAtMs = 0 AND offline = 0 " +
+            "AND localPath IS NOT NULL AND localPath <> ''",
+    )
+    abstract suspend fun backfillOfflineFromLocalPath(
+        accountId: String,
+    ): Int
 
     @Query(
         "UPDATE folders SET offline = :offline WHERE accountId = :accountId AND chatId = :chatId",
@@ -946,7 +976,7 @@ abstract class IndexDao {
         VaultEntity::class, VaultItemEntity::class, VaultPartEntity::class,
         PersonEntity::class, FaceEntity::class, ScannedMediaEntity::class,
     ],
-    version = 7,
+    version = 8,
     exportSchema = false,
 )
 abstract class IndexDb : RoomDatabase() {
@@ -1255,6 +1285,16 @@ abstract class IndexDb : RoomDatabase() {
             }
         }
 
+        /** 1.0.4 (v8): saved-to-gallery marker on files. Additive. */
+        val MIGRATION_7_8 = object : Migration(7, 8) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "ALTER TABLE `files` ADD COLUMN `savedUri` " +
+                        "TEXT DEFAULT NULL",
+                )
+            }
+        }
+
         fun get(context: Context): IndexDb = instance ?: synchronized(this) {
             instance ?: Room.databaseBuilder(
                 context.applicationContext,
@@ -1262,9 +1302,9 @@ abstract class IndexDb : RoomDatabase() {
                 "televault-index.db",
             ).addMigrations(
                 MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5,
-                MIGRATION_5_6, MIGRATION_6_7,
+                MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8,
             )
-                // No destructive fallback: migrations cover v1 -> v7,
+                // No destructive fallback: migrations cover v1 -> v8,
                 // and an unknown schema must fail loudly instead of
                 // silently wiping the index, backup state and Vault
                 // rows.

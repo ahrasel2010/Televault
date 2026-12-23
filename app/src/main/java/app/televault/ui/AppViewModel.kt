@@ -1694,6 +1694,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
     val restoreProgress: StateFlow<String?> get() = repository.restoreProgress
+    val restoreState: StateFlow<app.televault.core.RestoreState?>
+        get() = repository.restoreState
 
     private fun credentialsForSlot(slotId: String): ApiCredentials? =
         CredentialResolver.resolve(SecretStore(getApplication(), slotId)).first
@@ -1869,10 +1871,32 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun restoreAll(downloadAll: Boolean) {
+    fun restoreAll(
+        downloadAll: Boolean,
+        destination: app.televault.core.RestoreDestination =
+            app.televault.core.RestoreDestination.Gallery,
+    ) {
         viewModelScope.launch {
-            runCatching { repository.restoreAll(downloadAll) }
+            runCatching { repository.restoreAll(downloadAll, destination) }
                 .onFailure { _notice.value = "Restore failed: ${it.message}" }
+        }
+    }
+
+    fun pauseRestore() = repository.pauseRestore()
+    fun resumeRestore() = repository.resumeRestore()
+    fun cancelRestore() = repository.cancelRestore()
+
+    /** "Save to gallery" for one file; notice names the folder. */
+    fun saveToGallery(file: FileEntity) {
+        val folderName = folders.value
+            ?.firstOrNull { it.chatId == file.chatId }?.name
+        _notice.value = "Saving '${file.name}' to the phone…"
+        viewModelScope.launch {
+            runCatching { repository.saveFileToPhone(file, folderName) }
+                .onSuccess { _notice.value = it }
+                .onFailure {
+                    _notice.value = "Save failed: ${it.message}"
+                }
         }
     }
 

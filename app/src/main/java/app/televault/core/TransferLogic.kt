@@ -124,8 +124,9 @@ object TransferLogic {
         append(".")
         if (!reason.isNullOrBlank()) append(" $reason")
         if (offlineMarked) {
-            append(" It stays marked offline and will retry " +
-                "automatically when connection returns.")
+            append(" It stays marked offline; TeleVault will " +
+                "ask before downloading it in the background " +
+                "(Settings → Offline downloads).")
         }
     }
 

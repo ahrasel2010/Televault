@@ -1219,7 +1219,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      * is cached by hash and backfilled to Telegram best-effort.
      */
     suspend fun ensureDownloaded(entity: FileEntity): String? {
-        val path = repository.downloadToLocal(entity, thumbnail = false) ?: return null
+        val path = repository.downloadToLocal(
+            entity, thumbnail = false, reason = "Opening file",
+        ) ?: return null
         val context = getApplication<Application>()
         if (entity.durationSeconds == 0 && entity.mimeType.startsWith("video/")) {
             val seconds = withContext(Dispatchers.IO) {
@@ -1937,6 +1939,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         ok -> showNotice(
                             "Offline copy of '${file.name}' removed.",
                         )
+                        offline &&
+                            repository.lastDownloadStoppedByUser ->
+                            showNotice(
+                                repository.lastDownloadError
+                                    ?: "Download paused.",
+                            )
                         offline -> showNoticeWithRetry(
                             app.televault.core.TransferLogic
                                 .downloadFailureMessage(
@@ -1971,9 +1979,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         failures > 0 && offline ->
                             "$failures file(s) in '${folder.name}' " +
                                 "could not be downloaded for offline " +
-                                "use. They stay marked offline and " +
-                                "retry automatically when connection " +
-                                "returns."
+                                "use. They stay marked offline; " +
+                                "TeleVault will ask before " +
+                                "downloading them in the background " +
+                                "(Settings → Offline downloads)."
                         failures > 0 ->
                             "$failures offline copy(ies) in " +
                                 "'${folder.name}' could not be removed."

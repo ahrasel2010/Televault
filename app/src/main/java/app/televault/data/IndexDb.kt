@@ -658,21 +658,6 @@ abstract class IndexDao {
         accountId: String, chatId: Long, messageId: Long, offline: Boolean,
     )
 
-    /**
-     * 1.0.4 backfill: files downloaded by Restore before the
-     * offline flag was set have a localPath but offline=0, so
-     * they never showed in Offline files. Mark them; the copies
-     * are already on the phone, nothing re-downloads.
-     */
-    @Query(
-        "UPDATE files SET offline = 1 WHERE accountId = :accountId " +
-            "AND trashedAtMs = 0 AND offline = 0 " +
-            "AND localPath IS NOT NULL AND localPath <> ''",
-    )
-    abstract suspend fun backfillOfflineFromLocalPath(
-        accountId: String,
-    ): Int
-
     @Query(
         "UPDATE folders SET offline = :offline WHERE accountId = :accountId AND chatId = :chatId",
     )

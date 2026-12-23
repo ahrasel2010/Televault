@@ -8,6 +8,10 @@ import app.televault.core.Diagnostics
 import app.televault.core.FileMeta
 import app.televault.core.GalleryLogic
 import app.televault.core.Hashing
+import app.televault.core.OfflinePending
+import app.televault.core.OfflineSyncAction
+import app.televault.core.OfflineSyncLogic
+import app.televault.core.OfflineSyncMode
 import app.televault.core.Redactor
 import app.televault.core.SpeedMeter
 import app.televault.core.FolderInfo
@@ -30,6 +34,7 @@ import app.televault.data.FileEntity
 import app.televault.data.FilePartEntity
 import app.televault.data.FolderEntity
 import app.televault.data.IndexDb
+import app.televault.data.OfflineSyncSettingsStore
 import app.televault.data.SecretStore
 import app.televault.media.GallerySaver
 import app.televault.media.Thumbnails
@@ -102,6 +107,29 @@ data class UploadedFile(
     val messageId: Long,
     val fileId: Int,
     val meta: FileMeta,
+)
+
+/**
+ * Live full-file download banner (1.0.5): progress text plus WHY
+ * the file is downloading and Pause/Cancel controls. Before this
+ * the banner was a bare progress line — when a 337.7 MB video
+ * started downloading itself over mobile data there was no reason
+ * shown and no way to stop it.
+ */
+data class DownloadBanner(
+    val text: String,
+    val reason: String,
+    val paused: Boolean = false,
+)
+
+/**
+ * Consent prompt for background offline downloads: how many files
+ * and bytes are waiting. Shown instead of silently using mobile
+ * data (or any network in Ask mode).
+ */
+data class OfflineSyncPrompt(
+    val pending: OfflinePending,
+    val message: String,
 )
 
 /**
@@ -199,16 +227,24 @@ class TelegramRepository(
     val fatalError: StateFlow<String?> = _fatalError.asStateFlow()
 
     /**
-     * Live full-file download progress ("Downloading 'x.jpg' —
-     * 3.2 MB of 6.6 MB (48%)"), null when idle. Before 1.0.2 an
-     * offline/viewer download showed nothing for up to the 90 s
-     * stall timeout, then two duplicate error cards.
+     * Live full-file download banner: progress ("Downloading
+     * 'x.jpg' — 3.2 MB of 6.6 MB (48%)"), the reason it is
+     * downloading, and Pause/Cancel. Null when idle. Before 1.0.2
+     * an offline/viewer download showed nothing for up to the 90 s
+     * stall timeout, then two duplicate error cards; before 1.0.5
+     * it showed progress with no reason and no way to stop it.
      */
-    private val _downloadStatus = MutableStateFlow<String?>(null)
-    val downloadStatus: StateFlow<String?> = _downloadStatus.asStateFlow()
+    private val _downloadBanner = MutableStateFlow<DownloadBanner?>(null)
+    val downloadBanner: StateFlow<DownloadBanner?> =
+        _downloadBanner.asStateFlow()
 
     /** Real reason the last full download failed, for honest UI. */
     @Volatile var lastDownloadError: String? = null
+        private set
+
+    /** True when the last download ended because the user paused
+     * or cancelled it, so callers do not report it as a failure. */
+    @Volatile var lastDownloadStoppedByUser: Boolean = false
         private set
 
     // One download per file at a time: viewer + offline + folder
@@ -218,7 +254,98 @@ class TelegramRepository(
         java.util.concurrent.ConcurrentHashMap<String, Mutex>()
     private fun downloadMutex(key: String): Mutex =
         downloadMutexes.getOrPut(key) { Mutex() }
+
+    // ---- Background offline-copy sync (1.0.5) ----
+    // Never silent on mobile data: Wi-Fi only by default, otherwise
+    // a consent prompt with the pending count + size. The banner
+    // Pause/Cancel controls work for this job and for single
+    // viewer/offline downloads alike.
+    val offlineSyncSettings: OfflineSyncSettingsStore =
+        OfflineSyncSettingsStore.get(context)
+    private val _offlineSyncPrompt =
+        MutableStateFlow<OfflineSyncPrompt?>(null)
+    val offlineSyncPrompt: StateFlow<OfflineSyncPrompt?> =
+        _offlineSyncPrompt.asStateFlow()
+    private val _offlinePending =
+        MutableStateFlow<OfflinePending?>(null)
+    val offlinePending: StateFlow<OfflinePending?> =
+        _offlinePending.asStateFlow()
     @Volatile private var offlineSyncRunning = false
+    @Volatile private var offlineSyncPauseRequested = false
+    @Volatile private var offlineSyncCancelRequested = false
+    /** Pending signature the user already said Later/Cancel to, so
+     * a flapping connection does not re-prompt every minute. A
+     * changed pending set prompts again. */
+    @Volatile private var offlinePromptDismissedKey: String? = null
+
+    // Active single-file download control (banner Pause/Cancel).
+    @Volatile private var activeDownloadEntity: FileEntity? = null
+    @Volatile private var activeDownloadReason: String = ""
+    @Volatile private var downloadPauseRequested = false
+    @Volatile private var downloadCancelRequested = false
+    @Volatile private var pausedDownloadEntity: FileEntity? = null
+    @Volatile private var pausedDownloadReason: String = ""
+
+    /**
+     * Banner Pause. Restore and the offline-sync job pause as
+     * jobs (Resume continues where they stopped); a single
+     * viewer/offline download stops and can be resumed from the
+     * banner — TDLib keeps the partial file either way.
+     */
+    fun pauseActiveDownload() {
+        when {
+            restoreDownloading ||
+                _restoreState.value?.isRunning == true -> pauseRestore()
+            offlineSyncRunning -> {
+                offlineSyncPauseRequested = true
+                downloadPauseRequested = true
+            }
+            activeDownloadEntity != null ->
+                downloadPauseRequested = true
+        }
+    }
+
+    fun resumeActiveDownload() {
+        when {
+            _restoreState.value?.phase == RestorePhase.Paused ->
+                resumeRestore()
+            offlineSyncRunning -> {
+                offlineSyncPauseRequested = false
+                downloadPauseRequested = false
+            }
+            else -> {
+                val entity = pausedDownloadEntity ?: return
+                val reason = pausedDownloadReason
+                pausedDownloadEntity = null
+                downloadPauseRequested = false
+                downloadCancelRequested = false
+                scope.launch {
+                    runCatching {
+                        downloadToLocal(entity, reason = reason)
+                    }
+                }
+            }
+        }
+    }
+
+    fun cancelActiveDownload() {
+        when {
+            restoreDownloading ||
+                _restoreState.value?.isRunning == true -> cancelRestore()
+            offlineSyncRunning -> {
+                offlineSyncCancelRequested = true
+                offlineSyncPauseRequested = false
+                downloadCancelRequested = true
+            }
+            pausedDownloadEntity != null -> {
+                pausedDownloadEntity = null
+                downloadPauseRequested = false
+                _downloadBanner.value = null
+            }
+            activeDownloadEntity != null ->
+                downloadCancelRequested = true
+        }
+    }
 
     /**
      * Channel create/delete queue status (throttle + flood-wait countdown),
@@ -4714,17 +4841,27 @@ class TelegramRepository(
         var lastSize = -1L
         var lastProgressAt = System.currentTimeMillis()
         while (file.local?.isDownloadingCompleted != true) {
-            // Restore Pause/Cancel stops the current file too, not
-            // only the next one: a 68 MB video must not hold the
-            // job hostage. TDLib keeps the partial download, so
-            // Resume continues instead of starting over.
-            if (reportProgress && restoreDownloading &&
+            // Pause/Cancel stops the current file too, not only
+            // the next one: a 337 MB video must not hold the job
+            // hostage. TDLib keeps the partial download, so Resume
+            // continues instead of starting over. Restore has its
+            // own flags (its job loop owns the wait); every other
+            // download uses the banner flags.
+            val restoreStop = restoreDownloading &&
                 (restorePauseRequested || restoreCancelRequested)
-            ) {
-                lastDownloadError = if (restoreCancelRequested) {
-                    "Restore cancelled."
-                } else {
-                    "Restore paused."
+            val bannerStop = !restoreDownloading &&
+                (downloadPauseRequested || downloadCancelRequested)
+            if (reportProgress && (restoreStop || bannerStop)) {
+                val cancelled = restoreCancelRequested ||
+                    downloadCancelRequested
+                lastDownloadStoppedByUser = true
+                lastDownloadError = when {
+                    restoreDownloading && cancelled ->
+                        "Restore cancelled."
+                    restoreDownloading -> "Restore paused."
+                    cancelled -> "Download cancelled."
+                    else ->
+                        "Download paused — tap Resume to continue."
                 }
                 runCatching {
                     client.send(TdApi.CancelDownloadFile(fileId, false))
@@ -4733,11 +4870,13 @@ class TelegramRepository(
             }
             val downloaded = file.local?.downloadedSize ?: 0
             if (reportProgress) {
-                _downloadStatus.value = TransferLogic
-                    .downloadProgressMessage(
+                _downloadBanner.value = DownloadBanner(
+                    text = TransferLogic.downloadProgressMessage(
                         label, downloaded,
                         if (totalBytes > 0) totalBytes else file.size,
-                    )
+                    ),
+                    reason = activeDownloadReason,
+                )
             }
             if (downloaded != lastSize) {
                 lastSize = downloaded
@@ -4837,30 +4976,83 @@ class TelegramRepository(
      * progress instead of spinning forever, and a completed download
      * is size- and SHA-256-verified before anyone calls it success.
      */
-    suspend fun downloadToLocal(entity: FileEntity, thumbnail: Boolean = false): String? {
+    suspend fun downloadToLocal(
+        entity: FileEntity,
+        thumbnail: Boolean = false,
+        reason: String = "Downloading",
+    ): String? {
         val key = "${entity.accountId}:${entity.chatId}:" +
             "${entity.messageId}:$thumbnail"
         return downloadMutex(key).withLock {
-            downloadToLocalLocked(entity, thumbnail)
+            downloadToLocalLocked(entity, thumbnail, reason)
         }
     }
 
     private suspend fun downloadToLocalLocked(
         entity: FileEntity,
         thumbnail: Boolean,
+        reason: String,
+    ): String? {
+        if (!thumbnail) {
+            // Banner ownership: this download is the active one,
+            // with its reason and Pause/Cancel controls. A pause
+            // requested for a previous file must not leak into it.
+            activeDownloadEntity = entity
+            activeDownloadReason = reason
+            if (!offlineSyncRunning && !restoreDownloading) {
+                downloadPauseRequested = false
+                downloadCancelRequested = false
+            }
+            lastDownloadStoppedByUser = false
+        }
+        try {
+            return downloadToLocalInner(entity, thumbnail, reason)
+        } finally {
+            if (!thumbnail) {
+                val pausedSingle = downloadPauseRequested &&
+                    !downloadCancelRequested &&
+                    lastDownloadStoppedByUser &&
+                    !offlineSyncRunning && !restoreDownloading
+                if (pausedSingle) {
+                    // Keep the banner as Paused with Resume/Cancel;
+                    // TDLib kept the partial file.
+                    pausedDownloadEntity = entity
+                    pausedDownloadReason = reason
+                    _downloadBanner.value = DownloadBanner(
+                        text = "Paused — '${entity.name}'",
+                        reason = reason,
+                        paused = true,
+                    )
+                } else {
+                    if (!offlineSyncRunning && !restoreDownloading) {
+                        _downloadBanner.value = null
+                    }
+                    downloadPauseRequested = false
+                    downloadCancelRequested = false
+                }
+                if (activeDownloadEntity == entity) {
+                    activeDownloadEntity = null
+                }
+            }
+        }
+    }
+
+    private suspend fun downloadToLocalInner(
+        entity: FileEntity,
+        thumbnail: Boolean,
+        reason: String,
     ): String? {
         if (!thumbnail && entity.partCount > 1) {
-            _downloadStatus.value = "Downloading '${entity.name}'…"
-            try {
-                val joined = downloadSplitToLocal(entity)
-                if (joined == null && lastDownloadError == null) {
-                    lastDownloadError =
-                        "The parts could not be joined/verified."
-                }
-                return joined
-            } finally {
-                _downloadStatus.value = null
+            _downloadBanner.value = DownloadBanner(
+                text = "Downloading '${entity.name}'…",
+                reason = reason,
+            )
+            val joined = downloadSplitToLocal(entity)
+            if (joined == null && lastDownloadError == null) {
+                lastDownloadError =
+                    "The parts could not be joined/verified."
             }
+            return joined
         }
         // Offline: grid thumbnails must fail fast to the local cache /
         // phone-original path, not stall 90 s per cell downloading.
@@ -4888,10 +5080,12 @@ class TelegramRepository(
         val client = requireClient()
         if (!thumbnail) {
             lastDownloadError = null
-            _downloadStatus.value =
-                TransferLogic.downloadProgressMessage(
+            _downloadBanner.value = DownloadBanner(
+                text = TransferLogic.downloadProgressMessage(
                     entity.name, 0, entity.sizeBytes,
-                )
+                ),
+                reason = reason,
+            )
         }
         try {
             // Main file: always start from a fresh message fetch.
@@ -4923,12 +5117,13 @@ class TelegramRepository(
                 totalBytes = if (thumbnail) 0 else entity.sizeBytes,
                 reportProgress = !thumbnail,
             )
-            if (file == null &&
+            if (file == null && !lastDownloadStoppedByUser &&
                 System.currentTimeMillis() - startedAt < 20_000
             ) {
                 // Fast failure = stale id / expired reference, not a
                 // dead network (that stalls). Refresh from the
-                // message once and retry with the fresh id.
+                // message once and retry with the fresh id. A user
+                // Pause/Cancel is never retried behind their back.
                 val fresh = freshFileIds(
                     entity.chatId, entity.messageId, entity.accountId,
                 )
@@ -5013,7 +5208,8 @@ class TelegramRepository(
             }
             return path
         } finally {
-            if (!thumbnail) _downloadStatus.value = null
+            // Banner lifecycle is owned by downloadToLocalLocked
+            // (paused state must survive this return).
         }
     }
 
@@ -5228,14 +5424,18 @@ class TelegramRepository(
 
     /**
      * Marks one file offline (downloads it) or online-only (deletes
-     * the local copy). Returns false when the download failed; the
-     * offline flag stays set so syncOfflineFiles retries, and the
-     * failure is surfaced instead of pretending success.
+     * the local copy). The tap itself is the consent, so this
+     * download starts at once on any network. Returns false when
+     * the download failed; the offline flag stays set and the
+     * background sync retries later under the 1.0.5 policy
+     * (Wi-Fi / consent prompt, never silent mobile data).
      */
     suspend fun setFileOffline(entity: FileEntity, offline: Boolean): Boolean {
         dao.setFileOffline(entity.accountId, entity.chatId, entity.messageId, offline)
         return if (offline) {
-            val path = runCatching { downloadToLocal(entity) }
+            val path = runCatching {
+                downloadToLocal(entity, reason = "For offline use")
+            }
                 .onFailure {
                     lastDownloadError = it.message
                     Diagnostics.log(
@@ -5271,12 +5471,47 @@ class TelegramRepository(
         val files = dao.filesInFolder(folder.accountId, folder.chatId)
             .filter { it.trashedAtMs == 0L }
         var failures = 0
-        for (file in files) {
+        // Explicit tap = consent for this run; banner Pause/Cancel
+        // control it like the sync job (shared flags, and a sync
+        // trigger meanwhile correctly finds a job already running).
+        val jobControlled = offline && !offlineSyncRunning
+        if (jobControlled) {
+            offlineSyncRunning = true
+            offlineSyncPauseRequested = false
+            offlineSyncCancelRequested = false
+        }
+        try {
+        for ((index, file) in files.withIndex()) {
             dao.setFileOffline(file.accountId, file.chatId, file.messageId, offline)
             if (offline) {
+                if (jobControlled &&
+                    !awaitOfflineSyncControl(index, files.size)
+                ) {
+                    failures += files.size - index
+                    break
+                }
                 _restoreProgress.value =
                     "Making '${folder.name}' available offline: ${file.name}"
-                val path = runCatching { downloadToLocal(file) }.getOrNull()
+                val reason = "Folder '${folder.name}' for offline " +
+                    "use (${index + 1} of ${files.size})"
+                var path = runCatching {
+                    downloadToLocal(file, reason = reason)
+                }.getOrNull()
+                while (path == null && jobControlled &&
+                    offlineSyncPauseRequested &&
+                    !offlineSyncCancelRequested
+                ) {
+                    if (!awaitOfflineSyncControl(index, files.size)) {
+                        break
+                    }
+                    path = runCatching {
+                        downloadToLocal(file, reason = reason)
+                    }.getOrNull()
+                }
+                if (jobControlled && offlineSyncCancelRequested) {
+                    failures += files.size - index
+                    break
+                }
                 if (path == null) failures++
             } else {
                 file.localPath?.takeIf { it.isNotBlank() }?.let { path ->
@@ -5286,6 +5521,16 @@ class TelegramRepository(
                     if (!deleted && File(path).exists()) failures++
                 }
                 dao.setLocalPath(file.accountId, file.chatId, file.messageId, "")
+            }
+        }
+        } finally {
+            if (jobControlled) {
+                offlineSyncRunning = false
+                offlineSyncPauseRequested = false
+                offlineSyncCancelRequested = false
+                _downloadBanner.value = null
+                downloadPauseRequested = false
+                downloadCancelRequested = false
             }
         }
         _restoreProgress.value = null
@@ -5299,58 +5544,263 @@ class TelegramRepository(
     }
 
     /**
-     * Downloads every offline-marked file whose local copy is
-     * missing or the wrong size. Size is verified here;
-     * downloadToLocal additionally SHA-256-verifies before calling
-     * a copy good, so a same-size corrupt copy is caught on open
-     * and re-downloaded then.
+     * Offline-marked files whose local copy is missing or the
+     * wrong size. Size is verified here; downloadToLocal
+     * additionally SHA-256-verifies before calling a copy good, so
+     * a same-size corrupt copy is caught on open and re-downloaded
+     * then (that open is a user tap, so it needs no consent).
      */
-    suspend fun syncOfflineFiles() {
-        if (offlineSyncRunning) return
-        offlineSyncRunning = true
-        try {
-            syncOfflineFilesLocked()
-        } finally {
-            offlineSyncRunning = false
-        }
-    }
-
-    /** Marks already-downloaded files offline (1.0.4 backfill). */
-    suspend fun backfillOfflineFlags() {
-        runCatching {
-            val marked = dao.backfillOfflineFromLocalPath(accountStamp())
-            if (marked > 0) {
-                Diagnostics.log(
-                    "offline",
-                    "backfilled offline flag for $marked file(s) " +
-                        "that already had a local copy",
-                )
-            }
-        }
-    }
-
-    private suspend fun syncOfflineFilesLocked() {
-        backfillOfflineFlags()
+    private suspend fun pendingOfflineFiles(): List<FileEntity> {
         val accountId = accountStamp()
-        val folders = dao.foldersForAccount(accountId)
-        for (folder in folders) {
+        val pending = ArrayList<FileEntity>()
+        for (folder in dao.foldersForAccount(accountId)) {
             val files = dao.filesInFolder(accountId, folder.chatId)
-                .filter { it.trashedAtMs == 0L && (it.offline || folder.offline) }
+                .filter {
+                    it.trashedAtMs == 0L && (it.offline || folder.offline)
+                }
             for (file in files) {
                 val local = file.localPath?.takeIf { it.isNotBlank() }
                     ?.let { File(it) }
                 val sizeOk = local != null && local.exists() &&
                     local.length() > 0 &&
-                    (file.sizeBytes <= 0 || local.length() == file.sizeBytes)
-                if (!sizeOk) {
-                    Diagnostics.log(
-                        "offline",
-                        "auto-retry offline download '${file.name}'",
-                    )
-                    runCatching { downloadToLocal(file) }
-                }
+                    (file.sizeBytes <= 0 ||
+                        local.length() == file.sizeBytes)
+                if (!sizeOk) pending += file
             }
         }
+        _offlinePending.value =
+            OfflineSyncLogic.pendingOf(pending.map { it.sizeBytes })
+        return pending
+    }
+
+    /** Recompute the pending count/size for Settings; no download. */
+    suspend fun refreshOfflinePending() {
+        runCatching { pendingOfflineFiles() }
+    }
+
+    private fun offlinePromptKey(pending: OfflinePending): String =
+        "${accountStamp()}:${pending.count}:${pending.totalBytes}"
+
+    /**
+     * Background offline-copy sync (1.0.5 policy). Triggered at
+     * login and when the connection returns, but it no longer
+     * downloads silently: Wi-Fi only by default, mobile data (or
+     * Ask mode) shows a consent prompt with the pending count and
+     * size, Off never downloads in the background. Explicit
+     * consent via [confirmOfflineSyncDownload] always downloads.
+     *
+     * The 1.0.4 backfill that marked already-downloaded files
+     * offline is gone: the Offline list already counts a recorded
+     * local path (RestoreLogic.isOfflineAvailable), and marking
+     * the flag turned a file the user never asked to keep offline
+     * into a download obligation if its private copy was purged.
+     */
+    suspend fun syncOfflineFiles(userConsented: Boolean = false) {
+        if (offlineSyncRunning) return
+        offlineSyncRunning = true
+        try {
+            val pending = pendingOfflineFiles()
+            if (pending.isEmpty()) {
+                _offlineSyncPrompt.value = null
+                return
+            }
+            val summary =
+                OfflineSyncLogic.pendingOf(pending.map { it.sizeBytes })
+            val mode = offlineSyncSettings.mode.value
+            val (isWifi, isMobile) =
+                app.televault.backup.BackupScheduler
+                    .currentTransports(context)
+            val action = if (userConsented) {
+                OfflineSyncAction.Download
+            } else {
+                OfflineSyncLogic.decide(
+                    mode, isWifi, isMobile, pending.size,
+                )
+            }
+            Diagnostics.log(
+                "offline",
+                "sync check: ${pending.size} file(s), " +
+                    "${summary.totalBytes} bytes, mode=$mode " +
+                    "wifi=$isWifi mobile=$isMobile " +
+                    "consented=$userConsented -> $action",
+            )
+            when (action) {
+                OfflineSyncAction.Download -> {
+                    _offlineSyncPrompt.value = null
+                    runOfflineSync(pending)
+                }
+                OfflineSyncAction.AskUser -> {
+                    if (offlinePromptDismissedKey !=
+                        offlinePromptKey(summary)
+                    ) {
+                        _offlineSyncPrompt.value = OfflineSyncPrompt(
+                            pending = summary,
+                            message = OfflineSyncLogic.promptMessage(
+                                summary,
+                                onMobile = isMobile && !isWifi,
+                            ),
+                        )
+                    }
+                }
+                OfflineSyncAction.Disabled ->
+                    _offlineSyncPrompt.value = null
+                OfflineSyncAction.WaitForNetwork,
+                OfflineSyncAction.NothingPending -> Unit
+            }
+        } finally {
+            offlineSyncRunning = false
+            offlineSyncPauseRequested = false
+            offlineSyncCancelRequested = false
+        }
+    }
+
+    /** "Download now" on the consent prompt / Settings. */
+    fun confirmOfflineSyncDownload() {
+        _offlineSyncPrompt.value = null
+        offlinePromptDismissedKey = null
+        scope.launch {
+            // A just-finished run may still be unwinding; consent
+            // must not be dropped at the running guard.
+            while (offlineSyncRunning) delay(200)
+            runCatching { syncOfflineFiles(userConsented = true) }
+        }
+    }
+
+    /** "Later" on the consent prompt: do not nag for this set. */
+    fun dismissOfflineSyncPrompt() {
+        _offlineSyncPrompt.value?.let {
+            offlinePromptDismissedKey = offlinePromptKey(it.pending)
+        }
+        _offlineSyncPrompt.value = null
+    }
+
+    /** Settings changed the mode: re-check under the new policy. */
+    fun onOfflineSyncModeChanged() {
+        offlinePromptDismissedKey = null
+        if (offlineSyncSettings.mode.value ==
+            OfflineSyncMode.Off
+        ) {
+            _offlineSyncPrompt.value = null
+            return
+        }
+        scope.launch {
+            while (offlineSyncRunning) delay(200)
+            runCatching { syncOfflineFiles() }
+        }
+    }
+
+    /**
+     * The consented / Wi-Fi download run. Banner shows the reason
+     * and count; Pause stops the current file and waits, Resume
+     * continues (partial kept), Cancel stops and keeps what
+     * landed. Failures are reported with a Retry prompt, never
+     * silently retried on mobile data.
+     */
+    private suspend fun runOfflineSync(pending: List<FileEntity>) {
+        offlineSyncPauseRequested = false
+        offlineSyncCancelRequested = false
+        var failed = 0
+        var done = 0
+        for ((index, file) in pending.withIndex()) {
+            if (!awaitOfflineSyncControl(index, pending.size)) break
+            val reason = "For offline use " +
+                "(${index + 1} of ${pending.size})"
+            _downloadBanner.value = DownloadBanner(
+                text = "Downloading '${file.name}'…",
+                reason = reason,
+            )
+            var path = runCatching {
+                downloadToLocal(file, reason = reason)
+            }.getOrNull()
+            // Paused mid-file: wait, then retry the same file —
+            // TDLib kept the partial download.
+            while (path == null && offlineSyncPauseRequested &&
+                !offlineSyncCancelRequested
+            ) {
+                if (!awaitOfflineSyncControl(index, pending.size)) {
+                    break
+                }
+                path = runCatching {
+                    downloadToLocal(file, reason = reason)
+                }.getOrNull()
+            }
+            if (offlineSyncCancelRequested) break
+            if (path == null) {
+                failed++
+                Diagnostics.log(
+                    "offline",
+                    "offline download '${file.name}' failed: " +
+                        "$lastDownloadError",
+                )
+            } else {
+                done++
+            }
+        }
+        _downloadBanner.value = null
+        downloadPauseRequested = false
+        downloadCancelRequested = false
+        val remaining = runCatching { pendingOfflineFiles() }
+            .getOrDefault(emptyList())
+        Diagnostics.log(
+            "offline",
+            "sync run done: $done downloaded, $failed failed, " +
+                "cancelled=$offlineSyncCancelRequested, " +
+                "${remaining.size} still pending",
+        )
+        if (offlineSyncCancelRequested) {
+            // Respect the cancel for this pending set; Settings
+            // "Download now" can still start it explicitly.
+            if (remaining.isNotEmpty()) {
+                offlinePromptDismissedKey = offlinePromptKey(
+                    OfflineSyncLogic.pendingOf(
+                        remaining.map { it.sizeBytes },
+                    ),
+                )
+            }
+        } else if (failed > 0 && remaining.isNotEmpty()) {
+            val summary = OfflineSyncLogic.pendingOf(
+                remaining.map { it.sizeBytes },
+            )
+            val (wifiNow, mobileNow) =
+                app.televault.backup.BackupScheduler
+                    .currentTransports(context)
+            _offlineSyncPrompt.value = OfflineSyncPrompt(
+                pending = summary,
+                message = OfflineSyncLogic.failureMessage(
+                    failed, pending.size,
+                ) + " " + OfflineSyncLogic.promptMessage(
+                    summary, onMobile = mobileNow && !wifiNow,
+                ),
+            )
+        }
+    }
+
+    /** Waits out a Pause (banner shows Paused); false on Cancel. */
+    private suspend fun awaitOfflineSyncControl(
+        index: Int,
+        total: Int,
+    ): Boolean {
+        if (offlineSyncPauseRequested &&
+            !offlineSyncCancelRequested
+        ) {
+            _downloadBanner.value = DownloadBanner(
+                text = "Offline downloads paused " +
+                    "(file ${index + 1} of $total)",
+                reason = "For offline use",
+                paused = true,
+            )
+            while (offlineSyncPauseRequested &&
+                !offlineSyncCancelRequested
+            ) {
+                delay(300)
+            }
+            if (!offlineSyncCancelRequested) {
+                // Resume: the next downloadToLocal must not see a
+                // stale banner-pause flag and stop itself.
+                downloadPauseRequested = false
+            }
+        }
+        return !offlineSyncCancelRequested
     }
 
     /**
@@ -5457,8 +5907,10 @@ class TelegramRepository(
             }
 
             // Files an earlier restore already downloaded show in
-            // Offline files and are skipped below, not re-fetched.
-            backfillOfflineFlags()
+            // Offline files via their recorded local path and are
+            // skipped below, not re-fetched. (1.0.5: no backfill
+            // marking them offline — that created a background
+            // download obligation the user never asked for.)
             val folderNameByChat = folders.associate {
                 it.chatId to it.name
             }
@@ -5693,9 +6145,6 @@ class TelegramRepository(
                 )
             }
             if (already) {
-                dao.setFileOffline(
-                    file.accountId, file.chatId, file.messageId, true,
-                )
                 return RestoreOne.AlreadyThere
             }
         } else {
@@ -5705,15 +6154,14 @@ class TelegramRepository(
                 (file.sizeBytes <= 0 ||
                     local.length() == file.sizeBytes)
             ) {
-                dao.setFileOffline(
-                    file.accountId, file.chatId, file.messageId, true,
-                )
                 return RestoreOne.AlreadyThere
             }
         }
         restoreDownloading = true
         val path = try {
-            runCatching { downloadToLocal(file) }.getOrNull()
+            runCatching {
+                downloadToLocal(file, reason = "Restore download")
+            }.getOrNull()
         } finally {
             restoreDownloading = false
         }
@@ -5735,11 +6183,10 @@ class TelegramRepository(
                 RestoreOne.Failed
             }
         }
-        // Downloaded by restore = available offline, whichever
-        // destination the public copy went to.
-        dao.setFileOffline(
-            file.accountId, file.chatId, file.messageId, true,
-        )
+        // The recorded local path alone puts it in Offline files
+        // (isOfflineAvailable). Deliberately NOT marked offline:
+        // restore was consent to save it now, not a standing
+        // background re-download obligation (1.0.5).
         if (destination == RestoreDestination.AppOffline) {
             return RestoreOne.Saved
         }
@@ -5789,8 +6236,9 @@ class TelegramRepository(
         if (already) {
             return "'${file.name}' is already in $dir."
         }
-        val path = downloadToLocal(file)
-            ?: throw IllegalStateException(
+        val path = downloadToLocal(
+            file, reason = "Saving to phone folders",
+        ) ?: throw IllegalStateException(
                 lastDownloadError
                     ?: "Download failed. Check connection.",
             )
@@ -6169,7 +6617,7 @@ class TelegramRepository(
 
     companion object {
         const val TEST_CHANNEL_TITLE = "TeleVault: Phase0 Test"
-        const val APP_VERSION = "1.0.4"
+        const val APP_VERSION = "1.0.5"
         const val SEND_TIMEOUT_MS = 300_000L
         const val BUSY_WAIT_TIMEOUT_MS = 30 * 60_000L
         const val DOWNLOAD_STALL_MS = 90_000L

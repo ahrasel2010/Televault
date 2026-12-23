@@ -1199,6 +1199,7 @@ private fun MainScreen(
                     // save-to-folder): collected in its own
                     // composable so progress ticks do not
                     // recompose the whole screen.
+                    OfflineSyncPromptBanner(viewModel)
                     DownloadStatusBanner(viewModel)
                     if (notice != null) {
                         val noticeHasRetry by
@@ -1225,6 +1226,108 @@ private fun MainScreen(
             }
         }
         PillBottomNav(tab = tab, onSelect = { tab = it })
+    }
+}
+
+/**
+ * Settings → Offline downloads (1.0.5): when background offline
+ * copies may download. Default Wi-Fi only; mobile data always
+ * needs consent with the size shown. Pending count/size and an
+ * explicit Download now live here too.
+ */
+@Composable
+private fun OfflineSyncCard(viewModel: AppViewModel) {
+    val mode by viewModel.repository.offlineSyncSettings.mode
+        .collectAsState()
+    val pending by viewModel.repository.offlinePending
+        .collectAsState()
+    LaunchedEffect(Unit) {
+        viewModel.repository.refreshOfflinePending()
+    }
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(28.dp),
+    ) {
+        Column(
+            Modifier.padding(18.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                "Files you mark offline download at once when " +
+                    "you tap. This setting is only for copies " +
+                    "that are still missing later — they never " +
+                    "download silently on mobile data.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            app.televault.core.OfflineSyncMode.values()
+                .forEach { choice ->
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(16.dp))
+                            .clickable {
+                                viewModel.repository
+                                    .offlineSyncSettings
+                                    .setMode(choice)
+                                viewModel.repository
+                                    .onOfflineSyncModeChanged()
+                            }
+                            .padding(
+                                horizontal = 12.dp, vertical = 10.dp,
+                            ),
+                        verticalAlignment =
+                            Alignment.CenterVertically,
+                        horizontalArrangement =
+                            Arrangement.spacedBy(12.dp),
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                choice.label,
+                                style = MaterialTheme.typography
+                                    .titleMedium,
+                            )
+                            Text(
+                                choice.description,
+                                style = MaterialTheme.typography
+                                    .bodySmall,
+                                color = MaterialTheme.colorScheme
+                                    .onSurfaceVariant,
+                            )
+                        }
+                        if (choice == mode) {
+                            Text(
+                                "✓",
+                                style = MaterialTheme.typography
+                                    .titleMedium,
+                                color = MaterialTheme.colorScheme
+                                    .primary,
+                            )
+                        }
+                    }
+                }
+            val waiting = pending
+            Text(
+                when {
+                    waiting == null -> "Checking waiting files…"
+                    waiting.count == 0 ->
+                        "No offline files are waiting to download."
+                    else ->
+                        "${waiting.count} file(s) (" +
+                            formatBytes(waiting.totalBytes) +
+                            ") waiting to download."
+                },
+                style = MaterialTheme.typography.bodyMedium,
+            )
+            if (waiting != null && waiting.count > 0) {
+                Button(
+                    onClick = {
+                        viewModel.repository
+                            .confirmOfflineSyncDownload()
+                    },
+                ) { Text("Download now") }
+            }
+        }
     }
 }
 
@@ -3998,6 +4101,10 @@ private fun SettingsScreen(
     val foldersState by viewModel.folders.collectAsState()
     val trash by viewModel.trashFiles.collectAsState()
     val backup by viewModel.backupSettings.collectAsState()
+    val offlineSyncMode by viewModel.repository
+        .offlineSyncSettings.mode.collectAsState()
+    val offlinePending by viewModel.repository.offlinePending
+        .collectAsState()
     val accounts by viewModel.accounts.collectAsState()
     val vaultState by viewModel.vault.state.collectAsState()
     val liveFiles = (filesState ?: emptyList())
@@ -4033,6 +4140,7 @@ private fun SettingsScreen(
                 "dashboard" -> "Storage dashboard"
                 "trash" -> "Trash"
                 "offline" -> "Offline files"
+                "offlineSync" -> "Offline downloads"
                 "restore" -> "Restore"
                 "backup" -> "Auto Backup"
                 "theme" -> "Theme"
@@ -4071,6 +4179,7 @@ private fun SettingsScreen(
                 )
                 "trash" -> TrashCard(viewModel)
                 "offline" -> OfflineFilesCard(viewModel, offlineFiles, foldersState ?: emptyList())
+                "offlineSync" -> OfflineSyncCard(viewModel)
                 "restore" -> RestoreCard(viewModel)
                 "backup" -> AutoBackupCard(viewModel)
                 "theme" -> ThemePickerCard(themeChoice, onThemeChange)
@@ -4211,6 +4320,15 @@ private fun SettingsScreen(
                     formatBytes(offlineFiles.sumOf { it.sizeBytes }) +
                     " on this phone",
             ) { page = "offline" }
+            SettingsDivider()
+            ClassyRow(
+                Icons.Filled.Phone, "Offline downloads",
+                offlineSyncMode.label +
+                    (offlinePending?.takeIf { it.count > 0 }?.let {
+                        " · ${it.count} file(s) (" +
+                            formatBytes(it.totalBytes) + ") waiting"
+                    } ?: ""),
+            ) { page = "offlineSync" }
             SettingsDivider()
             ClassyRow(
                 Icons.Filled.Refresh, "Restore All",
@@ -5206,25 +5324,100 @@ private fun ThemePreview(
 }
 
 
-/** Slim live download-progress card; own collector, see MainScreen. */
+/**
+ * Slim live download card; own collector, see MainScreen.
+ * 1.0.5: shows WHY the file is downloading and Pause/Cancel —
+ * a bare progress line once left a 337.7 MB video downloading
+ * itself over mobile data with no reason and no stop button.
+ */
 @Composable
 private fun DownloadStatusBanner(viewModel: AppViewModel) {
-    val status by viewModel.repository.downloadStatus.collectAsState()
-    if (status != null) {
-        Card(modifier = Modifier.fillMaxWidth()) {
-            Row(
-                Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
+    val banner by viewModel.repository.downloadBanner.collectAsState()
+    val current = banner ?: return
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Row(
+            Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            if (!current.paused) {
                 CircularProgressIndicator(
                     modifier = Modifier.size(16.dp),
                     strokeWidth = 2.dp,
                 )
+            }
+            Column(Modifier.weight(1f)) {
                 Text(
-                    status!!,
-                    style = MaterialTheme.typography.bodySmall,
+                    current.reason,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
+                Text(
+                    current.text,
+                    style = MaterialTheme.typography.bodySmall,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            if (current.paused) {
+                TextButton(
+                    onClick = {
+                        viewModel.repository.resumeActiveDownload()
+                    },
+                ) { Text("Resume") }
+            } else {
+                TextButton(
+                    onClick = {
+                        viewModel.repository.pauseActiveDownload()
+                    },
+                ) { Text("Pause") }
+            }
+            TextButton(
+                onClick = {
+                    viewModel.repository.cancelActiveDownload()
+                },
+            ) { Text("Cancel") }
+        }
+    }
+}
+
+/**
+ * Consent prompt for background offline downloads (1.0.5):
+ * pending count + size, Download now / Later. This replaces the
+ * old silent auto-download on mobile data.
+ */
+@Composable
+private fun OfflineSyncPromptBanner(viewModel: AppViewModel) {
+    val prompt by viewModel.repository.offlineSyncPrompt
+        .collectAsState()
+    val current = prompt ?: return
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(
+            Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Text(
+                current.message,
+                style = MaterialTheme.typography.bodySmall,
+            )
+            Row(
+                horizontalArrangement = Arrangement.End,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                TextButton(
+                    onClick = {
+                        viewModel.repository
+                            .dismissOfflineSyncPrompt()
+                    },
+                ) { Text("Later") }
+                TextButton(
+                    onClick = {
+                        viewModel.repository
+                            .confirmOfflineSyncDownload()
+                    },
+                ) { Text("Download now") }
             }
         }
     }

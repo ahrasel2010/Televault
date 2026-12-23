@@ -252,7 +252,8 @@ class RegistryTest {
             )
         assertTrue(offline.contains("for offline use"))
         assertTrue(offline.contains("file not found"))
-        assertTrue(offline.contains("retry automatically"))
+        assertTrue(offline.contains("ask before downloading"))
+        assertTrue(!offline.contains("retry automatically"))
         val plain = app.televault.core.TransferLogic
             .downloadFailureMessage("a.jpg", null, offlineMarked = false)
         assertEquals("Could not download 'a.jpg'.", plain)

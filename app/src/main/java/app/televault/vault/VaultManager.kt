@@ -1922,7 +1922,9 @@ class VaultManager(
                         continue
                     }
                     val path = runCatching {
-                        repository.downloadToLocal(entity)
+                        repository.downloadToLocal(
+                            entity, reason = "Moving to Vault",
+                        )
                     }.getOrNull()
                     if (path == null) {
                         failed++

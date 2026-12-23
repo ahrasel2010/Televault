@@ -2,12 +2,14 @@ package app.televault
 
 import app.televault.data.ApiCredentials
 import app.televault.data.SecretCrypto
+import app.televault.td.AuthCodeLogic
 import app.televault.td.AuthState
 import app.televault.td.AuthStateMapper
 import org.drinkless.tdlib.TdApi
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import javax.crypto.KeyGenerator
@@ -40,19 +42,116 @@ class AuthStateMapperTest {
             null,
             60,
         )
-        val mapped = AuthStateMapper.map(TdApi.AuthorizationStateWaitCode(info))
+        val mapped = AuthStateMapper.map(
+            TdApi.AuthorizationStateWaitCode(info), nowMs = 1_000_000L,
+        )
         assertTrue(mapped is AuthState.WaitCode)
         mapped as AuthState.WaitCode
         assertTrue(!mapped.phoneMasked.contains("1712345678"))
         assertEquals(60, mapped.timeoutSeconds)
+        assertEquals(AuthCodeLogic.KIND_TELEGRAM, mapped.codeKind)
+        assertEquals(5, mapped.codeLength)
+        // nextType null: Telegram offers no resend at all.
+        assertNull(mapped.nextCodeKind)
+        assertEquals(1_060_000L, mapped.resendAvailableAtMs)
+    }
+
+    @Test
+    fun mapsWaitCodeNextTypeForResend() {
+        val info = TdApi.AuthenticationCodeInfo(
+            "+8801712345678",
+            TdApi.AuthenticationCodeTypeTelegramMessage(5),
+            TdApi.AuthenticationCodeTypeSms(5),
+            45,
+        )
+        val mapped = AuthStateMapper.map(
+            TdApi.AuthorizationStateWaitCode(info), nowMs = 0L,
+        ) as AuthState.WaitCode
+        assertEquals(AuthCodeLogic.KIND_SMS, mapped.nextCodeKind)
+        assertEquals(45_000L, mapped.resendAvailableAtMs)
+    }
+
+    @Test
+    fun resendLabelCountsDownThenNamesMethod() {
+        assertNull(AuthCodeLogic.resendLabel(null, 0))
+        assertNull(AuthCodeLogic.resendLabel(null, 30))
+        assertEquals(
+            "Resend in 0:45",
+            AuthCodeLogic.resendLabel(AuthCodeLogic.KIND_SMS, 45),
+        )
+        assertEquals(
+            "Resend in 1:05",
+            AuthCodeLogic.resendLabel(AuthCodeLogic.KIND_SMS, 65),
+        )
+        assertEquals(
+            "Resend code by SMS",
+            AuthCodeLogic.resendLabel(AuthCodeLogic.KIND_SMS, 0),
+        )
+        assertEquals(
+            "Resend code in the Telegram app",
+            AuthCodeLogic.resendLabel(AuthCodeLogic.KIND_TELEGRAM, 0),
+        )
+    }
+
+    @Test
+    fun remainingSecondsCeilsToZeroOnlyWhenUnlocked() {
+        assertEquals(45, AuthCodeLogic.remainingSeconds(45_000L, 0L))
+        assertEquals(1, AuthCodeLogic.remainingSeconds(45_000L, 44_500L))
+        assertEquals(0, AuthCodeLogic.remainingSeconds(45_000L, 45_000L))
+        assertEquals(0, AuthCodeLogic.remainingSeconds(45_000L, 99_000L))
+    }
+
+    @Test
+    fun destinationTextNamesTelegramChat() {
+        val text = AuthCodeLogic.destinationText(
+            AuthCodeLogic.KIND_TELEGRAM, "+880****79",
+        )
+        assertTrue(text.contains("777000"))
+        assertTrue(text.contains("not an SMS"))
+        assertTrue(
+            AuthCodeLogic.destinationText(AuthCodeLogic.KIND_SMS, "+880****79")
+                .contains("SMS"),
+        )
+    }
+
+    @Test
+    fun friendlyErrorNeverShowsRawCode() {
+        val cantResend = AuthCodeLogic.friendlyError(
+            "[400] Authentication code can't be resend", null,
+        )
+        assertFalse(cantResend.contains("[400]"))
+        assertTrue(cantResend.contains("won't send a new code yet"))
+        assertTrue(
+            AuthCodeLogic.friendlyError("[400] PHONE_CODE_INVALID", null)
+                .contains("Wrong code"),
+        )
+        assertTrue(
+            AuthCodeLogic.friendlyError("[400] PHONE_CODE_EXPIRED", null)
+                .contains("expired"),
+        )
+        val flood = AuthCodeLogic.friendlyError("[420] FLOOD_WAIT_125", 125)
+        assertTrue(flood.contains("2 minutes 5 seconds"))
+        assertFalse(flood.contains("FLOOD_WAIT"))
+        val unknown = AuthCodeLogic.friendlyError("[400] SOMETHING_NEW", null)
+        assertFalse(unknown.contains("[400]"))
+        assertTrue(unknown.contains("SOMETHING_NEW"))
+    }
+
+    @Test
+    fun formatWaitReadsNaturally() {
+        assertEquals("45 seconds", AuthCodeLogic.formatWait(45))
+        assertEquals("3 minutes", AuthCodeLogic.formatWait(180))
+        assertEquals("1 hours 5 minutes", AuthCodeLogic.formatWait(3900))
     }
 
     @Test
     fun mapsWaitPasswordHint() {
         val mapped = AuthStateMapper.map(
-            TdApi.AuthorizationStateWaitPassword("my hint", false, false, ""),
+            TdApi.AuthorizationStateWaitPassword("my hint", true, false, "a***@x.com"),
         )
-        assertEquals(AuthState.WaitPassword("my hint"), mapped)
+        assertEquals(
+            AuthState.WaitPassword("my hint", true, "a***@x.com"), mapped,
+        )
     }
 
     @Test

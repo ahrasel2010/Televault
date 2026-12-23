@@ -112,6 +112,15 @@ class TelegramRepository(
     private var client: TdClient? = null
     private var credentials: ApiCredentials? = null
 
+    /**
+     * One-shot callback for "use a different number": after LogOut
+     * destroys the half-finished session and the client reaches
+     * Closed, the caller restarts login with the same API keys.
+     * Without this the only way out of a wrong number was Reset
+     * setup, which also wipes the saved api_id/api_hash.
+     */
+    @Volatile private var pendingLoginRestart: (() -> Unit)? = null
+
     /** Account slot the running TDLib client belongs to. */
     private val _activeSlot = MutableStateFlow(AccountStore.activeSlot(context))
     val activeSlot: StateFlow<String> = _activeSlot.asStateFlow()
@@ -552,18 +561,28 @@ class TelegramRepository(
         foldersScanned = false
         _connection.value = "Not connected"
         Diagnostics.log("auth", "client closed; ready for a fresh login")
+        val restart = pendingLoginRestart
+        pendingLoginRestart = null
+        restart?.invoke()
     }
 
     // ---- Login actions (called from UI) ----
 
     fun submitPhoneNumber(phone: String) {
         _fatalError.value = null
+        val cleaned = phone.trim().replace(" ", "").replace("-", "")
+        if (cleaned.count { it.isDigit() } < 7) {
+            _fatalError.value =
+                "Enter the full phone number in international format, " +
+                    "e.g. +8801XXXXXXXXX."
+            return
+        }
         scope.launch {
             try {
                 Diagnostics.log("auth", "submitting phone ${Redactor.maskPhone(phone)}")
                 requireClient().send(
                     TdApi.SetAuthenticationPhoneNumber(
-                        phone.trim(),
+                        cleaned,
                         TdApi.PhoneNumberAuthenticationSettings(
                             false, false, false, false, false, null, emptyArray(),
                         ),
@@ -574,13 +593,17 @@ class TelegramRepository(
                 _fatalError.value = friendlyAuthError(e)
             } catch (e: Exception) {
                 Diagnostics.log("auth", "phone submit failed: ${e.message}")
-                _fatalError.value = "Could not submit phone number: ${e.message}"
+                _fatalError.value = AuthCodeLogic.friendlyError(e.message, null)
             }
         }
     }
 
     fun submitCode(code: String) {
         _fatalError.value = null
+        if (code.isBlank()) {
+            _fatalError.value = "Enter the code Telegram sent first."
+            return
+        }
         scope.launch {
             try {
                 requireClient().send(TdApi.CheckAuthenticationCode(code.trim()))
@@ -590,28 +613,94 @@ class TelegramRepository(
                 _fatalError.value = friendlyAuthError(e)
             } catch (e: Exception) {
                 Diagnostics.log("auth", "code check failed: ${e.message}")
-                _fatalError.value = "Telegram error: ${e.message}"
+                _fatalError.value = AuthCodeLogic.friendlyError(e.message, null)
             }
         }
     }
 
     fun resendCode() {
+        // Never ask Telegram for something it already told us it
+        // will refuse: no next type means no resend exists, and
+        // before the timeout it answers "[400] Authentication code
+        // can't be resend" (the 1.0.2 screenshot on a friend's
+        // phone). The UI hides/disables the button the same way;
+        // this guard keeps the promise even if a tap slips through.
+        val state = _authState.value as? AuthState.WaitCode
+        if (state != null && state.nextCodeKind == null) {
+            _fatalError.value =
+                "Telegram did not offer another way to send the code. " +
+                    AuthCodeLogic.destinationText(state.codeKind, state.phoneMasked) +
+                    " If that number is wrong, use a different number below."
+            return
+        }
+        if (state != null) {
+            val remaining = AuthCodeLogic.remainingSeconds(
+                state.resendAvailableAtMs, System.currentTimeMillis(),
+            )
+            if (remaining > 0) {
+                _fatalError.value =
+                    "Telegram won't send a new code yet — resend unlocks in " +
+                        "${AuthCodeLogic.formatCountdown(remaining)}. " +
+                        AuthCodeLogic.destinationText(state.codeKind, state.phoneMasked)
+                return
+            }
+        }
+        _fatalError.value = null
         scope.launch {
             try {
                 requireClient().send(TdApi.ResendAuthenticationCode(null))
                 Diagnostics.log("auth", "code resend requested")
+                // A fresh code is on its way; an earlier Problem
+                // (wrong/expired code) no longer applies.
+                _fatalError.value = null
+                // Success arrives as a fresh WaitCode state with the
+                // new delivery method and countdown.
             } catch (e: TdException) {
                 Diagnostics.log("auth", "resend failed: ${e.message}")
                 _fatalError.value = friendlyAuthError(e)
             } catch (e: Exception) {
                 Diagnostics.log("auth", "resend failed: ${e.message}")
-                _fatalError.value = "Telegram error: ${e.message}"
+                _fatalError.value = AuthCodeLogic.friendlyError(e.message, null)
+            }
+        }
+    }
+
+    /**
+     * Abandon this login attempt (wrong number, code never arrives)
+     * and go back to the phone-number step WITHOUT wiping the saved
+     * api_id/api_hash. LogOut destroys the half-finished TDLib
+     * session; onClosed then runs [onRestart] to start a fresh
+     * client. If LogOut itself fails, Close is the fallback — the
+     * restart still happens, though TDLib may then resume the same
+     * code step instead of the number step.
+     */
+    fun restartLogin(onRestart: () -> Unit) {
+        _fatalError.value = null
+        pendingLoginRestart = onRestart
+        scope.launch {
+            try {
+                Diagnostics.log("auth", "restarting login (different number)")
+                requireClient().send(TdApi.LogOut())
+            } catch (e: Exception) {
+                Diagnostics.log("auth", "logout for restart failed: ${e.message}; closing")
+                runCatching { requireClient().send(TdApi.Close()) }
+                    .onFailure {
+                        // No client to close: run the restart now so
+                        // the user is never stranded on this screen.
+                        val restart = pendingLoginRestart
+                        pendingLoginRestart = null
+                        restart?.invoke()
+                    }
             }
         }
     }
 
     fun submitPassword(password: String) {
         _fatalError.value = null
+        if (password.isEmpty()) {
+            _fatalError.value = "Enter your two-step verification password first."
+            return
+        }
         scope.launch {
             try {
                 requireClient().send(TdApi.CheckAuthenticationPassword(password))
@@ -621,7 +710,7 @@ class TelegramRepository(
                 _fatalError.value = friendlyAuthError(e)
             } catch (e: Exception) {
                 Diagnostics.log("auth", "password check failed: ${e.message}")
-                _fatalError.value = "Telegram error: ${e.message}"
+                _fatalError.value = AuthCodeLogic.friendlyError(e.message, null)
             }
         }
     }
@@ -743,22 +832,8 @@ class TelegramRepository(
         }
     }
 
-    private fun friendlyAuthError(e: TdException): String = when {
-        e.floodWaitSeconds != null ->
-            "Telegram rate limit: wait ${e.floodWaitSeconds} seconds, then try again. (${e.message})"
-        e.message?.contains("PHONE_NUMBER_INVALID") == true ->
-            "Invalid phone number. Use full international format, e.g. +8801XXXXXXXXX."
-        e.message?.contains("PHONE_CODE_INVALID") == true ->
-            "Wrong code. Check the code in Telegram/SMS and try again."
-        e.message?.contains("PHONE_CODE_EXPIRED") == true ->
-            "Code expired. Tap Resend code."
-        e.message?.contains("PASSWORD_HASH_INVALID") == true ->
-            "Wrong 2FA password."
-        e.message?.contains("API_ID_INVALID") == true ->
-            "api_id/api_hash rejected by Telegram. Reset setup and re-check them at my.telegram.org."
-        else -> "Telegram error: ${e.message}"
-    }
-
+    private fun friendlyAuthError(e: TdException): String =
+        AuthCodeLogic.friendlyError(e.message, e.floodWaitSeconds)
     /** Stamp for new Room rows: current account id or placeholder. */
     fun accountStamp(): String = AccountLogic.stamp(_me.value?.userId ?: 0)
 
@@ -5637,7 +5712,7 @@ class TelegramRepository(
 
     companion object {
         const val TEST_CHANNEL_TITLE = "TeleVault: Phase0 Test"
-        const val APP_VERSION = "1.0.2"
+        const val APP_VERSION = "1.0.3"
         const val SEND_TIMEOUT_MS = 300_000L
         const val BUSY_WAIT_TIMEOUT_MS = 30 * 60_000L
         const val DOWNLOAD_STALL_MS = 90_000L

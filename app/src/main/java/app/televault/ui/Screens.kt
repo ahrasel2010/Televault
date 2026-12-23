@@ -131,6 +131,7 @@ import app.televault.core.mediaKindOf
 import app.televault.data.ApiCredentials
 import app.televault.data.FileEntity
 import app.televault.data.FolderEntity
+import app.televault.td.AuthCodeLogic
 import app.televault.td.AuthState
 import app.televault.td.TransferPhase
 import kotlinx.coroutines.Dispatchers
@@ -315,8 +316,10 @@ fun TeleVaultApp(viewModel: AppViewModel) {
                     AuthState.Ready -> Box(Modifier.weight(1f)) {
                         MainScreen(viewModel, themeChoice, onThemeChange)
                     }
-                    AuthState.LoggingOut -> StatusCard("Logging out…")
-                    AuthState.Closing -> StatusCard("Closing…")
+                    AuthState.LoggingOut ->
+                        AuthStatusWithReset(viewModel, "Logging out…")
+                    AuthState.Closing ->
+                        AuthStatusWithReset(viewModel, "Closing…")
                     AuthState.Closed -> Column(
                         verticalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
@@ -627,10 +630,20 @@ private fun AuthAlternatives(
 @Composable
 private fun PhoneScreen(viewModel: AppViewModel) {
     var phone by remember { mutableStateOf("+880") }
+    var sending by remember { mutableStateOf(false) }
+    val fatalError by viewModel.repository.fatalError.collectAsState()
+    LaunchedEffect(fatalError) { if (fatalError != null) sending = false }
+    LaunchedEffect(sending) {
+        if (sending) { delay(30_000); sending = false }
+    }
     Card(modifier = Modifier.fillMaxWidth()) {
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text("Log in to Telegram", style = MaterialTheme.typography.titleMedium)
-            Text("Use your own Telegram account. Full international format:")
+            Text(
+                "Use your own Telegram account. Full international format. " +
+                    "Telegram usually sends the code inside the Telegram app " +
+                    "(official \"Telegram\" chat, 777000), not by SMS.",
+            )
             OutlinedTextField(
                 value = phone,
                 onValueChange = { phone = it },
@@ -640,9 +653,13 @@ private fun PhoneScreen(viewModel: AppViewModel) {
                 modifier = Modifier.fillMaxWidth(),
             )
             Button(
-                onClick = { viewModel.repository.submitPhoneNumber(phone) },
+                onClick = {
+                    sending = true
+                    viewModel.repository.submitPhoneNumber(phone)
+                },
+                enabled = !sending && phone.count { it.isDigit() } >= 7,
                 modifier = Modifier.fillMaxWidth(),
-            ) { Text("Send code") }
+            ) { Text(if (sending) "Sending code…" else "Send code") }
             ResetButton(viewModel)
         }
     }
@@ -650,38 +667,171 @@ private fun PhoneScreen(viewModel: AppViewModel) {
 
 @Composable
 private fun CodeScreen(viewModel: AppViewModel, state: AuthState.WaitCode) {
-    var code by remember { mutableStateOf("") }
+    // A resend replaces the state (new method + countdown); the
+    // typed code belongs to the old one, so reset with the state.
+    var code by remember(state.resendAvailableAtMs, state.codeKind) {
+        mutableStateOf("")
+    }
+    var checking by remember(state.resendAvailableAtMs, state.codeKind) {
+        mutableStateOf(false)
+    }
+    var resendTapped by remember(state.resendAvailableAtMs, state.codeKind) {
+        mutableStateOf(false)
+    }
+    var showChangeNumber by remember { mutableStateOf(false) }
+    val fatalError by viewModel.repository.fatalError.collectAsState()
+    LaunchedEffect(fatalError) {
+        if (fatalError != null) {
+            checking = false
+            resendTapped = false
+        }
+    }
+    LaunchedEffect(checking, resendTapped) {
+        if (checking || resendTapped) {
+            delay(30_000)
+            checking = false
+            resendTapped = false
+        }
+    }
+    // Live resend countdown from TDLib's timeout. Before 1.0.3 the
+    // button was always enabled and an early tap showed the raw
+    // "[400] Authentication code can't be resend".
+    var remaining by remember(state.resendAvailableAtMs) {
+        mutableStateOf(
+            AuthCodeLogic.remainingSeconds(
+                state.resendAvailableAtMs, System.currentTimeMillis(),
+            ),
+        )
+    }
+    LaunchedEffect(state.resendAvailableAtMs) {
+        while (true) {
+            remaining = AuthCodeLogic.remainingSeconds(
+                state.resendAvailableAtMs, System.currentTimeMillis(),
+            )
+            if (remaining <= 0) break
+            delay(500)
+        }
+    }
+    val resendLabel = AuthCodeLogic.resendLabel(state.nextCodeKind, remaining)
     Card(modifier = Modifier.fillMaxWidth()) {
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text("Enter the code", style = MaterialTheme.typography.titleMedium)
-            Text("${state.codeType} for ${state.phoneMasked}.")
+            Text(AuthCodeLogic.destinationText(state.codeKind, state.phoneMasked))
+            if (state.codeLength > 0) {
+                Text(
+                    "It is a ${state.codeLength}-digit code.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
             OutlinedTextField(
                 value = code,
-                onValueChange = { code = it.filter { ch -> ch.isDigit() } },
+                onValueChange = { input ->
+                    val digits = input.filter { ch -> ch.isDigit() }
+                    code = if (state.codeLength > 0) {
+                        digits.take(state.codeLength)
+                    } else {
+                        digits.take(10)
+                    }
+                },
                 label = { Text("Login code") },
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
             )
             Button(
-                onClick = { viewModel.repository.submitCode(code) },
+                onClick = {
+                    checking = true
+                    viewModel.repository.submitCode(code)
+                },
+                enabled = !checking &&
+                    if (state.codeLength > 0) {
+                        code.length == state.codeLength
+                    } else {
+                        code.length >= 4
+                    },
                 modifier = Modifier.fillMaxWidth(),
-            ) { Text("Log in") }
+            ) { Text(if (checking) "Checking…" else "Log in") }
+            if (resendLabel != null) {
+                OutlinedButton(
+                    onClick = {
+                        resendTapped = true
+                        viewModel.repository.resendCode()
+                    },
+                    enabled = remaining <= 0 && !resendTapped,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        if (resendTapped) "Requesting new code…" else resendLabel,
+                    )
+                }
+                if (remaining > 0 && state.nextCodeKind != null) {
+                    Text(
+                        "No code yet? Check where it was sent above first. " +
+                            "When the countdown ends, a new code can be sent " +
+                            "${AuthCodeLogic.methodName(state.nextCodeKind)}.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            } else {
+                Text(
+                    "Telegram did not offer another way to send this code, " +
+                        "so there is no resend for it. If it never arrives, " +
+                        "check the number is right and start over below.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
             OutlinedButton(
-                onClick = { viewModel.repository.resendCode() },
+                onClick = { showChangeNumber = true },
                 modifier = Modifier.fillMaxWidth(),
-            ) { Text("Resend code") }
+            ) { Text("Wrong number? Use a different number") }
             ResetButton(viewModel)
         }
+    }
+    if (showChangeNumber) {
+        AlertDialog(
+            onDismissRequest = { showChangeNumber = false },
+            title = { Text("Use a different number?") },
+            text = {
+                Text(
+                    "This login attempt ends and the code stops working. " +
+                        "Your saved api_id/api_hash stay on this phone — " +
+                        "you only enter the phone number again.",
+                )
+            },
+            confirmButton = {
+                Button(onClick = {
+                    showChangeNumber = false
+                    viewModel.useDifferentNumber()
+                }) { Text("Start over") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showChangeNumber = false }) {
+                    Text("Cancel")
+                }
+            },
+        )
     }
 }
 
 @Composable
 private fun PasswordScreen(viewModel: AppViewModel, state: AuthState.WaitPassword) {
     var password by remember { mutableStateOf("") }
+    var checking by remember { mutableStateOf(false) }
+    val fatalError by viewModel.repository.fatalError.collectAsState()
+    LaunchedEffect(fatalError) { if (fatalError != null) checking = false }
+    LaunchedEffect(checking) {
+        if (checking) { delay(30_000); checking = false }
+    }
     Card(modifier = Modifier.fillMaxWidth()) {
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text("Two-step verification", style = MaterialTheme.typography.titleMedium)
+            Text(
+                "This Telegram account has a two-step verification " +
+                    "password. Enter it to finish logging in.",
+            )
             if (state.hint.isNotBlank()) Text("Hint: ${state.hint}")
             OutlinedTextField(
                 value = password,
@@ -692,9 +842,32 @@ private fun PasswordScreen(viewModel: AppViewModel, state: AuthState.WaitPasswor
                 modifier = Modifier.fillMaxWidth(),
             )
             Button(
-                onClick = { viewModel.repository.submitPassword(password) },
+                onClick = {
+                    checking = true
+                    viewModel.repository.submitPassword(password)
+                },
+                enabled = !checking && password.isNotEmpty(),
                 modifier = Modifier.fillMaxWidth(),
-            ) { Text("Continue") }
+            ) { Text(if (checking) "Checking…" else "Continue") }
+            if (state.hasRecoveryEmail) {
+                Text(
+                    "Forgot the password? A recovery code can be sent to " +
+                        "${state.recoveryEmailPattern.ifBlank { "your recovery email" }} " +
+                        "from the official Telegram app: Settings → Privacy " +
+                        "and Security → Two-Step Verification → Forgot " +
+                        "password. Reset it there, then come back here.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            } else {
+                Text(
+                    "Forgot the password? Recover it in the official " +
+                        "Telegram app (Settings → Privacy and Security → " +
+                        "Two-Step Verification), then come back here.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
             ResetButton(viewModel)
         }
     }

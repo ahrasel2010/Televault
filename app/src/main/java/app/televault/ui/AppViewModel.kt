@@ -351,6 +351,15 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         resolveCredentials().first?.let { repository.start(it) }
     }
 
+    /**
+     * Wrong number / code never arrives: abandon this login attempt
+     * and return to the phone-number step, keeping the saved
+     * api_id/api_hash (Reset setup is the one that wipes them).
+     */
+    fun useDifferentNumber() {
+        repository.restartLogin { restartClient() }
+    }
+
     fun resetSetup() {
         vault.lock()
         repository.resetEverything {

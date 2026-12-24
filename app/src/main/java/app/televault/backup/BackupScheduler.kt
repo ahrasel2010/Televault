@@ -4,6 +4,9 @@ import android.content.Context
 import android.database.ContentObserver
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
+import android.content.Intent
+import android.content.IntentFilter
+import android.os.BatteryManager
 import android.os.Handler
 import android.os.Looper
 import android.provider.MediaStore
@@ -31,6 +34,12 @@ import java.util.concurrent.TimeUnit
  * - Periodic work carries the schedule + constraints (network, charging).
  *   If the conditions are not met at the due time, WorkManager does not
  *   drop the run: it waits and runs when they are met.
+ * - 1.0.6: that alone proved fragile (daily run silent for 9 days).
+ *   App-start refresh KEEPs the existing timer instead of re-planning
+ *   it on every open, an hourly unconstrained watchdog plus
+ *   foreground checks evaluate "overdue?", and an overdue run is
+ *   queued as constrained one-time work so it fires the moment the
+ *   user's conditions clear.
  * - WorkManager survives app kill and phone restart by itself (it keeps
  *   its own boot receiver), so no RECEIVE_BOOT_COMPLETED handling is
  *   needed in the app.
@@ -44,6 +53,8 @@ import java.util.concurrent.TimeUnit
 object BackupScheduler {
     const val PERIODIC_WORK_NAME = "televault-auto-backup"
     const val NOW_WORK_NAME = "televault-backup-now"
+    const val DUE_WORK_NAME = "televault-backup-due"
+    const val WATCHDOG_WORK_NAME = "televault-backup-watchdog"
     const val INPUT_MANUAL = "manual"
 
     private var observer: ContentObserver? = null
@@ -75,6 +86,8 @@ object BackupScheduler {
         val workManager = WorkManager.getInstance(context.applicationContext)
         if (!settings.enabled) {
             workManager.cancelUniqueWork(PERIODIC_WORK_NAME)
+            workManager.cancelUniqueWork(DUE_WORK_NAME)
+            workManager.cancelUniqueWork(WATCHDOG_WORK_NAME)
             unregisterObserver(context)
             Diagnostics.log("backup", "auto backup off; periodic work cancelled")
             return
@@ -87,15 +100,39 @@ object BackupScheduler {
             if (flexMs > 0) flexMs else intervalMs - 1, TimeUnit.MILLISECONDS,
         )
             .setConstraints(constraints(settings, manual = false))
-            .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 15, TimeUnit.MINUTES)
+            .setBackoffCriteria(BackoffPolicy.LINEAR, 15, TimeUnit.MINUTES)
             .addTag(PERIODIC_WORK_NAME)
         workManager.enqueueUniquePeriodicWork(
             PERIODIC_WORK_NAME,
-            // UPDATE applies new interval/constraints (including
-            // after a backup-target change) without cancelling a
-            // run that is already executing.
-            ExistingPeriodicWorkPolicy.UPDATE,
+            // App start (resetTimer=false) must KEEP the existing plan
+            // and its timer. Before 1.0.6 this always used UPDATE and
+            // ignored resetTimer, so every app open re-planned the
+            // daily work — with the app opened daily, the 24h timer
+            // could be pushed back forever and the run never fired
+            // (last backup 15 Dec, still "about now" on 24 Dec).
+            // Only a real settings change re-plans from now.
+            if (resetTimer) {
+                ExistingPeriodicWorkPolicy.CANCEL_AND_REENQUEUE
+            } else {
+                ExistingPeriodicWorkPolicy.KEEP
+            },
             builder.build(),
+        )
+        // Hourly watchdog with NO constraints: it only evaluates
+        // "due + conditions met?" and enqueues the real run. The
+        // daily periodic alone is one fragile timer (flex window,
+        // UNMETERED gating, HyperOS deferral); the watchdog gives
+        // the due run many more chances to start.
+        val watchdog = PeriodicWorkRequestBuilder<BackupWatchdogWorker>(
+            1, TimeUnit.HOURS, 15, TimeUnit.MINUTES,
+        )
+            .setBackoffCriteria(BackoffPolicy.LINEAR, 15, TimeUnit.MINUTES)
+            .addTag(WATCHDOG_WORK_NAME)
+            .build()
+        workManager.enqueueUniquePeriodicWork(
+            WATCHDOG_WORK_NAME,
+            ExistingPeriodicWorkPolicy.KEEP,
+            watchdog,
         )
         if (settings.schedule == BackupSchedule.Immediately) {
             registerObserver(context)
@@ -107,12 +144,100 @@ object BackupScheduler {
             "scheduled: ${settings.schedule.label}, ${settings.network.label}, " +
                 "chargingOnly=${settings.chargingOnly}, resetTimer=$resetTimer",
         )
+        if (resetTimer) {
+            // Conditions may have changed: drop any due-work queued
+            // under the old constraints and re-evaluate from scratch.
+            workManager.cancelUniqueWork(DUE_WORK_NAME)
+            checkDue(context, source = "settings-change")
+        }
+    }
+
+    /**
+     * The overdue safety net, called on app start, on every
+     * foreground return, hourly by the watchdog, and after a
+     * settings change. If a run is due, a constrained one-time run
+     * is queued (KEEP: never duplicates): WorkManager fires it the
+     * moment the user's network/charging conditions are met, instead
+     * of waiting for the next daily flex window. Every decision is
+     * logged with its reason.
+     */
+    fun checkDue(context: Context, source: String) {
+        val settings = BackupSettingsStore.get(context).refresh()
+        if (!settings.enabled) {
+            Diagnostics.log("backup", "due-check ($source): auto backup off")
+            return
+        }
+        val now = System.currentTimeMillis()
+        val dueAt = BackupLogic.dueAtMs(settings.schedule, settings.lastRunFinishedMs)
+        if (!BackupLogic.isDue(settings.schedule, settings.lastRunFinishedMs, now)) {
+            Diagnostics.log(
+                "backup",
+                "due-check ($source): not due yet (dueAt=$dueAt, now=$now)",
+            )
+            return
+        }
+        if (settings.paused) {
+            Diagnostics.log("backup", "due-check ($source): overdue but paused by user")
+            return
+        }
+        if (BackupProgress.state.value.running) {
+            Diagnostics.log("backup", "due-check ($source): overdue, run already active")
+            return
+        }
+        if (!BackupLogic.autoAttemptAllowed(settings.lastAttemptMs, now)) {
+            Diagnostics.log(
+                "backup",
+                "due-check ($source): overdue, last attempt " +
+                    "${(now - settings.lastAttemptMs) / 60_000} min ago; " +
+                    "waiting for the attempt gap / queued due-work",
+            )
+            return
+        }
+        val (isWifi, isMobile) = currentTransports(context)
+        val waits = BackupLogic.waitingFor(
+            network = settings.network,
+            chargingOnly = settings.chargingOnly,
+            paused = false,
+            isWifi = isWifi,
+            isMobile = isMobile,
+            isCharging = isCharging(context),
+        )
+        val request = OneTimeWorkRequestBuilder<BackupWorker>()
+            .setConstraints(constraints(settings, manual = false))
+            .setBackoffCriteria(BackoffPolicy.LINEAR, 15, TimeUnit.MINUTES)
+            .setInputData(workDataOf(INPUT_MANUAL to false))
+            .addTag(DUE_WORK_NAME)
+            .build()
+        WorkManager.getInstance(context.applicationContext)
+            .enqueueUniqueWork(DUE_WORK_NAME, ExistingWorkPolicy.KEEP, request)
+        Diagnostics.log(
+            "backup",
+            "due-check ($source): OVERDUE since $dueAt; due-work queued " +
+                "(wifi=$isWifi mobile=$isMobile " +
+                "charging=${isCharging(context)} " +
+                "waitingFor=${waits.map { BackupLogic.waitLabel(it) }})",
+        )
+    }
+
+    /** True while plugged in (charging or full on charger). */
+    fun isCharging(context: Context): Boolean {
+        val battery = context.applicationContext.registerReceiver(
+            null, IntentFilter(Intent.ACTION_BATTERY_CHANGED),
+        ) ?: return false
+        val plugged = battery.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0)
+        val status = battery.getIntExtra(BatteryManager.EXTRA_STATUS, -1)
+        return plugged != 0 ||
+            status == BatteryManager.BATTERY_STATUS_CHARGING ||
+            status == BatteryManager.BATTERY_STATUS_FULL
     }
 
     /** App-start refresh: restore the plan if WorkManager lost it (force-stop etc.). */
     fun refresh(context: Context) {
         val settings = BackupSettingsStore.get(context).refresh()
         apply(context, settings, resetTimer = false)
+        // An overdue backup must not wait for the periodic timer:
+        // opening the app is itself a chance to run it.
+        checkDue(context, source = "app-start")
     }
 
     /**
@@ -155,6 +280,8 @@ object BackupScheduler {
         val workManager = WorkManager.getInstance(context.applicationContext)
         workManager.cancelUniqueWork(PERIODIC_WORK_NAME)
         workManager.cancelUniqueWork(NOW_WORK_NAME)
+        workManager.cancelUniqueWork(DUE_WORK_NAME)
+        workManager.cancelUniqueWork(WATCHDOG_WORK_NAME)
         BackupProgress.cancelRequested.set(true)
         unregisterObserver(context)
     }

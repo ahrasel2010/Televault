@@ -32,23 +32,76 @@ class BackupScheduleTest {
     }
 
     @Test
-    fun nextEstimate() {
+    fun dueAtAndOverdue() {
         val day = 24L * 60 * 60 * 1000
-        // Never ran: first window ends one interval after enabling.
-        assertEquals(
-            1_000L + day,
-            BackupLogic.nextBackupEstimateMs(BackupSchedule.Daily, 0, 1_000),
+        // Never ran: due immediately, not one interval after enabling.
+        assertEquals(0L, BackupLogic.dueAtMs(BackupSchedule.Daily, 0))
+        assertTrue(BackupLogic.isDue(BackupSchedule.Daily, 0, 1_000))
+        // Ran 9 days ago on a daily schedule: overdue since day 10,
+        // and the due time stays in the past so the screen can say
+        // "overdue since …" instead of clamping to "about now".
+        assertEquals(10 * day, BackupLogic.dueAtMs(BackupSchedule.Daily, 9 * day))
+        assertTrue(BackupLogic.isDue(BackupSchedule.Daily, 9 * day, 18 * day))
+        // Ran an hour ago: not due until a day after the run.
+        assertFalse(
+            BackupLogic.isDue(BackupSchedule.Daily, 5 * day, 5 * day + 3_600_000),
         )
-        // Ran a day ago on daily schedule: due now, not in the past.
-        assertEquals(
-            10 * day,
-            BackupLogic.nextBackupEstimateMs(BackupSchedule.Daily, 9 * day, 10 * day),
-        )
-        // Ran an hour ago: next is a day after the run.
         assertEquals(
             5 * day + day,
-            BackupLogic.nextBackupEstimateMs(BackupSchedule.Daily, 5 * day, 5 * day + 3_600_000),
+            BackupLogic.dueAtMs(BackupSchedule.Daily, 5 * day),
         )
+    }
+
+    @Test
+    fun waitingForNamesTheBlocker() {
+        // The 2026-12-24 screenshot: Daily, Wi-Fi only, charging OFF,
+        // Wi-Fi connected -> nothing blocks; the run must start.
+        assertEquals(
+            emptyList<BackupLogic.BackupWait>(),
+            BackupLogic.waitingFor(
+                BackupNetwork.WifiOnly, chargingOnly = false, paused = false,
+                isWifi = true, isMobile = true, isCharging = false,
+            ),
+        )
+        // Wi-Fi only on mobile data: waiting for Wi-Fi, choice kept.
+        assertEquals(
+            listOf(BackupLogic.BackupWait.Wifi),
+            BackupLogic.waitingFor(
+                BackupNetwork.WifiOnly, chargingOnly = false, paused = false,
+                isWifi = false, isMobile = true, isCharging = true,
+            ),
+        )
+        // Charging-only on Wi-Fi but unplugged: charging is the blocker.
+        assertEquals(
+            listOf(BackupLogic.BackupWait.Charging),
+            BackupLogic.waitingFor(
+                BackupNetwork.WifiOnly, chargingOnly = true, paused = false,
+                isWifi = true, isMobile = false, isCharging = false,
+            ),
+        )
+        // Both blockers are named together.
+        assertEquals(
+            listOf(BackupLogic.BackupWait.Wifi, BackupLogic.BackupWait.Charging),
+            BackupLogic.waitingFor(
+                BackupNetwork.WifiOnly, chargingOnly = true, paused = false,
+                isWifi = false, isMobile = true, isCharging = false,
+            ),
+        )
+        assertEquals(
+            listOf(BackupLogic.BackupWait.Paused),
+            BackupLogic.waitingFor(
+                BackupNetwork.Any, chargingOnly = false, paused = true,
+                isWifi = true, isMobile = false, isCharging = true,
+            ),
+        )
+    }
+
+    @Test
+    fun autoAttemptGap() {
+        val now = 100L * 60 * 60 * 1000
+        assertTrue(BackupLogic.autoAttemptAllowed(0, now))
+        assertFalse(BackupLogic.autoAttemptAllowed(now - 10 * 60_000, now))
+        assertTrue(BackupLogic.autoAttemptAllowed(now - 31 * 60_000, now))
     }
 }
 

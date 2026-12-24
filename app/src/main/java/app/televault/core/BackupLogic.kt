@@ -55,18 +55,72 @@ object BackupLogic {
         return minOf(interval / 4, 6L * 60 * 60 * 1000)
     }
 
-    /** Rough "next backup" estimate for the UI; WorkManager decides the real moment. */
-    fun nextBackupEstimateMs(
-        schedule: BackupSchedule,
-        lastRunFinishedMs: Long,
-        nowMs: Long,
-    ): Long {
-        // Never ran: first periodic window ends one interval after enabling.
-        if (lastRunFinishedMs <= 0) return nowMs + periodicIntervalMs(schedule)
-        val next = lastRunFinishedMs + periodicIntervalMs(schedule)
-        // Overdue (constraints were not met): it runs at the next good window.
-        return maxOf(next, nowMs)
+    /**
+     * When the next scheduled run becomes due. Never ran = due right
+     * now (enabling Auto Backup must not wait a full interval for the
+     * first run). The result may be in the past: that is exactly how
+     * "overdue since …" is shown, instead of the old estimate that
+     * clamped overdue to "about now" forever and hid a 9-day stall
+     * behind a plausible-looking line (2026-12-24).
+     */
+    fun dueAtMs(schedule: BackupSchedule, lastRunFinishedMs: Long): Long =
+        if (lastRunFinishedMs <= 0) 0L
+        else lastRunFinishedMs + periodicIntervalMs(schedule)
+
+    fun isDue(schedule: BackupSchedule, lastRunFinishedMs: Long, nowMs: Long): Boolean =
+        nowMs >= dueAtMs(schedule, lastRunFinishedMs)
+
+    /** Why a due backup cannot start yet. Empty = conditions are met. */
+    enum class BackupWait {
+        Paused, Wifi, MobileData, AnyNetwork, Charging,
     }
+
+    /**
+     * The user's own network/charging choices, checked against the
+     * phone's current state. This never relaxes a choice: Wi-Fi only
+     * stays Wi-Fi only, it just names the blocker so the screen can
+     * say "waiting for Wi-Fi" instead of "about now".
+     */
+    fun waitingFor(
+        network: BackupNetwork,
+        chargingOnly: Boolean,
+        paused: Boolean,
+        isWifi: Boolean,
+        isMobile: Boolean,
+        isCharging: Boolean,
+    ): List<BackupWait> {
+        val waits = ArrayList<BackupWait>()
+        if (paused) waits += BackupWait.Paused
+        if (!networkAllowed(network, isWifi, isMobile)) {
+            waits += when (network) {
+                BackupNetwork.WifiOnly -> BackupWait.Wifi
+                BackupNetwork.MobileOnly -> BackupWait.MobileData
+                BackupNetwork.Any -> BackupWait.AnyNetwork
+            }
+        }
+        if (chargingOnly && !isCharging) waits += BackupWait.Charging
+        return waits
+    }
+
+    /** Human label for one blocker, for the status line. */
+    fun waitLabel(wait: BackupWait): String = when (wait) {
+        BackupWait.Paused -> "you to resume it (paused)"
+        BackupWait.Wifi -> "Wi-Fi"
+        BackupWait.MobileData -> "mobile data (Wi-Fi is connected instead)"
+        BackupWait.AnyNetwork -> "an internet connection"
+        BackupWait.Charging -> "charging"
+    }
+
+    /**
+     * Minimum gap between automatic due-check attempts. A worker that
+     * fails fast (TDLib not ready, scan failed) must not be re-enqueued
+     * by every app open in a tight loop; the watchdog re-checks hourly
+     * and the constrained due-work fires the moment conditions clear.
+     */
+    const val MIN_AUTO_ATTEMPT_GAP_MS = 30L * 60 * 1000
+
+    fun autoAttemptAllowed(lastAttemptMs: Long, nowMs: Long): Boolean =
+        lastAttemptMs <= 0 || nowMs - lastAttemptMs >= MIN_AUTO_ATTEMPT_GAP_MS
 
     /**
      * Whether the current network satisfies the user's choice.

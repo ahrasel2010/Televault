@@ -89,12 +89,43 @@ class BackupWorker(
         }
     }
 
+    /**
+     * Retry a transient blocker, but not forever: exponential/linear
+     * backoff on the periodic work was one way a daily backup stayed
+     * silent for days. After a few attempts this run ends and the
+     * watchdog/foreground due-check queues a fresh one, with the
+     * reason recorded either way.
+     */
+    private fun retryOrGiveUp(
+        settingsStore: app.televault.data.BackupSettingsStore,
+        reason: String,
+    ): Result {
+        Diagnostics.log(
+            "backup",
+            "attempt ended: $reason (runAttemptCount=$runAttemptCount, manual=$manual)",
+        )
+        settingsStore.recordAttempt(reason)
+        return if (runAttemptCount >= MAX_WORK_RETRIES) {
+            Diagnostics.log(
+                "backup",
+                "giving up this work request after $runAttemptCount retries; " +
+                    "watchdog/foreground due-check will queue a fresh run",
+            )
+            Result.success()
+        } else {
+            Result.retry()
+        }
+    }
+
     override suspend fun doWork(): Result {
         if (!BackupProgress.tryAcquireRun()) {
             // Retry, not success: a manual run that raced a finishing
             // worker must not be silently dropped.
             Diagnostics.log("backup", "another backup run is active; retrying later")
-            return Result.retry()
+            return retryOrGiveUp(
+                BackupSettingsStore.get(applicationContext),
+                "Another backup run was already active; will retry.",
+            )
         }
         // Guard released in finally below, whatever happens: a leaked
         // guard would silently skip every later backup in this process.
@@ -106,6 +137,8 @@ class BackupWorker(
             throw e
         }
         if (!settings.enabled && !manual) {
+            Diagnostics.log("backup", "attempt ended: auto backup is off")
+            settingsStore.recordAttempt("Auto Backup is off.")
             BackupProgress.releaseRun()
             return Result.success()
         }
@@ -113,6 +146,7 @@ class BackupWorker(
             // User paused Auto Backup; that survives restarts until
             // they resume (or tap Back up now, which is manual).
             Diagnostics.log("backup", "paused by user; skipping run")
+            settingsStore.recordAttempt("Paused by you; tap Resume to continue backup.")
             BackupProgress.releaseRun()
             return Result.success()
         }
@@ -136,7 +170,10 @@ class BackupWorker(
             throw e
         } catch (e: Exception) {
             Diagnostics.log("backup", "run failed: ${e.message}")
-            return Result.retry()
+            return retryOrGiveUp(
+                settingsStore,
+                "Backup attempt failed: ${e.message}. Will retry.",
+            )
         } finally {
             BackupProgress.update { it.copy(running = false, paused = false) }
             BackupNotifications.clearProgress(applicationContext)
@@ -160,7 +197,7 @@ class BackupWorker(
         if (BackupPermissions.mediaAccess(context) == MediaAccess.None) {
             val summary = "Backup waiting: photo/video permission not granted."
             Diagnostics.log("backup", summary)
-            settingsStore.update { it.copy(lastRunSummary = summary) }
+            settingsStore.recordAttempt(summary)
             if (manual) BackupNotifications.showDone(context, summary)
             return Result.success()
         }
@@ -175,7 +212,11 @@ class BackupWorker(
             BackupProgress.update {
                 it.copy(message = "Waiting for ${settings.network.label.lowercase()}…")
             }
-            return Result.retry()
+            return retryOrGiveUp(
+                settingsStore,
+                "Waiting for ${settings.network.label.lowercase()} " +
+                    "(your network choice); backup starts when it is available.",
+            )
         }
 
         // Auto Backup uploads into the chosen target account. If the
@@ -188,14 +229,13 @@ class BackupWorker(
             val summary = "Backup waiting: switch to the backup account in " +
                 "Settings, or it will run when the app is closed."
             Diagnostics.log("backup", summary)
-            settingsStore.update { it.copy(lastRunSummary = summary) }
-            return Result.retry()
+            return retryOrGiveUp(settingsStore, summary)
         }
         val secretStore = SecretStore(context, targetSlot)
         val (credentials, _) = CredentialResolver.resolve(secretStore)
         if (credentials == null) {
             val summary = "Backup waiting: finish TeleVault setup first."
-            settingsStore.update { it.copy(lastRunSummary = summary) }
+            settingsStore.recordAttempt(summary)
             return Result.success()
         }
         val repository = repository0
@@ -204,13 +244,16 @@ class BackupWorker(
             AuthState.Ready -> Unit
             AuthState.Starting, AuthState.WaitTdlibParameters -> {
                 Diagnostics.log("backup", "TDLib not ready yet; retrying later")
-                return Result.retry()
+                return retryOrGiveUp(
+                    settingsStore,
+                    "Telegram was not ready yet; backup will retry.",
+                )
             }
             else -> {
                 // Logged out / needs OTP etc.: stop safely, no retry loop.
                 val summary = "Backup waiting: log in to TeleVault to resume backup."
                 Diagnostics.log("backup", "$summary (auth=$auth)")
-                settingsStore.update { it.copy(lastRunSummary = summary) }
+                settingsStore.recordAttempt(summary)
                 if (manual) BackupNotifications.showDone(context, summary)
                 return Result.success()
             }
@@ -235,8 +278,7 @@ class BackupWorker(
             val summary = "Backup waiting: could not read your Telegram " +
                 "folders (${scanResult.exceptionOrNull()?.message}). Will retry."
             Diagnostics.log("backup", summary)
-            settingsStore.update { it.copy(lastRunSummary = summary) }
-            return Result.retry()
+            return retryOrGiveUp(settingsStore, summary)
         }
         // A previous run may have been killed mid-file.
         dao.resetUploadingBackupItemsForAccount(accountId)
@@ -500,14 +542,11 @@ class BackupWorker(
             }
         }
         Diagnostics.log("backup", "run finished: $summary")
-        val fullyDone = !cancelled && !stoppedForNetwork && !busyStopped &&
-            !accountSwitchedStop &&
-            failed == 0 && exhaustedCount == 0 && !partialAccess
-        if (fullyDone) {
-            settingsStore.recordRunFinished(summary)
-        } else {
-            settingsStore.update { it.copy(lastRunSummary = summary) }
-        }
+        // Stamp every completed queue pass, even a partial one: the
+        // summary says what remains, and the next due time counts
+        // from this run. Only stamping fully-clean runs froze "Last
+        // backup" 9 days back while 8 files kept failing (1.0.6).
+        settingsStore.recordRunFinished(summary)
         BackupProgress.update { it.copy(message = summary, currentFileName = "") }
         if (manual || uploaded > 0 || failed > 0) {
             BackupNotifications.showDone(context, summary)
@@ -523,7 +562,20 @@ class BackupWorker(
             }
         }
         return if (retryableFailure || stoppedForNetwork || accountSwitchedStop) {
-            Result.retry()
+            // Capped: after a few retries the watchdog/foreground
+            // due-check queues a fresh run instead of this request
+            // backing off for hours. recordRunFinished above already
+            // stamped the attempt, so re-queueing waits for the gap.
+            if (runAttemptCount >= MAX_WORK_RETRIES) {
+                Diagnostics.log(
+                    "backup",
+                    "run ended with retryable items after $runAttemptCount " +
+                        "retries; next due-check will continue the queue",
+                )
+                Result.success()
+            } else {
+                Result.retry()
+            }
         } else {
             Result.success()
         }
@@ -1676,6 +1728,9 @@ class BackupWorker(
 
         /** Auto-retries per item before only a manual run tries again. */
         const val MAX_AUTO_ATTEMPTS = 5
+
+        /** WorkManager retries per request before the due-check takes over. */
+        const val MAX_WORK_RETRIES = 3
         private const val MAX_CACHE_BYTES = 4_500_000_000L
         private const val STORAGE_MARGIN_BYTES = 200_000_000L
     }

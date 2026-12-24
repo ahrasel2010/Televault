@@ -42,6 +42,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import app.televault.backup.BackupPermissions
+import app.televault.backup.BackupScheduler
 import app.televault.backup.MediaAccess
 import app.televault.core.BackupLogic
 import app.televault.core.BackupNetwork
@@ -74,11 +75,15 @@ fun AutoBackupCard(viewModel: AppViewModel) {
         mutableStateOf(BackupPermissions.notificationsGranted(context))
     }
     var batteryExempt by remember { mutableStateOf(isBatteryExempt(context)) }
+    var transports by remember { mutableStateOf(BackupScheduler.currentTransports(context)) }
+    var charging by remember { mutableStateOf(BackupScheduler.isCharging(context)) }
 
     fun refreshPermissions() {
         mediaAccess = BackupPermissions.mediaAccess(context)
         notifications = BackupPermissions.notificationsGranted(context)
         batteryExempt = isBatteryExempt(context)
+        transports = BackupScheduler.currentTransports(context)
+        charging = BackupScheduler.isCharging(context)
         viewModel.refreshBackupSettings()
         viewModel.refreshSourceFolders()
     }
@@ -364,27 +369,76 @@ fun AutoBackupCard(viewModel: AppViewModel) {
                     if (counts.failed > 0) "  •  Failed: ${counts.failed}" else "",
             )
             Text(
-                "Last backup: " + if (settings.lastRunFinishedMs > 0) {
+                "Last backup run: " + if (settings.lastRunFinishedMs > 0) {
                     formatDateTime(settings.lastRunFinishedMs)
                 } else {
                     "never"
                 },
             )
-            if (settings.enabled) {
-                val next = BackupLogic.nextBackupEstimateMs(
-                    settings.schedule,
-                    settings.lastRunFinishedMs,
-                    System.currentTimeMillis(),
+            if (settings.enabled && !progress.running) {
+                val now = System.currentTimeMillis()
+                val dueAt = BackupLogic.dueAtMs(
+                    settings.schedule, settings.lastRunFinishedMs,
+                )
+                val waits = BackupLogic.waitingFor(
+                    network = settings.network,
+                    chargingOnly = settings.chargingOnly,
+                    paused = settings.paused,
+                    isWifi = transports.first,
+                    isMobile = transports.second,
+                    isCharging = charging,
                 )
                 Text(
-                    "Next backup: about ${formatDateTime(next)}" +
-                        " (when ${settings.network.label.lowercase()}" +
-                        if (settings.chargingOnly) " and charging" else "" +
-                        " conditions are met)",
+                    when {
+                        settings.paused ->
+                            "Auto Backup is paused and will not run until you tap Resume below."
+                        now >= dueAt && waits.isEmpty() ->
+                            "Backup is due" +
+                                if (dueAt > 0) {
+                                    " (overdue since ${formatDateTime(dueAt)})"
+                                } else {
+                                    ""
+                                } +
+                                " and your conditions are met — it will " +
+                                "start on its own. Tap Back up now to " +
+                                "start it immediately."
+                        now >= dueAt ->
+                            "Backup is overdue" +
+                                if (dueAt > 0) {
+                                    " since ${formatDateTime(dueAt)}"
+                                } else {
+                                    ""
+                                } +
+                                ". Waiting for: " +
+                                waits.joinToString(" and ") {
+                                    BackupLogic.waitLabel(it)
+                                } +
+                                ". It starts by itself when that is available; " +
+                                "your network/charging choice is unchanged."
+                        else ->
+                            "Next backup due ${formatDateTime(dueAt)}" +
+                                " (${settings.schedule.label.lowercase()}, " +
+                                settings.network.label.lowercase() +
+                                (if (settings.chargingOnly) {
+                                    ", only while charging"
+                                } else {
+                                    ""
+                                }) +
+                                "). If it is missed, it runs as soon as " +
+                                "those conditions are met."
+                    },
                     style = MaterialTheme.typography.bodySmall,
                 )
             }
-            if (settings.lastRunSummary.isNotBlank()) {
+            if (settings.lastAttemptMs > 0 &&
+                settings.lastAttemptOutcome.isNotBlank()
+            ) {
+                Text(
+                    "Last attempt: ${formatDateTime(settings.lastAttemptMs)} — " +
+                        settings.lastAttemptOutcome,
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            } else if (settings.lastRunSummary.isNotBlank()) {
                 Text(settings.lastRunSummary, style = MaterialTheme.typography.bodySmall)
             }
 
@@ -434,6 +488,12 @@ fun AutoBackupCard(viewModel: AppViewModel) {
                     }
                 }
             } else {
+                if (settings.paused) {
+                    Button(
+                        onClick = { viewModel.resumeBackup() },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) { Text("Resume Auto Backup") }
+                }
                 Button(
                     onClick = { viewModel.backUpNow() },
                     modifier = Modifier.fillMaxWidth(),

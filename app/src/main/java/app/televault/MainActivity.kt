@@ -6,6 +6,8 @@ import androidx.activity.compose.setContent
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.lifecycleScope
+import app.televault.backup.BackupScheduler
+import app.televault.core.Diagnostics
 import app.televault.td.TransferPhase
 import app.televault.ui.AppViewModel
 import app.televault.ui.TeleVaultApp
@@ -84,6 +86,12 @@ class MainActivity : FragmentActivity() {
             }
             val wasFirstResume = firstResume
             firstResume = false
+            // Overdue Auto Backup gets a chance on every foreground
+            // return, not only at the daily periodic window (1.0.6).
+            runCatching { BackupScheduler.checkDue(this, source = "foreground") }
+                .onFailure {
+                    Diagnostics.log("backup", "foreground due-check failed: ${it.message}")
+                }
             viewModel.repository.autoRefreshOnForeground(
                 force = awayMs >= 10_000L,
                 source = when {

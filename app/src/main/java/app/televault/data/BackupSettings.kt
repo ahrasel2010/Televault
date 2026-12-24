@@ -21,10 +21,19 @@ data class BackupSettings(
     val schedule: BackupSchedule = BackupSchedule.Daily,
     val network: BackupNetwork = BackupNetwork.WifiOnly,
     val chargingOnly: Boolean = true,
-    /** When a backup run last finished (0 = never). */
+    /** When a backup run last completed its queue pass (0 = never). */
     val lastRunFinishedMs: Long = 0,
     /** Human-readable result of the last run, for the Settings screen. */
     val lastRunSummary: String = "",
+    /** When a backup attempt last started (0 = never), run or early exit. */
+    val lastAttemptMs: Long = 0,
+    /**
+     * Why the last attempt ended the way it did ("waiting for Wi-Fi",
+     * "Telegram not ready yet", the run summary…). Before 1.0.6 early
+     * exits were invisible: the screen showed a stale last-backup date
+     * and "about now" while every attempt quietly gave up.
+     */
+    val lastAttemptOutcome: String = "",
     /**
      * Source folders the user unticked in Settings (folderKeys, see
      * BackupLogic.sourceFolderKey). Empty = every real folder backs up.
@@ -70,6 +79,8 @@ class BackupSettingsStore(
         chargingOnly = prefs.getBoolean(KEY_CHARGING, true),
         lastRunFinishedMs = prefs.getLong(KEY_LAST_RUN, 0),
         lastRunSummary = prefs.getString(KEY_LAST_SUMMARY, "") ?: "",
+        lastAttemptMs = prefs.getLong(KEY_LAST_ATTEMPT, 0),
+        lastAttemptOutcome = prefs.getString(KEY_LAST_OUTCOME, "") ?: "",
         // Copy: SharedPreferences string sets must not be mutated in place.
         excludedSourceFolders =
             prefs.getStringSet(KEY_EXCLUDED_FOLDERS, emptySet())?.toSet() ?: emptySet(),
@@ -100,6 +111,8 @@ class BackupSettingsStore(
             .putBoolean(KEY_CHARGING, next.chargingOnly)
             .putLong(KEY_LAST_RUN, next.lastRunFinishedMs)
             .putString(KEY_LAST_SUMMARY, next.lastRunSummary)
+            .putLong(KEY_LAST_ATTEMPT, next.lastAttemptMs)
+            .putString(KEY_LAST_OUTCOME, next.lastAttemptOutcome)
             .putStringSet(KEY_EXCLUDED_FOLDERS, next.excludedSourceFolders)
             .putBoolean(KEY_INCLUDE_SMALL, next.includeSmallPhotos)
             .putBoolean(KEY_PAUSED, next.paused)
@@ -110,11 +123,33 @@ class BackupSettingsStore(
         return next
     }
 
+    /**
+     * A run completed its queue pass. Recorded even when some files
+     * failed or remain: before 1.0.6 only a fully clean run stamped
+     * this, so with 8 repeatedly-failing files "Last backup" froze
+     * 9 days in the past and the schedule looked dead. The summary
+     * still says honestly what did not finish.
+     */
     fun recordRunFinished(summary: String) {
+        val now = System.currentTimeMillis()
         update {
             it.copy(
-                lastRunFinishedMs = System.currentTimeMillis(),
+                lastRunFinishedMs = now,
                 lastRunSummary = summary,
+                lastAttemptMs = now,
+                lastAttemptOutcome = summary,
+            )
+        }
+    }
+
+    /** An attempt started, or ended before/without a queue pass. */
+    fun recordAttempt(outcome: String) {
+        val now = System.currentTimeMillis()
+        update {
+            it.copy(
+                lastAttemptMs = now,
+                lastAttemptOutcome = outcome,
+                lastRunSummary = outcome,
             )
         }
     }
@@ -127,6 +162,8 @@ class BackupSettingsStore(
         private const val KEY_CHARGING = "charging_only"
         private const val KEY_LAST_RUN = "last_run_finished_ms"
         private const val KEY_LAST_SUMMARY = "last_run_summary"
+        private const val KEY_LAST_ATTEMPT = "last_attempt_ms"
+        private const val KEY_LAST_OUTCOME = "last_attempt_outcome"
         private const val KEY_EXCLUDED_FOLDERS = "excluded_source_folders"
         private const val KEY_INCLUDE_SMALL = "include_small_photos"
         private const val KEY_PAUSED = "paused"

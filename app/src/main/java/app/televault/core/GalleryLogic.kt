@@ -34,6 +34,41 @@ object GalleryLogic {
             mediaKindOf(mimeOf(it), nameOf(it)) == kind
     }
 
+    // ---- Offline files sections (1.0.9) ----
+
+    /**
+     * Offline files tabs: everything, then images, videos and
+     * documents apart — the three kinds never mix in their own
+     * section, and All is the only mixed view.
+     */
+    enum class OfflineSection(val label: String, val kind: MediaKind?) {
+        All("All", null),
+        Images("Images", MediaKind.Photo),
+        Videos("Videos", MediaKind.Video),
+        Documents("Documents", MediaKind.File),
+    }
+
+    /** Files belonging to one offline [section], order preserved. */
+    fun <T> offlineSection(
+        items: List<T>,
+        section: OfflineSection,
+        nameOf: (T) -> String,
+        mimeOf: (T) -> String,
+    ): List<T> {
+        val kind = section.kind ?: return items
+        return items.filter { mediaKindOf(mimeOf(it), nameOf(it)) == kind }
+    }
+
+    /** Count per offline section, for the tab labels. */
+    fun <T> offlineSectionCounts(
+        items: List<T>,
+        nameOf: (T) -> String,
+        mimeOf: (T) -> String,
+    ): Map<OfflineSection, Int> =
+        OfflineSection.entries.associateWith { section ->
+            offlineSection(items, section, nameOf, mimeOf).size
+        }
+
     /**
      * Whether a folder rescan may replace the local index rows.
      *

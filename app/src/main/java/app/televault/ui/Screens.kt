@@ -4556,95 +4556,440 @@ private fun SettingsSubScreen(
 }
 
 /**
- * Files kept on this phone for offline use. Lazy list (1.0.8):
- * the old card composed 100 rows eagerly inside a scrolling
- * Column and hid the rest behind "…and N more" — with 2000+
- * offline files the rest was unreachable and every thumbnail
- * decode competed at once. Now only visible rows compose, and
- * the whole list scrolls.
+ * Files kept on this phone for offline use (1.0.9): All / Images /
+ * Videos / Documents sections with counts, a fast-scroll slider
+ * with date bubble on the long lists, long-press multi-select
+ * (slim icon toolbar: select all, share, save to gallery, delete
+ * the phone copies, details), and a header card that collapses
+ * to one slim row as the items scroll up so content gets the
+ * space. Lazy grid/list throughout: with 2000+ offline files
+ * only visible items compose and thumbnails load through the
+ * same chain as the Cloud grid (1.0.8).
  */
-@OptIn(ExperimentalFoundationApi::class)
+@OptIn(ExperimentalFoundationApi::class, ExperimentalLayoutApi::class)
 @Composable
 private fun OfflineFilesCard(
     viewModel: AppViewModel,
     offlineFiles: List<FileEntity>,
     folders: List<FolderEntity>,
 ) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     var selected by remember { mutableStateOf<FileEntity?>(null) }
+    var detailsTarget by remember { mutableStateOf<FileEntity?>(null) }
+    var confirmRemoveSelected by remember { mutableStateOf(false) }
+    var busyAction by remember { mutableStateOf(false) }
     val folderNameByChat = remember(folders) {
         folders.associate { it.chatId to it.name }
     }
-    Card(
-        modifier = Modifier.fillMaxSize(),
-        shape = RoundedCornerShape(28.dp),
-    ) {
-        LazyColumn(
-            modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(18.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            item(key = "offline-header") {
-                Column(
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Text(
-                        "${offlineFiles.size} file(s) · " +
-                            formatBytes(
-                                offlineFiles.sumOf { it.sizeBytes },
-                            ),
-                        style = MaterialTheme.typography.titleMedium,
-                    )
-                    Text(
-                        "These files open without internet — tap " +
-                            "one to view it. Long-press (or ⋮) " +
-                            "removes only the copy on this phone; " +
-                            "the Telegram copy stays.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme
-                            .onSurfaceVariant,
-                    )
-                    if (offlineFiles.isEmpty()) {
-                        Text(
-                            "No offline files yet. Long-press a " +
-                                "file in Cloud or Search and " +
-                                "choose \"Offline on\".",
-                            style = MaterialTheme.typography
-                                .bodyMedium,
-                            color = MaterialTheme.colorScheme
-                                .onSurfaceVariant,
-                        )
-                    }
-                }
+
+    var sectionName by rememberSaveable {
+        mutableStateOf(
+            app.televault.core.GalleryLogic.OfflineSection.All.name,
+        )
+    }
+    val section =
+        app.televault.core.GalleryLogic.OfflineSection.entries
+            .firstOrNull { it.name == sectionName }
+            ?: app.televault.core.GalleryLogic.OfflineSection.All
+    val counts = remember(offlineFiles) {
+        app.televault.core.GalleryLogic.offlineSectionCounts(
+            offlineFiles, { it.name }, { it.mimeType },
+        )
+    }
+    val visible = remember(offlineFiles, section) {
+        app.televault.core.GalleryLogic.offlineSection(
+            offlineFiles, section, { it.name }, { it.mimeType },
+        )
+    }
+
+    fun fileKey(file: FileEntity) =
+        "${file.accountId}:${file.chatId}:${file.messageId}"
+
+    var marked by remember { mutableStateOf<Set<String>>(emptySet()) }
+    val markedFiles = remember(offlineFiles, marked) {
+        offlineFiles.filter { fileKey(it) in marked }
+    }
+    // Selection belongs to the section it was made in (Cloud rule).
+    LaunchedEffect(section) { marked = emptySet() }
+    BackHandler(enabled = marked.isNotEmpty()) { marked = emptySet() }
+
+    fun toggle(file: FileEntity) {
+        val key = fileKey(file)
+        marked = if (key in marked) marked - key else marked + key
+    }
+
+    fun shareSelected() {
+        if (busyAction || markedFiles.isEmpty()) return
+        busyAction = true
+        val targets = markedFiles
+        scope.launch {
+            val downloaded = ArrayList<Pair<FileEntity, String>>()
+            for (file in targets) {
+                val path = runCatching {
+                    viewModel.ensureDownloaded(file)
+                }.getOrNull()
+                if (path != null) downloaded += file to path
             }
-            items(
-                offlineFiles,
-                key = { "${it.accountId}:${it.chatId}:${it.messageId}" },
-            ) { file ->
-                OfflineFileRow(
-                    viewModel = viewModel,
-                    file = file,
-                    folderName = folderNameByChat[file.chatId],
-                    onOpen = { selected = file },
-                    onRemoveOffline = {
-                        viewModel.setFileOffline(file, false)
-                    },
-                    onSaveToGallery = {
-                        viewModel.saveToGallery(file)
+            busyAction = false
+            if (downloaded.isEmpty()) {
+                viewModel.showNotice(
+                    "Those files could not be prepared for sharing.",
+                )
+            } else {
+                shareFiles(
+                    context,
+                    downloaded.map { (file, path) ->
+                        path to file.mimeType
                     },
                 )
             }
         }
     }
+
+    fun openSelectedExternally() {
+        val file = markedFiles.singleOrNull() ?: return
+        if (busyAction) return
+        busyAction = true
+        scope.launch {
+            val path = runCatching {
+                viewModel.ensureDownloaded(file)
+            }.getOrNull()
+            busyAction = false
+            if (path != null) {
+                openExternally(context, path, file.mimeType)
+            } else {
+                viewModel.showNotice(
+                    "That file could not be prepared to open.",
+                )
+            }
+        }
+    }
+
+    val gridState = rememberLazyGridState()
+    val listState =
+        androidx.compose.foundation.lazy.rememberLazyListState()
+    val headerState = rememberCollapsingHeaderState {
+        if (section ==
+            app.televault.core.GalleryLogic.OfflineSection.Documents
+        ) {
+            Triple(
+                listState.firstVisibleItemIndex,
+                listState.firstVisibleItemScrollOffset,
+                listState.isScrollInProgress,
+            )
+        } else {
+            Triple(
+                gridState.firstVisibleItemIndex,
+                gridState.firstVisibleItemScrollOffset,
+                gridState.isScrollInProgress,
+            )
+        }
+    }
+    val scrolling = gridState.isScrollInProgress ||
+        listState.isScrollInProgress
+
+    Column(
+        Modifier.fillMaxSize(),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        CollapsingHeaderCard(
+            state = headerState,
+            title = "Offline files",
+            slimSubtitle = "${section.label} • ${visible.size} " +
+                "file(s) • " +
+                formatBytes(visible.sumOf { it.sizeBytes }),
+            expandLabel = "Show offline sections",
+            collapseLabel = "Hide offline sections",
+            slimActions = {
+                if (visible.isNotEmpty()) {
+                    HeaderIconButton(
+                        label = "Select all in ${section.label}",
+                        icon = SelectAllSelectionIcon,
+                        onClick = {
+                            marked =
+                                visible.map { fileKey(it) }.toSet()
+                        },
+                    )
+                }
+            },
+        ) {
+            Text(
+                "${offlineFiles.size} file(s) · " +
+                    formatBytes(offlineFiles.sumOf { it.sizeBytes }) +
+                    " on this phone. These open without internet. " +
+                    "Long-press to select; deleting here removes " +
+                    "only the copy on this phone — the Telegram " +
+                    "copy stays.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                app.televault.core.GalleryLogic.OfflineSection
+                    .entries.forEach { entry ->
+                        FilterChip(
+                            selected = section == entry,
+                            onClick = { sectionName = entry.name },
+                            label = {
+                                Text(
+                                    "${entry.label} " +
+                                        "(${counts[entry] ?: 0})",
+                                )
+                            },
+                        )
+                    }
+            }
+        }
+
+        if (markedFiles.isNotEmpty()) {
+            SelectionToolbar(
+                title = "${markedFiles.size} selected",
+                busy = busyAction,
+                collapseSignal = scrolling,
+                primary = listOf(
+                    SelectionAction(
+                        label = "Select all",
+                        icon = SelectAllSelectionIcon,
+                        onClick = {
+                            marked =
+                                visible.map { fileKey(it) }.toSet()
+                        },
+                    ),
+                    SelectionAction(
+                        label = "Share",
+                        icon = Icons.Filled.Share,
+                        enabled = !busyAction,
+                        onClick = { shareSelected() },
+                    ),
+                    SelectionAction(
+                        label = "Save to gallery",
+                        icon = DownloadSelectionIcon,
+                        enabled = !busyAction,
+                        onClick = {
+                            viewModel.saveFilesToGallery(markedFiles)
+                            marked = emptySet()
+                        },
+                    ),
+                    SelectionAction(
+                        label = "Delete offline copies",
+                        icon = Icons.Filled.Delete,
+                        destructive = true,
+                        enabled = !busyAction,
+                        onClick = { confirmRemoveSelected = true },
+                    ),
+                    SelectionAction(
+                        label = "Clear selection",
+                        icon = Icons.Filled.Close,
+                        onClick = { marked = emptySet() },
+                    ),
+                ),
+                more = listOf(
+                    SelectionAction(
+                        label = "Open",
+                        icon = OpenSelectionIcon,
+                        enabled = markedFiles.size == 1,
+                        onClick = {
+                            selected = markedFiles.firstOrNull()
+                        },
+                    ),
+                    SelectionAction(
+                        label = "Open externally",
+                        icon = Icons.Filled.Send,
+                        enabled = !busyAction &&
+                            markedFiles.size == 1,
+                        onClick = { openSelectedExternally() },
+                    ),
+                    SelectionAction(
+                        label = "Details",
+                        icon = Icons.Filled.Info,
+                        enabled = markedFiles.size == 1,
+                        onClick = {
+                            detailsTarget =
+                                markedFiles.firstOrNull()
+                        },
+                    ),
+                ),
+            )
+        }
+
+        Box(Modifier.weight(1f)) {
+            when {
+                visible.isEmpty() -> Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(28.dp),
+                ) {
+                    Text(
+                        when (section) {
+                            app.televault.core.GalleryLogic
+                                .OfflineSection.All ->
+                                "No offline files yet. " +
+                                    "Long-press a file in Cloud " +
+                                    "or Search and choose " +
+                                    "\"Offline on\"."
+                            app.televault.core.GalleryLogic
+                                .OfflineSection.Images ->
+                                "No offline images yet."
+                            app.televault.core.GalleryLogic
+                                .OfflineSection.Videos ->
+                                "No offline videos yet."
+                            app.televault.core.GalleryLogic
+                                .OfflineSection.Documents ->
+                                "No offline documents yet."
+                        },
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme
+                            .onSurfaceVariant,
+                        modifier = Modifier.padding(18.dp),
+                    )
+                }
+                section == app.televault.core.GalleryLogic
+                    .OfflineSection.Documents -> {
+                    LazyColumn(
+                        state = listState,
+                        modifier = Modifier.fillMaxSize(),
+                        contentPadding = PaddingValues(end = 14.dp),
+                        verticalArrangement =
+                            Arrangement.spacedBy(8.dp),
+                    ) {
+                        items(
+                            visible,
+                            key = { fileKey(it) },
+                        ) { file ->
+                            OfflineFileRow(
+                                viewModel = viewModel,
+                                file = file,
+                                folderName =
+                                    folderNameByChat[file.chatId],
+                                marked = fileKey(file) in marked,
+                                selectionActive =
+                                    marked.isNotEmpty(),
+                                onOpen = {
+                                    if (marked.isNotEmpty()) {
+                                        toggle(file)
+                                    } else {
+                                        selected = file
+                                    }
+                                },
+                                onLongClick = { toggle(file) },
+                                onRemoveOffline = {
+                                    viewModel.setFileOffline(
+                                        file, false,
+                                    )
+                                },
+                                onSaveToGallery = {
+                                    viewModel.saveToGallery(file)
+                                },
+                            )
+                        }
+                    }
+                    FastScrollThumb(listState) { index ->
+                        visible.getOrNull(index)?.let {
+                            dayLabel(it.epochSeconds)
+                        } ?: ""
+                    }
+                }
+                else -> {
+                    LazyVerticalGrid(
+                        columns = GridCells.Fixed(3),
+                        state = gridState,
+                        modifier = Modifier.fillMaxSize(),
+                        contentPadding = PaddingValues(end = 14.dp),
+                        horizontalArrangement =
+                            Arrangement.spacedBy(6.dp),
+                        verticalArrangement =
+                            Arrangement.spacedBy(6.dp),
+                    ) {
+                        items(
+                            visible,
+                            key = { fileKey(it) },
+                        ) { file ->
+                            GalleryCell(
+                                viewModel = viewModel,
+                                file = file,
+                                marked = fileKey(file) in marked,
+                                onClick = {
+                                    if (marked.isNotEmpty()) {
+                                        toggle(file)
+                                    } else {
+                                        selected = file
+                                    }
+                                },
+                                onLongClick = { toggle(file) },
+                            )
+                        }
+                    }
+                    FastScrollThumb(gridState) { index ->
+                        visible.getOrNull(index)?.let {
+                            dayLabel(it.epochSeconds)
+                        } ?: ""
+                    }
+                }
+            }
+        }
+    }
+
+    if (confirmRemoveSelected) {
+        AlertDialog(
+            onDismissRequest = { confirmRemoveSelected = false },
+            title = {
+                Text(
+                    "Delete ${markedFiles.size} offline " +
+                        if (markedFiles.size == 1) {
+                            "copy?"
+                        } else {
+                            "copies?"
+                        },
+                )
+            },
+            text = {
+                Text(
+                    "Only the copies on this phone are deleted " +
+                        "(" +
+                        formatBytes(
+                            markedFiles.sumOf { it.sizeBytes },
+                        ) +
+                        "). The Telegram copies stay and can be " +
+                        "downloaded again any time.",
+                )
+            },
+            confirmButton = {
+                Button(onClick = {
+                    confirmRemoveSelected = false
+                    viewModel.removeOfflineCopies(markedFiles)
+                    marked = emptySet()
+                }) { Text("Delete offline copies") }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { confirmRemoveSelected = false },
+                ) { Text("Cancel") }
+            },
+        )
+    }
+
+    detailsTarget?.let { file ->
+        FileDetailsDialog(
+            file = file,
+            folderName = folderNameByChat[file.chatId],
+            onDismiss = { detailsTarget = null },
+        )
+    }
+
     selected?.let { file ->
         FullScreenFileViewer(
             viewModel = viewModel,
-            files = offlineFiles.ifEmpty { listOf(file) },
+            files = visible.ifEmpty { listOf(file) },
             initialFile = file,
             folderNameOf = { f -> folderNameByChat[f.chatId] },
             onClose = { selected = null },
         )
     }
 }
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun OfflineFileRow(
@@ -4654,6 +4999,9 @@ private fun OfflineFileRow(
     onOpen: () -> Unit,
     onRemoveOffline: () -> Unit,
     onSaveToGallery: () -> Unit = {},
+    marked: Boolean = false,
+    selectionActive: Boolean = false,
+    onLongClick: (() -> Unit)? = null,
 ) {
     val kind = mediaKindOf(file.mimeType, file.name)
     var menuOpen by remember(file.chatId, file.messageId) {
@@ -4684,6 +5032,11 @@ private fun OfflineFileRow(
     Card(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(16.dp),
+        border = if (marked) {
+            BorderStroke(2.dp, MaterialTheme.colorScheme.primary)
+        } else {
+            null
+        },
         colors = CardDefaults.cardColors(
             containerColor = MaterialTheme.colorScheme.surfaceVariant,
             contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -4694,7 +5047,7 @@ private fun OfflineFileRow(
                 .fillMaxWidth()
                 .combinedClickable(
                     onClick = onOpen,
-                    onLongClick = { menuOpen = true },
+                    onLongClick = onLongClick ?: { menuOpen = true },
                 )
                 .padding(horizontal = 10.dp, vertical = 8.dp),
             horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -4743,6 +5096,26 @@ private fun OfflineFileRow(
                         maxLines = 1,
                     )
                 }
+                if (marked) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.TopStart)
+                            .padding(3.dp)
+                            .size(20.dp)
+                            .background(
+                                MaterialTheme.colorScheme.primary,
+                                CircleShape,
+                            ),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            "✓",
+                            color = MaterialTheme.colorScheme
+                                .onPrimary,
+                            fontSize = 12.sp,
+                        )
+                    }
+                }
             }
             Column(Modifier.weight(1f)) {
                 Text(
@@ -4780,15 +5153,20 @@ private fun OfflineFileRow(
                 )
             }
             Box {
-                Text(
-                    "⋮",
-                    style = MaterialTheme.typography.titleMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier
-                        .clip(CircleShape)
-                        .clickable { menuOpen = true }
-                        .padding(horizontal = 8.dp, vertical = 4.dp),
-                )
+                if (!selectionActive) {
+                    Text(
+                        "⋮",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = MaterialTheme.colorScheme
+                            .onSurfaceVariant,
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .clickable { menuOpen = true }
+                            .padding(
+                                horizontal = 8.dp, vertical = 4.dp,
+                            ),
+                    )
+                }
                 DropdownMenu(
                     expanded = menuOpen,
                     onDismissRequest = { menuOpen = false },

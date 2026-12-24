@@ -442,3 +442,57 @@ class AutoRefreshLogicTest {
         assertTrue(plain.contains("Tap to retry"))
     }
 }
+
+/** 1.0.9: Offline files All/Images/Videos/Documents sections. */
+class OfflineSectionLogicTest {
+
+    private data class Item(val name: String, val mime: String)
+
+    private val items = listOf(
+        Item("a.jpg", "image/jpeg"),
+        Item("b.mp4", "video/mp4"),
+        Item("c.pdf", "application/pdf"),
+        Item("d.png", ""),
+        Item("e.mkv", "application/octet-stream"),
+        Item("f.docx", ""),
+    )
+
+    @Test
+    fun sectionsKeepKindsApartAndAllMixes() {
+        fun names(section: GalleryLogic.OfflineSection) =
+            GalleryLogic.offlineSection(
+                items, section, { it.name }, { it.mime },
+            ).map { it.name }
+        assertEquals(
+            listOf("a.jpg", "b.mp4", "c.pdf", "d.png", "e.mkv", "f.docx"),
+            names(GalleryLogic.OfflineSection.All),
+        )
+        assertEquals(
+            listOf("a.jpg", "d.png"),
+            names(GalleryLogic.OfflineSection.Images),
+        )
+        assertEquals(
+            listOf("b.mp4", "e.mkv"),
+            names(GalleryLogic.OfflineSection.Videos),
+        )
+        assertEquals(
+            listOf("c.pdf", "f.docx"),
+            names(GalleryLogic.OfflineSection.Documents),
+        )
+    }
+
+    @Test
+    fun sectionCountsMatchTabs() {
+        val counts = GalleryLogic.offlineSectionCounts(
+            items, { it.name }, { it.mime },
+        )
+        assertEquals(6, counts[GalleryLogic.OfflineSection.All])
+        assertEquals(2, counts[GalleryLogic.OfflineSection.Images])
+        assertEquals(2, counts[GalleryLogic.OfflineSection.Videos])
+        assertEquals(2, counts[GalleryLogic.OfflineSection.Documents])
+        val empty = GalleryLogic.offlineSectionCounts(
+            emptyList<Item>(), { it.name }, { it.mime },
+        )
+        assertTrue(empty.values.all { it == 0 })
+    }
+}

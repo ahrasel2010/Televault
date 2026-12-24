@@ -1971,6 +1971,58 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /**
+     * Bulk "Delete" in Offline files (1.0.9): removes only the
+     * phone copies, one summary notice at the end instead of one
+     * per file. The Telegram copies are never touched.
+     */
+    fun removeOfflineCopies(files: List<FileEntity>) {
+        if (files.isEmpty()) return
+        viewModelScope.launch {
+            var removed = 0
+            var failed = 0
+            for (file in files) {
+                val ok = runCatching {
+                    repository.setFileOffline(file, false)
+                }.getOrDefault(false)
+                if (ok) removed++ else failed++
+            }
+            _notice.value = buildString {
+                append(
+                    "Removed $removed offline " +
+                        if (removed == 1) "copy" else "copies",
+                )
+                append(" from this phone. The Telegram copies stay.")
+                if (failed > 0) {
+                    append(" $failed could not be removed.")
+                }
+            }
+        }
+    }
+
+    /** Bulk Save to gallery/Download with one summary notice. */
+    fun saveFilesToGallery(files: List<FileEntity>) {
+        if (files.isEmpty()) return
+        _notice.value = "Saving ${files.size} file(s) to the phone…"
+        viewModelScope.launch {
+            var saved = 0
+            var failed = 0
+            for (file in files) {
+                val folderName = folders.value
+                    ?.firstOrNull { it.chatId == file.chatId }?.name
+                val ok = runCatching {
+                    repository.saveFileToPhone(file, folderName)
+                }.isSuccess
+                if (ok) saved++ else failed++
+            }
+            _notice.value = buildString {
+                append("Saved $saved file(s) to the phone")
+                append(" (gallery / Download folders).")
+                if (failed > 0) append(" $failed failed.")
+            }
+        }
+    }
+
     fun setFolderOffline(folder: FolderEntity, offline: Boolean) {
         viewModelScope.launch {
             runCatching { repository.setFolderOffline(folder, offline) }

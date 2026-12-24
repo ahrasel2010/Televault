@@ -142,4 +142,53 @@ object TransferLogic {
         return "Downloading '$name' — ${formatBytes(downloadedBytes)} " +
             "of ${formatBytes(totalBytes)} ($pct%)"
     }
+
+    /**
+     * Free space a download needs before it starts (1.0.8). A split
+     * file's parts and the joined output coexist during the join, so
+     * it needs roughly twice its size; the viewer warns with this
+     * number BEFORE the tap instead of failing silently after GBs.
+     */
+    fun downloadNeededBytes(sizeBytes: Long, partCount: Int): Long =
+        if (sizeBytes <= 0) 0
+        else if (partCount > 1) sizeBytes * 2 + 100_000_000L
+        else sizeBytes
+
+    /** Overall bytes done for a split download, clamped to the total. */
+    fun splitDoneBytes(
+        completedPartsBytes: Long,
+        currentPartDownloadedBytes: Long,
+        totalBytes: Long,
+    ): Long {
+        val done = completedPartsBytes.coerceAtLeast(0) +
+            currentPartDownloadedBytes.coerceAtLeast(0)
+        return if (totalBytes > 0) done.coerceAtMost(totalBytes) else done
+    }
+
+    /**
+     * In-viewer progress line (1.0.8): "Part 2 of 4 · 1.2 GB of
+     * 5.4 GB (22%) · 8.0 MB/s". The part segment is omitted for a
+     * single-part file and the speed segment when unknown, so the
+     * line never shows a made-up number.
+     */
+    fun downloadProgressLabel(
+        partIndex: Int,
+        partCount: Int,
+        doneBytes: Long,
+        totalBytes: Long,
+        speedBps: Long,
+    ): String = buildString {
+        if (partCount > 1) {
+            append("Part ${partIndex.coerceIn(1, partCount)} of $partCount · ")
+        }
+        if (totalBytes > 0) {
+            val pct = (doneBytes.coerceIn(0, totalBytes) * 100 /
+                totalBytes).toInt()
+            append("${formatBytes(doneBytes)} of " +
+                "${formatBytes(totalBytes)} ($pct%)")
+        } else {
+            append(formatBytes(doneBytes))
+        }
+        if (speedBps > 0) append(" · ${formatSpeed(speedBps)}")
+    }
 }

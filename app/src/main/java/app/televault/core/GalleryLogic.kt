@@ -105,6 +105,41 @@ object GalleryLogic {
         return nowMs - lastAutoRefreshMs >= gap
     }
 
+    /**
+     * 1.0.7: a refresh scan competing with a running backup/upload
+     * for the same connection timed out folder by folder and ended
+     * as a "Refresh incomplete" warning while nothing was actually
+     * wrong (4416-file index, manual backup uploading). The scan is
+     * deferred instead — queued visibly, run when the transfer
+     * ends. A PAUSED backup/transfer does not block: it may stay
+     * paused for days, and the refresh must not queue behind it.
+     */
+    fun refreshDeferredForTransfer(
+        backupRunning: Boolean,
+        backupPaused: Boolean,
+        transferActive: Boolean,
+    ): Boolean = (backupRunning && !backupPaused) || transferActive
+
+    /** Calm queued wording while a backup/transfer holds the scan. */
+    const val REFRESH_DEFERRED_STATUS =
+        "Refresh queued \u2014 will run after backup"
+
+    /**
+     * Short incomplete wording with the real reason, so a genuine
+     * failure says why and still offers tap-to-retry. Kept short
+     * enough to wrap in its own in-flow row without covering the
+     * greeting/avatar (the old overlay pill did).
+     */
+    fun refreshIncompleteStatus(reason: String?): String {
+        val clean = reason?.trim()?.trimEnd('.')?.take(60)
+        return if (clean.isNullOrBlank()) {
+            "Refresh incomplete \u2014 showing last scan. Tap to retry"
+        } else {
+            "Refresh incomplete ($clean) \u2014 showing last scan. " +
+                "Tap to retry"
+        }
+    }
+
     /** How much of a folder's history a scan reads (1.0.1). */
     enum class FolderScanMode { FULL, INCREMENTAL }
 

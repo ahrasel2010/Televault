@@ -27,6 +27,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
@@ -528,6 +529,50 @@ private fun ViewerFilePage(
     var retryTick by remember(file.chatId, file.messageId) {
         mutableStateOf(0)
     }
+    // In-viewer download state (1.0.8): the structured repository
+    // state for THIS file, plus the tap's immediate local answer.
+    // Before this, Download on a split file changed nothing on
+    // screen — progress lived in the banner behind this dialog.
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val activeDownload by viewModel.repository.activeDownload
+        .collectAsState()
+    val myDownload = activeDownload?.takeIf {
+        it.chatId == file.chatId && it.messageId == file.messageId
+    }
+    var downloadStarting by remember(file.chatId, file.messageId) {
+        mutableStateOf(false)
+    }
+    var downloadError by remember(file.chatId, file.messageId) {
+        mutableStateOf<String?>(null)
+    }
+    fun startViewerDownload(openAfter: Boolean) {
+        if (downloadStarting) return
+        // Immediate visible change on tap, before any network work.
+        downloadStarting = true
+        downloadError = null
+        scope.launch {
+            val path = runCatching {
+                viewModel.ensureDownloaded(file)
+            }.getOrNull()
+            downloadStarting = false
+            if (path != null) {
+                localPath = path
+                if (openAfter) {
+                    openExternally(context, path, file.mimeType)
+                }
+            } else if (!viewModel.repository
+                    .lastDownloadStoppedByUser
+            ) {
+                downloadError = app.televault.core.TransferLogic
+                    .downloadFailureMessage(
+                        file.name,
+                        viewModel.repository.lastDownloadError,
+                        offlineMarked = false,
+                    )
+            }
+        }
+    }
     // Local/offline copy first; a photo without one shows its
     // thumbnail immediately and downloads the full copy behind it
     // (current page only, so swiping past does not fetch everything).
@@ -748,10 +793,24 @@ private fun ViewerFilePage(
                 }
             }
             else -> {
+                val download = myDownload
+                val downloadRunning = downloadStarting ||
+                    download?.isRunning == true
+                val downloadPaused = download?.phase ==
+                    app.televault.td.ActiveDownloadPhase.Paused
+                val neededBytes = app.televault.core.TransferLogic
+                    .downloadNeededBytes(file.sizeBytes, file.partCount)
+                val freeBytes = remember(file.chatId, file.messageId) {
+                    context.filesDir.usableSpace
+                }
+                val notEnoughSpace = localPath == null &&
+                    neededBytes > 0 && freeBytes < neededBytes
                 Column(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(12.dp),
-                    modifier = Modifier.padding(24.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(24.dp),
                 ) {
                     Text(
                         file.name,
@@ -779,16 +838,121 @@ private fun ViewerFilePage(
                         color = Color.White.copy(alpha = 0.8f),
                         style = MaterialTheme.typography.bodyMedium,
                     )
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        if (localPath == null) {
-                            Button(
-                                onClick = { onDownloadThen("none") },
-                                enabled = file.partsPresent >= file.partCount,
-                            ) { Text("Download") }
+                    if (localPath == null && file.sizeBytes > 0 &&
+                        !downloadRunning && !downloadPaused
+                    ) {
+                        Text(
+                            if (notEnoughSpace) {
+                                "Not enough free space: needs about " +
+                                    "${formatBytes(neededBytes)} free" +
+                                    (if (file.partCount > 1) {
+                                        " (parts + joined copy)"
+                                    } else {
+                                        ""
+                                    }) +
+                                    ", only ${formatBytes(freeBytes)} " +
+                                    "is free. Free some space first."
+                            } else {
+                                "Needs about " +
+                                    "${formatBytes(neededBytes)} free" +
+                                    (if (file.partCount > 1) {
+                                        " (parts + joined copy)"
+                                    } else {
+                                        ""
+                                    }) +
+                                    " · ${formatBytes(freeBytes)} free"
+                            },
+                            color = if (notEnoughSpace) {
+                                Color(0xFFFFB4AB)
+                            } else {
+                                Color.White.copy(alpha = 0.65f)
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
+                    if (downloadRunning || downloadPaused) {
+                        LinearProgressIndicator(
+                            progress = { download?.fraction ?: 0f },
+                            modifier = Modifier.fillMaxWidth(),
+                            color = Color.White,
+                            trackColor = Color.White.copy(alpha = 0.25f),
+                        )
+                        Text(
+                            when {
+                                downloadStarting && download == null ->
+                                    "Starting download…"
+                                download?.phase ==
+                                    app.televault.td
+                                        .ActiveDownloadPhase.Joining ->
+                                    download.message
+                                download != null ->
+                                    app.televault.core.TransferLogic
+                                        .downloadProgressLabel(
+                                            download.partIndex,
+                                            download.partCount,
+                                            download.doneBytes,
+                                            download.totalBytes,
+                                            download.speedBps,
+                                        )
+                                else -> "Starting download…"
+                            },
+                            color = Color.White,
+                            style = MaterialTheme.typography.bodyMedium,
+                        )
+                        if (downloadPaused) {
+                            Text(
+                                "Paused — what already arrived " +
+                                    "stays on the phone.",
+                                color = Color.White.copy(alpha = 0.8f),
+                                style = MaterialTheme.typography.bodySmall,
+                            )
                         }
-                        OutlinedButton(
-                            onClick = { onDownloadThen("open") },
-                            enabled = file.partsPresent >= file.partCount,
+                        Row(
+                            horizontalArrangement =
+                                Arrangement.spacedBy(8.dp),
+                        ) {
+                            if (downloadPaused) {
+                                Button(
+                                    onClick = {
+                                        startViewerDownload(false)
+                                    },
+                                    enabled = !downloadStarting,
+                                ) {
+                                    Text(
+                                        if (downloadStarting) {
+                                            "Pausing…"
+                                        } else {
+                                            "Resume"
+                                        },
+                                    )
+                                }
+                            } else {
+                                OutlinedButton(
+                                    onClick = {
+                                        viewModel.repository
+                                            .pauseActiveDownload()
+                                    },
+                                ) { Text("Pause") }
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    viewModel.repository
+                                        .cancelActiveDownload()
+                                },
+                            ) { Text("Cancel") }
+                        }
+                    } else if (localPath != null) {
+                        Text(
+                            "Saved on this phone:\n$localPath",
+                            color = Color.White.copy(alpha = 0.8f),
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                        Button(
+                            onClick = {
+                                openExternally(
+                                    context, localPath!!, file.mimeType,
+                                )
+                            },
                         ) {
                             Text(
                                 if (kind == MediaKind.File) {
@@ -797,6 +961,66 @@ private fun ViewerFilePage(
                                     "Open externally"
                                 },
                             )
+                        }
+                    } else {
+                        val failureText = downloadError
+                            ?: download?.takeIf {
+                                it.phase == app.televault.td
+                                    .ActiveDownloadPhase.Failed
+                            }?.message
+                        if (failureText != null) {
+                            Text(
+                                failureText,
+                                color = Color(0xFFFFB4AB),
+                                style = MaterialTheme.typography
+                                    .bodyMedium,
+                            )
+                        }
+                        if (download?.phase ==
+                            app.televault.td
+                                .ActiveDownloadPhase.Cancelled
+                        ) {
+                            Text(
+                                download.message,
+                                color = Color.White.copy(alpha = 0.8f),
+                                style = MaterialTheme.typography
+                                    .bodySmall,
+                            )
+                        }
+                        Row(
+                            horizontalArrangement =
+                                Arrangement.spacedBy(8.dp),
+                        ) {
+                            Button(
+                                onClick = {
+                                    startViewerDownload(false)
+                                },
+                                enabled = file.partsPresent >=
+                                    file.partCount && !notEnoughSpace,
+                            ) {
+                                Text(
+                                    if (failureText != null) {
+                                        "Retry download"
+                                    } else {
+                                        "Download"
+                                    },
+                                )
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    startViewerDownload(true)
+                                },
+                                enabled = file.partsPresent >=
+                                    file.partCount && !notEnoughSpace,
+                            ) {
+                                Text(
+                                    if (kind == MediaKind.File) {
+                                        "Open"
+                                    } else {
+                                        "Open externally"
+                                    },
+                                )
+                            }
                         }
                     }
                 }

@@ -397,4 +397,48 @@ class AutoRefreshLogicTest {
         assertTrue(decide(lastMs = 0L, fresh = true))
         assertTrue(decide(lastMs = 0L, fresh = false))
     }
+
+    @Test
+    fun refreshDefersWhileBackupOrTransferRuns() {
+        // Screenshot case: manual backup uploading, index 4416.
+        assertTrue(
+            GalleryLogic.refreshDeferredForTransfer(
+                backupRunning = true, backupPaused = false,
+                transferActive = true,
+            ),
+        )
+        assertTrue(
+            GalleryLogic.refreshDeferredForTransfer(
+                backupRunning = false, backupPaused = false,
+                transferActive = true,
+            ),
+        )
+        // Paused work must not block refresh for days.
+        assertFalse(
+            GalleryLogic.refreshDeferredForTransfer(
+                backupRunning = true, backupPaused = true,
+                transferActive = false,
+            ),
+        )
+        assertFalse(
+            GalleryLogic.refreshDeferredForTransfer(
+                backupRunning = false, backupPaused = false,
+                transferActive = false,
+            ),
+        )
+        assertTrue(
+            GalleryLogic.REFRESH_DEFERRED_STATUS
+                .startsWith("Refresh queued"),
+        )
+    }
+
+    @Test
+    fun refreshIncompleteNamesReasonAndRetry() {
+        val timedOut = GalleryLogic.refreshIncompleteStatus("timed out")
+        assertTrue(timedOut.startsWith("Refresh incomplete (timed out)"))
+        assertTrue(timedOut.contains("Tap to retry"))
+        val plain = GalleryLogic.refreshIncompleteStatus(null)
+        assertTrue(plain.startsWith("Refresh incomplete"))
+        assertTrue(plain.contains("Tap to retry"))
+    }
 }

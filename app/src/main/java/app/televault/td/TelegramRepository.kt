@@ -123,6 +123,43 @@ data class DownloadBanner(
 )
 
 /**
+ * Structured state of the current full-file download (1.0.8), so the
+ * viewer itself can show part x/N, overall bytes, percent, speed
+ * and Pause/Resume/Cancel. Before this the only progress lived in
+ * the main-screen banner — which the full-screen viewer dialog
+ * covers — so tapping Download on a 5.4 GB split file looked like
+ * nothing happened at all.
+ */
+enum class ActiveDownloadPhase {
+    Preparing, Downloading, Paused, Joining, Done, Failed, Cancelled,
+}
+
+data class ActiveDownloadState(
+    val chatId: Long,
+    val messageId: Long,
+    val fileName: String,
+    val phase: ActiveDownloadPhase,
+    val partIndex: Int = 1,
+    val partCount: Int = 1,
+    val doneBytes: Long = 0,
+    val totalBytes: Long = 0,
+    val speedBps: Long = 0,
+    val message: String = "",
+    val savedPath: String? = null,
+) {
+    val fraction: Float
+        get() = if (totalBytes > 0) {
+            (doneBytes.toFloat() / totalBytes).coerceIn(0f, 1f)
+        } else {
+            0f
+        }
+    val isRunning: Boolean
+        get() = phase == ActiveDownloadPhase.Preparing ||
+            phase == ActiveDownloadPhase.Downloading ||
+            phase == ActiveDownloadPhase.Joining
+}
+
+/**
  * Consent prompt for background offline downloads: how many files
  * and bytes are waiting. Shown instead of silently using mobile
  * data (or any network in Ask mode).
@@ -238,6 +275,21 @@ class TelegramRepository(
     val downloadBanner: StateFlow<DownloadBanner?> =
         _downloadBanner.asStateFlow()
 
+    /** Structured download state for the in-viewer progress UI. */
+    private val _activeDownload =
+        MutableStateFlow<ActiveDownloadState?>(null)
+    val activeDownload: StateFlow<ActiveDownloadState?> =
+        _activeDownload.asStateFlow()
+    private val downloadSpeedMeter = SpeedMeter()
+
+    private fun updateActiveDownload(
+        transform: (ActiveDownloadState) -> ActiveDownloadState,
+    ) {
+        _activeDownload.update { current ->
+            current?.let(transform)
+        }
+    }
+
     /** Real reason the last full download failed, for honest UI. */
     @Volatile var lastDownloadError: String? = null
         private set
@@ -300,8 +352,18 @@ class TelegramRepository(
                 offlineSyncPauseRequested = true
                 downloadPauseRequested = true
             }
-            activeDownloadEntity != null ->
+            activeDownloadEntity != null -> {
                 downloadPauseRequested = true
+                // Instant visible answer in the viewer; the poll
+                // loop confirms within half a second.
+                updateActiveDownload {
+                    it.copy(
+                        phase = ActiveDownloadPhase.Paused,
+                        speedBps = 0,
+                        message = "Paused — tap Resume to continue.",
+                    )
+                }
+            }
         }
     }
 
@@ -341,9 +403,25 @@ class TelegramRepository(
                 pausedDownloadEntity = null
                 downloadPauseRequested = false
                 _downloadBanner.value = null
+                updateActiveDownload {
+                    it.copy(
+                        phase = ActiveDownloadPhase.Cancelled,
+                        speedBps = 0,
+                        message = "Download cancelled. " +
+                            "What already arrived stays on the phone.",
+                    )
+                }
             }
-            activeDownloadEntity != null ->
+            activeDownloadEntity != null -> {
                 downloadCancelRequested = true
+                updateActiveDownload {
+                    it.copy(
+                        phase = ActiveDownloadPhase.Cancelled,
+                        speedBps = 0,
+                        message = "Cancelling…",
+                    )
+                }
+            }
         }
     }
 
@@ -2559,6 +2637,27 @@ class TelegramRepository(
         waiters.forEach { it.complete(false) }
     }
 
+    /**
+     * 1.0.7: true while a backup/upload is actively using the
+     * connection. A refresh scan then defers (calm queued status,
+     * runs when the transfer ends) instead of timing out folder by
+     * folder and warning "Refresh incomplete" during a healthy
+     * backup. Paused work does not block the scan.
+     */
+    private fun refreshDeferredForTransfer(): Boolean {
+        val backup = app.televault.backup.BackupProgress.state.value
+        val transferActive = _transfer.value.phase in setOf(
+            TransferPhase.Preparing, TransferPhase.Uploading,
+            TransferPhase.RateLimited, TransferPhase.Sending,
+            TransferPhase.Downloading, TransferPhase.Verifying,
+        )
+        return GalleryLogic.refreshDeferredForTransfer(
+            backupRunning = backup.running,
+            backupPaused = backup.paused,
+            transferActive = transferActive,
+        )
+    }
+
     /** Launches the scheduler; caller must hold autoRefreshLock. */
     private fun launchAutoRefreshSchedulerLocked() {
         val generation = ++autoRefreshGeneration
@@ -2640,6 +2739,7 @@ class TelegramRepository(
      */
     private suspend fun autoRefreshScheduler(generation: Int) {
         var failures = 0
+        var deferredRetries = 0
         try {
             while (true) {
                 val (pending, force) = synchronized(autoRefreshLock) {
@@ -2680,6 +2780,17 @@ class TelegramRepository(
                     completeAutoRefreshWaiters(true)
                     delay(1_500)
                     return
+                }
+                if (refreshDeferredForTransfer()) {
+                    // 1.0.7: backup/transfer is using the
+                    // connection. Keep the request pending with a
+                    // calm queued status and re-check; the scan
+                    // runs by itself when the transfer ends. No
+                    // incomplete warning for a healthy backup.
+                    _autoRefreshStatus.value =
+                        GalleryLogic.REFRESH_DEFERRED_STATUS
+                    delay(5_000)
+                    continue
                 }
                 synchronized(autoRefreshLock) {
                     autoRefreshPending = false
@@ -2738,9 +2849,23 @@ class TelegramRepository(
                             "${System.currentTimeMillis() - startedAt}ms; " +
                             "showing last scan",
                     )
+                    if (refreshDeferredForTransfer() &&
+                        deferredRetries < 3
+                    ) {
+                        // Backup started mid-scan and starved it:
+                        // not a failure. Re-queue calmly; the busy
+                        // check above runs it after the backup.
+                        deferredRetries++
+                        synchronized(autoRefreshLock) {
+                            autoRefreshPending = true
+                            autoRefreshForce = true
+                        }
+                        _autoRefreshStatus.value =
+                            GalleryLogic.REFRESH_DEFERRED_STATUS
+                        continue
+                    }
                     _autoRefreshStatus.value =
-                        "Refresh incomplete \u2014 files shown from " +
-                            "last scan. Tap to retry"
+                        GalleryLogic.refreshIncompleteStatus("timed out")
                     completeAutoRefreshWaiters(false)
                     delay(8_000)
                     return
@@ -2757,11 +2882,24 @@ class TelegramRepository(
                             "${System.currentTimeMillis() - startedAt}ms: " +
                             "${e.javaClass.simpleName}: ${e.message}",
                     )
+                    if (refreshDeferredForTransfer() &&
+                        deferredRetries < 3
+                    ) {
+                        deferredRetries++
+                        synchronized(autoRefreshLock) {
+                            autoRefreshPending = true
+                            autoRefreshForce = true
+                        }
+                        _autoRefreshStatus.value =
+                            GalleryLogic.REFRESH_DEFERRED_STATUS
+                        continue
+                    }
                     // Same honest stop as the timeout path: no
                     // whole-scan retry loop behind a stuck pill.
                     _autoRefreshStatus.value =
-                        "Refresh incomplete \u2014 files shown from " +
-                            "last scan. Tap to retry"
+                        GalleryLogic.refreshIncompleteStatus(
+                            e.message ?: e.javaClass.simpleName,
+                        )
                     completeAutoRefreshWaiters(false)
                     delay(8_000)
                     return
@@ -2953,9 +3091,21 @@ class TelegramRepository(
                 }
                 .onFailure {
                     Diagnostics.log("folders", "sync failed: ${it.message}")
+                    if (refreshDeferredForTransfer()) {
+                        // Manual refresh starved by a running
+                        // backup: queue it calmly instead of
+                        // warning; it runs after the backup.
+                        _autoRefreshStatus.value =
+                            GalleryLogic.REFRESH_DEFERRED_STATUS
+                        autoRefreshOnForeground(
+                            force = true, source = "manual-deferred",
+                        )
+                        return@launch
+                    }
                     _autoRefreshStatus.value =
-                        "Refresh incomplete \u2014 files shown from " +
-                            "last scan. Tap to retry"
+                        GalleryLogic.refreshIncompleteStatus(
+                            it.message ?: it.javaClass.simpleName,
+                        )
                     delay(8_000)
                     if (!synchronized(autoRefreshLock) {
                             autoRefreshPending || autoRefreshScanning
@@ -4750,6 +4900,9 @@ class TelegramRepository(
             (entity.sizeBytes > 0 &&
                 parts.sumOf { it.partSizeBytes } != entity.sizeBytes)
         ) {
+            lastDownloadError = "Only ${parts.size} of " +
+                "${entity.partCount} parts are on Telegram so far; " +
+                "download is possible after backup finishes the rest."
             Diagnostics.log(
                 "download",
                 "split file '${entity.name}' incomplete: " +
@@ -4759,33 +4912,100 @@ class TelegramRepository(
         }
         // Parts (total = size) plus the joined output (another size)
         // coexist during the join.
-        val needed = entity.sizeBytes * 2 + 100_000_000L
-        if (context.filesDir.usableSpace < needed) {
+        val needed = TransferLogic.downloadNeededBytes(
+            entity.sizeBytes, entity.partCount,
+        )
+        val free = context.filesDir.usableSpace
+        if (free < needed) {
+            lastDownloadError = "Not enough free space: this file " +
+                "needs about ${formatBytes(needed)} free while it " +
+                "downloads and joins, but only ${formatBytes(free)} " +
+                "is free. Free some space, then tap Download again."
             Diagnostics.log(
                 "download",
                 "not enough storage to restore '${entity.name}': " +
-                    "need ~$needed bytes free",
+                    "need ~$needed bytes free, have $free",
             )
             return null
         }
         val partFiles = ArrayList<File>()
+        var completedPartsBytes = 0L
         for (part in parts) {
+            updateActiveDownload {
+                it.copy(
+                    phase = ActiveDownloadPhase.Downloading,
+                    partIndex = part.partIndex,
+                    partCount = entity.partCount,
+                    doneBytes = completedPartsBytes,
+                    totalBytes = entity.sizeBytes,
+                    message = "Downloading part ${part.partIndex} " +
+                        "of ${entity.partCount}…",
+                )
+            }
             val freshPartId = freshFileIds(
                 entity.chatId, part.messageId, entity.accountId,
             )?.first ?: part.tdFileId
+            val completedBefore = completedPartsBytes
             val file = downloadFileId(
                 freshPartId,
                 label = "${entity.name} (part ${part.partIndex}/" +
                     "${entity.partCount})",
                 totalBytes = part.partSizeBytes,
                 reportProgress = true,
+                onProgress = { downloaded, _ ->
+                    val overall = TransferLogic.splitDoneBytes(
+                        completedBefore, downloaded, entity.sizeBytes,
+                    )
+                    updateActiveDownload {
+                        it.copy(
+                            phase = ActiveDownloadPhase.Downloading,
+                            partIndex = part.partIndex,
+                            partCount = entity.partCount,
+                            doneBytes = overall,
+                            totalBytes = entity.sizeBytes,
+                            speedBps = downloadSpeedMeter.add(
+                                System.currentTimeMillis(), overall,
+                            ),
+                        )
+                    }
+                },
             )
             val path = file?.local?.path
             if (path.isNullOrEmpty() || file.local?.isDownloadingCompleted != true) {
+                if (lastDownloadError == null) {
+                    lastDownloadError = "Part ${part.partIndex} of " +
+                        "${entity.partCount} could not be downloaded."
+                }
                 Diagnostics.log("download", "part ${part.partIndex} download incomplete")
                 return null
             }
             partFiles += File(path)
+            completedPartsBytes += part.partSizeBytes
+        }
+        // Pause/Cancel tapped on the last part: do not start the
+        // (long) join behind the user's back. Parts stay on the
+        // phone, so Resume re-joins without re-downloading.
+        if (!restoreDownloading &&
+            (downloadPauseRequested || downloadCancelRequested)
+        ) {
+            lastDownloadStoppedByUser = true
+            lastDownloadError = if (downloadCancelRequested) {
+                "Download cancelled."
+            } else {
+                "Download paused — tap Resume to continue."
+            }
+            return null
+        }
+        updateActiveDownload {
+            it.copy(
+                phase = ActiveDownloadPhase.Joining,
+                partIndex = entity.partCount,
+                doneBytes = entity.sizeBytes,
+                totalBytes = entity.sizeBytes,
+                speedBps = 0,
+                message = "All parts downloaded — joining and " +
+                    "verifying the original file…",
+            )
         }
         val safeName = Phase3Logic.sanitizeDownloadName(entity.name)
         val downloadsDir = File(context.filesDir, "downloads").apply { mkdirs() }
@@ -4803,6 +5023,10 @@ class TelegramRepository(
             }
         }
         if (!ok) {
+            lastDownloadError = "The parts downloaded but the joined " +
+                "file did not match the original (checksum), so it " +
+                "was discarded. The parts stay on the phone — tap " +
+                "Download to retry the join."
             Diagnostics.log(
                 "download",
                 "split join SHA-256 MISMATCH for '${entity.name}'; joined file deleted",
@@ -4823,6 +5047,7 @@ class TelegramRepository(
         label: String = "",
         totalBytes: Long = 0,
         reportProgress: Boolean = false,
+        onProgress: ((downloadedBytes: Long, totalBytes: Long) -> Unit)? = null,
     ): TdApi.File? {
         val client = requireClient()
         var file = try {
@@ -4876,6 +5101,10 @@ class TelegramRepository(
                         if (totalBytes > 0) totalBytes else file.size,
                     ),
                     reason = activeDownloadReason,
+                )
+                onProgress?.invoke(
+                    downloaded,
+                    if (totalBytes > 0) totalBytes else file.size,
                 )
             }
             if (downloaded != lastSize) {
@@ -5004,11 +5233,34 @@ class TelegramRepository(
                 downloadCancelRequested = false
             }
             lastDownloadStoppedByUser = false
+            if (pausedDownloadEntity?.chatId == entity.chatId &&
+                pausedDownloadEntity?.messageId == entity.messageId
+            ) {
+                // Resuming this file (viewer Resume): the paused
+                // banner entry is superseded by this run.
+                pausedDownloadEntity = null
+            }
+            downloadSpeedMeter.reset()
+            _activeDownload.value = ActiveDownloadState(
+                chatId = entity.chatId,
+                messageId = entity.messageId,
+                fileName = entity.name,
+                phase = ActiveDownloadPhase.Preparing,
+                partCount = entity.partCount.coerceAtLeast(1),
+                totalBytes = entity.sizeBytes,
+                message = "Preparing download…",
+            )
         }
+        var result: String? = null
         try {
-            return downloadToLocalInner(entity, thumbnail, reason)
+            result = downloadToLocalInner(entity, thumbnail, reason)
+            return result
         } finally {
             if (!thumbnail) {
+                // Capture before the flag reset below, or a cancel
+                // would be misreported as a failure.
+                val wasCancelled = downloadCancelRequested &&
+                    lastDownloadStoppedByUser
                 val pausedSingle = downloadPauseRequested &&
                     !downloadCancelRequested &&
                     lastDownloadStoppedByUser &&
@@ -5032,6 +5284,44 @@ class TelegramRepository(
                 }
                 if (activeDownloadEntity == entity) {
                     activeDownloadEntity = null
+                }
+                // Terminal structured state for the viewer: saved
+                // path on success, the real reason on failure, and
+                // Paused/Cancelled never dressed up as failure.
+                updateActiveDownload { current ->
+                    if (current.chatId != entity.chatId ||
+                        current.messageId != entity.messageId
+                    ) {
+                        current
+                    } else if (result != null) {
+                        current.copy(
+                            phase = ActiveDownloadPhase.Done,
+                            doneBytes = entity.sizeBytes,
+                            speedBps = 0,
+                            message = "Downloaded and verified.",
+                            savedPath = result,
+                        )
+                    } else if (wasCancelled) {
+                        current.copy(
+                            phase = ActiveDownloadPhase.Cancelled,
+                            speedBps = 0,
+                            message = "Download cancelled. What " +
+                                "already arrived stays on the phone.",
+                        )
+                    } else if (lastDownloadStoppedByUser) {
+                        current.copy(
+                            phase = ActiveDownloadPhase.Paused,
+                            speedBps = 0,
+                            message = "Paused — tap Resume to continue.",
+                        )
+                    } else {
+                        current.copy(
+                            phase = ActiveDownloadPhase.Failed,
+                            speedBps = 0,
+                            message = lastDownloadError
+                                ?: "Download failed.",
+                        )
+                    }
                 }
             }
         }
@@ -5111,11 +5401,33 @@ class TelegramRepository(
                 return null
             }
             var startedAt = System.currentTimeMillis()
+            val progress: ((Long, Long) -> Unit)? = if (thumbnail) {
+                null
+            } else {
+                { downloaded, total ->
+                    updateActiveDownload {
+                        it.copy(
+                            phase = ActiveDownloadPhase.Downloading,
+                            doneBytes = downloaded,
+                            totalBytes = if (total > 0) {
+                                total
+                            } else {
+                                entity.sizeBytes
+                            },
+                            speedBps = downloadSpeedMeter.add(
+                                System.currentTimeMillis(), downloaded,
+                            ),
+                            message = "Downloading…",
+                        )
+                    }
+                }
+            }
             var file = downloadFileId(
                 fileId,
                 label = entity.name,
                 totalBytes = if (thumbnail) 0 else entity.sizeBytes,
                 reportProgress = !thumbnail,
+                onProgress = progress,
             )
             if (file == null && !lastDownloadStoppedByUser &&
                 System.currentTimeMillis() - startedAt < 20_000
@@ -5141,6 +5453,7 @@ class TelegramRepository(
                         label = entity.name,
                         totalBytes = if (thumbnail) 0 else entity.sizeBytes,
                         reportProgress = !thumbnail,
+                        onProgress = progress,
                     )
                 }
             }

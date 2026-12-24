@@ -7,7 +7,6 @@ import android.os.Environment
 import android.provider.Settings
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
-import android.media.MediaMetadataRetriever
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -37,6 +36,8 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
@@ -1060,6 +1061,75 @@ private fun MainScreen(
                 transferCompact = compact
             },
         )
+        // 1.0.7: refresh status is IN FLOW, in its own row
+        // between the transfer card and the tab content. As an
+        // overlay it covered the greeting/avatar on Home (and
+        // headers elsewhere); in flow it pushes nothing over
+// anything and long text wraps in its own row.
+        if (autoRefreshStatus != null) {
+            // Incomplete pill is tappable: retry the
+            // (incremental) refresh. Spinner only while
+            // a scan is actually running — a finished or
+            // incomplete state must not look stuck.
+            val refreshIncomplete =
+                autoRefreshStatus!!.startsWith(
+                    "Refresh incomplete",
+                )
+            val refreshRunning =
+                autoRefreshStatus!!.startsWith("Refreshing") ||
+                    autoRefreshStatus!!.startsWith(
+                        "Refresh queued",
+                    )
+            Card(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .then(
+                        if (refreshIncomplete) {
+                            Modifier.clickable {
+                                viewModel.repository
+                                    .autoRefreshOnForeground(
+                                        force = true,
+                                        source = "pill-retry",
+                                    )
+                            }
+                        } else {
+                            Modifier
+                        },
+                    ),
+            ) {
+                Row(
+                    Modifier.padding(
+                        horizontal = 12.dp, vertical = 8.dp,
+                    ),
+                    verticalAlignment =
+                        Alignment.CenterVertically,
+                    horizontalArrangement =
+                        Arrangement.spacedBy(10.dp),
+                ) {
+                    if (refreshRunning) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp,
+                        )
+                    }
+                    Text(
+                        autoRefreshStatus!!,
+                        modifier = Modifier.weight(1f),
+                        style = MaterialTheme
+                            .typography.bodySmall,
+                    )
+                    if (refreshIncomplete) {
+                        Text(
+                            "Retry",
+                            style = MaterialTheme
+                                .typography.labelLarge,
+                            color = MaterialTheme
+                                .colorScheme.primary,
+                        )
+                    }
+                }
+            }
+        }
         Box(
             Modifier
                 .weight(1f)
@@ -1132,60 +1202,6 @@ private fun MainScreen(
                         .padding(horizontal = 8.dp, vertical = 8.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    if (autoRefreshStatus != null) {
-                        // Incomplete pill is tappable: retry the
-                        // (incremental) refresh. Spinner only while
-                        // a scan is actually running — a finished or
-                        // incomplete state must not look stuck.
-                        val refreshIncomplete =
-                            autoRefreshStatus!!.startsWith(
-                                "Refresh incomplete",
-                            )
-                        val refreshRunning =
-                            autoRefreshStatus!!.startsWith("Refreshing") ||
-                                autoRefreshStatus!!.startsWith(
-                                    "Refresh queued",
-                                )
-                        Card(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .then(
-                                    if (refreshIncomplete) {
-                                        Modifier.clickable {
-                                            viewModel.repository
-                                                .autoRefreshOnForeground(
-                                                    force = true,
-                                                    source = "pill-retry",
-                                                )
-                                        }
-                                    } else {
-                                        Modifier
-                                    },
-                                ),
-                        ) {
-                            Row(
-                                Modifier.padding(
-                                    horizontal = 12.dp, vertical = 8.dp,
-                                ),
-                                verticalAlignment =
-                                    Alignment.CenterVertically,
-                                horizontalArrangement =
-                                    Arrangement.spacedBy(10.dp),
-                            ) {
-                                if (refreshRunning) {
-                                    CircularProgressIndicator(
-                                        modifier = Modifier.size(16.dp),
-                                        strokeWidth = 2.dp,
-                                    )
-                                }
-                                Text(
-                                    autoRefreshStatus!!,
-                                    style = MaterialTheme
-                                        .typography.bodySmall,
-                                )
-                            }
-                        }
-                    }
                     if (channelOpStatus != null) {
                         Card(modifier = Modifier.fillMaxWidth()) {
                             Text(
@@ -4151,6 +4167,7 @@ private fun SettingsScreen(
                 else -> "Settings"
             },
             onBack = { page = null },
+            scrollable = page != "offline",
         ) {
             when (page) {
                 "dashboard" -> DashboardCard(
@@ -4494,15 +4511,26 @@ private fun DangerRow(label: String, onClick: () -> Unit) {
     }
 }
 
-/** Sub-screen shell: back pill + title + scrollable content. */
+/**
+ * Sub-screen shell: back pill + title + content. [scrollable]
+ * false for pages that own a lazy list (Offline files, 1.0.8):
+ * a LazyColumn inside a verticalScroll Column gets unbounded
+ * height and crashes, and composing 2000+ rows eagerly is what
+ * made the old capped list crawl.
+ */
 @Composable
 private fun SettingsSubScreen(
     title: String,
     onBack: () -> Unit,
+    scrollable: Boolean = true,
     content: @Composable () -> Unit,
 ) {
     Column(
-        modifier = Modifier.verticalScroll(rememberScrollState()),
+        modifier = if (scrollable) {
+            Modifier.verticalScroll(rememberScrollState())
+        } else {
+            Modifier.fillMaxSize()
+        },
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         Row(
@@ -4518,12 +4546,23 @@ private fun SettingsSubScreen(
             Text("Settings", style = MaterialTheme.typography.labelLarge)
         }
         Text(title, style = MaterialTheme.typography.headlineSmall)
-        content()
-        Spacer(Modifier.height(8.dp))
+        if (scrollable) {
+            content()
+            Spacer(Modifier.height(8.dp))
+        } else {
+            Box(Modifier.weight(1f)) { content() }
+        }
     }
 }
 
-/** Files kept on this phone for offline use. */
+/**
+ * Files kept on this phone for offline use. Lazy list (1.0.8):
+ * the old card composed 100 rows eagerly inside a scrolling
+ * Column and hid the rest behind "…and N more" — with 2000+
+ * offline files the rest was unreachable and every thumbnail
+ * decode competed at once. Now only visible rows compose, and
+ * the whole list scrolls.
+ */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun OfflineFilesCard(
@@ -4536,35 +4575,53 @@ private fun OfflineFilesCard(
         folders.associate { it.chatId to it.name }
     }
     Card(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier.fillMaxSize(),
         shape = RoundedCornerShape(28.dp),
     ) {
-        Column(
-            Modifier.padding(18.dp),
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(18.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Text(
-                "${offlineFiles.size} file(s) · " +
-                    formatBytes(offlineFiles.sumOf { it.sizeBytes }),
-                style = MaterialTheme.typography.titleMedium,
-            )
-            Text(
-                "These files open without internet — tap one to " +
-                    "view it. Long-press (or ⋮) removes only the " +
-                    "copy on this phone; the Telegram copy stays.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            if (offlineFiles.isEmpty()) {
-                Text(
-                    "No offline files yet. Long-press a file in " +
-                        "Cloud or Search and choose \"Offline on\".",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+            item(key = "offline-header") {
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        "${offlineFiles.size} file(s) · " +
+                            formatBytes(
+                                offlineFiles.sumOf { it.sizeBytes },
+                            ),
+                        style = MaterialTheme.typography.titleMedium,
+                    )
+                    Text(
+                        "These files open without internet — tap " +
+                            "one to view it. Long-press (or ⋮) " +
+                            "removes only the copy on this phone; " +
+                            "the Telegram copy stays.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme
+                            .onSurfaceVariant,
+                    )
+                    if (offlineFiles.isEmpty()) {
+                        Text(
+                            "No offline files yet. Long-press a " +
+                                "file in Cloud or Search and " +
+                                "choose \"Offline on\".",
+                            style = MaterialTheme.typography
+                                .bodyMedium,
+                            color = MaterialTheme.colorScheme
+                                .onSurfaceVariant,
+                        )
+                    }
+                }
             }
-            offlineFiles.take(100).forEach { file ->
+            items(
+                offlineFiles,
+                key = { "${it.accountId}:${it.chatId}:${it.messageId}" },
+            ) { file ->
                 OfflineFileRow(
+                    viewModel = viewModel,
                     file = file,
                     folderName = folderNameByChat[file.chatId],
                     onOpen = { selected = file },
@@ -4574,13 +4631,6 @@ private fun OfflineFilesCard(
                     onSaveToGallery = {
                         viewModel.saveToGallery(file)
                     },
-                )
-            }
-            if (offlineFiles.size > 100) {
-                Text(
-                    "…and ${offlineFiles.size - 100} more",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
         }
@@ -4595,10 +4645,10 @@ private fun OfflineFilesCard(
         )
     }
 }
-
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun OfflineFileRow(
+    viewModel: AppViewModel,
     file: FileEntity,
     folderName: String?,
     onOpen: () -> Unit,
@@ -4612,34 +4662,25 @@ private fun OfflineFileRow(
     var confirmRemove by remember(file.chatId, file.messageId) {
         mutableStateOf(false)
     }
-    // Thumbnail from the phone copy only — no internet needed.
-    // Photo: decode the local file. Video: local frame, falling
-    // back to the stored thumbnail. Other files: type label.
-    // Unconditional call (Compose slots): path is null for
-    // non-photo rows, which rememberBitmap handles.
-    val photoBitmap = rememberBitmap(
-        if (kind == MediaKind.Photo) {
-            file.localPath?.takeIf { it.isNotBlank() }
-                ?: file.thumbPath?.takeIf { it.isNotBlank() }
-        } else if (kind == MediaKind.Video) {
-            file.thumbPath?.takeIf { it.isNotBlank() }
-        } else {
-            null
-        },
-        maxSize = 256,
-    )
-    val videoBitmap by produceState<Bitmap?>(
-        null, file.chatId, file.messageId, file.localPath,
+    // Same thumbnail chain as the Cloud grid (1.0.8): local cache
+    // -> Telegram server thumbnail -> phone original -> downloaded
+    // copy. The old row decoded localPath/thumbPath directly and
+    // never fell back: a stale phone-original path (or a thumbnail
+    // never downloaded) left a permanent "Photo" placeholder even
+    // though the thumbnail existed. Placeholder now means the
+    // chain genuinely found nothing.
+    val thumbPath by produceState<String?>(
+        null, file.chatId, file.messageId, file.thumbPath,
+        file.thumbTdFileId, file.localPath,
     ) {
-        value = if (kind != MediaKind.Video) {
+        value = if (kind == MediaKind.File) {
             null
         } else {
-            withContext(Dispatchers.IO) {
-                localVideoFrame(file.localPath)
-            }
+            runCatching { viewModel.ensureThumbnail(file) }
+                .getOrNull()
         }
     }
-    val thumbBitmap = videoBitmap ?: photoBitmap
+    val thumbBitmap = rememberBitmap(thumbPath, maxSize = 256)
     Card(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(16.dp),
@@ -4808,41 +4849,6 @@ private fun OfflineFileRow(
                 }
             },
         )
-    }
-}
-
-/** One frame from a local video file, or null. IO thread only. */
-private fun localVideoFrame(path: String?): Bitmap? {
-    if (path.isNullOrBlank() || !File(path).exists()) return null
-    val retriever = MediaMetadataRetriever()
-    return try {
-        retriever.setDataSource(path)
-        val frame = retriever.getFrameAtTime(
-            0, MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
-        ) ?: return null
-        // Thumbnail only: never keep a full-resolution frame
-        // per row in memory.
-        val maxSide = 256
-        val side = maxOf(frame.width, frame.height)
-        if (side <= maxSide) {
-            frame
-        } else {
-            val scale = maxSide.toFloat() / side
-            val scaled = Bitmap.createScaledBitmap(
-                frame,
-                (frame.width * scale).toInt().coerceAtLeast(1),
-                (frame.height * scale).toInt().coerceAtLeast(1),
-                true,
-            )
-            if (scaled !== frame) frame.recycle()
-            scaled
-        }
-    } catch (e: Exception) {
-        null
-    } catch (e: OutOfMemoryError) {
-        null
-    } finally {
-        runCatching { retriever.release() }
     }
 }
 

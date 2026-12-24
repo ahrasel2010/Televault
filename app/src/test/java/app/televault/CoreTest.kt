@@ -180,6 +180,45 @@ class TransferLogicTest {
         assertTrue(app.televault.core.TransferLogic.isStalled(1_000, 121_000))
         assertTrue(!app.televault.core.TransferLogic.isStalled(0, 999_999))
     }
+
+    @Test
+    fun splitDownloadNeedsDoubleSpace() {
+        val logic = app.televault.core.TransferLogic
+        val fiveGb = 5L * 1024 * 1024 * 1024
+        // Split: parts + joined copy coexist during the join.
+        assertEquals(
+            fiveGb * 2 + 100_000_000L,
+            logic.downloadNeededBytes(fiveGb, 4),
+        )
+        assertEquals(fiveGb, logic.downloadNeededBytes(fiveGb, 1))
+        assertEquals(0L, logic.downloadNeededBytes(0, 4))
+    }
+
+    @Test
+    fun splitDoneBytesClampsToTotal() {
+        val logic = app.televault.core.TransferLogic
+        assertEquals(150L, logic.splitDoneBytes(100, 50, 1_000))
+        assertEquals(1_000L, logic.splitDoneBytes(900, 500, 1_000))
+        assertEquals(0L, logic.splitDoneBytes(-5, -5, 1_000))
+    }
+
+    @Test
+    fun downloadProgressLabelNamesPartBytesAndSpeed() {
+        val logic = app.televault.core.TransferLogic
+        val gib = 1024L * 1024 * 1024
+        // formatBytes is binary-based: 1 GiB of 5 GiB = 20%.
+        assertEquals(
+            "Part 2 of 4 · 1.0 GB of 5.0 GB (20%) · 8.0 MB/s",
+            logic.downloadProgressLabel(
+                2, 4, gib, 5 * gib, 8L * 1024 * 1024,
+            ),
+        )
+        // Single part, unknown speed: no made-up segments.
+        assertEquals(
+            "1.0 GB of 5.0 GB (20%)",
+            logic.downloadProgressLabel(1, 1, gib, 5 * gib, 0),
+        )
+    }
 }
 
 class CaptionLimitTest {

@@ -19,8 +19,8 @@ android {
         applicationId = "app.televault"
         minSdk = 26
         targetSdk = 36
-        versionCode = 41
-        versionName = "1.0.11"
+        versionCode = 42
+        versionName = "1.0.12"
 
         // Public builds embed NO Telegram API credentials: every user
         // enters their own api_id/api_hash in the setup wizard. The env
@@ -46,10 +46,15 @@ android {
             "\"" + embeddedApiHash.replace("\\", "").replace("\"", "") + "\"",
         )
 
-        // Phase 0 targets the owner's phone (arm64). Other ABIs come later if needed.
+        // Phase 0 targets the owner's phone (arm64). The emulator
+        // harness (docs/EMULATOR_TESTS.md) builds x86_64 instead:
+        // -PtelevaultAbi=x86_64. That APK has no libtdjni.so and is
+        // only for seeded offline UI tests, never for delivery.
         ndk {
-            abiFilters += "arm64-v8a"
+            abiFilters += (providers.gradleProperty("televaultAbi").orNull
+                ?: "arm64-v8a").split(",").map { it.trim() }
         }
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
     // Stable debug signing: CI provides a fixed keystore via env vars
@@ -161,6 +166,13 @@ dependencies {
 
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.9.0")
+
+    // Emulator screen-walk harness (docs/EMULATOR_TESTS.md): seeded
+    // offline data, no Telegram login, screenshot + hierarchy per
+    // screen on a GitHub Actions KVM emulator.
+    androidTestImplementation("androidx.test.ext:junit:1.1.5")
+    androidTestImplementation("androidx.compose.ui:ui-test-junit4:1.11.4")
+    debugImplementation("androidx.compose.ui:ui-test-manifest:1.11.4")
 }
 
 kotlin {

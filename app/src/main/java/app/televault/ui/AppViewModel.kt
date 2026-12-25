@@ -1569,7 +1569,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      */
     private fun onBackupConfigChanged() {
         backupSettingsStore.update {
-            it.copy(configUpdatedAtMs = System.currentTimeMillis())
+            it.copy(
+                configUpdatedAtMs = System.currentTimeMillis(),
+                // The user just acted: an earlier empty/failed
+                // attempt's gap and stale outcome ("No folders
+                // ticked") must not block or outlive the fix.
+                lastAttemptMs = 0,
+                lastAttemptOutcome = "",
+            )
         }
         val slotId = backupSettingsStore.slotId
         configSyncJob?.cancel()
@@ -1601,23 +1608,22 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     (settings.knownSourceFolders ?: emptySet()) + folderKey,
             )
         }
-        // Ticking a folder with Immediately schedule starts this
-        // account's backup right away (its own network/charging
-        // choices still apply).
+        // Ticking a folder starts this account's backup right
+        // away, whatever the schedule (its own network/charging
+        // choices still apply): the user just asked for this
+        // folder, an earlier empty run must not make it wait.
         onBackupConfigChanged()
-        if (enabled && updated.enabled &&
-            updated.schedule == BackupSchedule.Immediately &&
-            !updated.paused
-        ) {
+        if (enabled && updated.enabled && !updated.paused) {
             BackupScheduler.backUpNow(
-                getApplication(), backupSettingsStore.slotId, manual = false,
+                getApplication(), backupSettingsStore.slotId,
+                manual = false, userTriggered = true,
             )
         }
     }
 
     fun setAllSourceFoldersEnabled(enabled: Boolean) {
         val listed = _sourceFolders.value.map { it.folderKey }.toSet()
-        backupSettingsStore.update { settings ->
+        val updated = backupSettingsStore.update { settings ->
             settings.copy(
                 excludedSourceFolders = if (enabled) {
                     emptySet()
@@ -1629,6 +1635,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             )
         }
         onBackupConfigChanged()
+        if (enabled && updated.enabled && !updated.paused) {
+            BackupScheduler.backUpNow(
+                getApplication(), backupSettingsStore.slotId,
+                manual = false, userTriggered = true,
+            )
+        }
     }
 
     fun setIncludeSmallPhotos(include: Boolean) {
@@ -1652,6 +1664,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 getApplication(), backupSettingsStore.slotId, settings,
                 resetTimer = true,
             )
+            if (!settings.paused) {
+                BackupScheduler.backUpNow(
+                    getApplication(), backupSettingsStore.slotId,
+                    manual = false, userTriggered = true,
+                )
+            }
         } else {
             BackupScheduler.cancelAll(
                 getApplication(), backupSettingsStore.slotId,
@@ -1667,20 +1685,22 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun setBackupSchedule(schedule: BackupSchedule) {
-        // (kick below when Immediately is chosen while enabled)
         val settings = backupSettingsStore.update { it.copy(schedule = schedule) }
         onBackupConfigChanged()
+        if (settings.enabled) {
+            // Re-plan first: apply() drops the old queued run, so
+            // kicking before it would cancel the fresh run too.
+            BackupScheduler.apply(
+                getApplication(), backupSettingsStore.slotId, settings,
+                resetTimer = true,
+            )
+        }
         if (settings.enabled && schedule == BackupSchedule.Immediately &&
             !settings.paused
         ) {
             BackupScheduler.backUpNow(
-                getApplication(), backupSettingsStore.slotId, manual = false,
-            )
-        }
-        if (settings.enabled) {
-            BackupScheduler.apply(
-                getApplication(), backupSettingsStore.slotId, settings,
-                resetTimer = true,
+                getApplication(), backupSettingsStore.slotId,
+                manual = false, userTriggered = true,
             )
         }
     }
@@ -1693,6 +1713,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 getApplication(), backupSettingsStore.slotId, settings,
                 resetTimer = true,
             )
+            // The new network choice may unblock a waiting backup
+            // right now; do not make it wait for the next due time.
+            if (!settings.paused) {
+                BackupScheduler.backUpNow(
+                    getApplication(), backupSettingsStore.slotId,
+                    manual = false, userTriggered = true,
+                )
+            }
         }
     }
 
@@ -1704,6 +1732,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 getApplication(), backupSettingsStore.slotId, settings,
                 resetTimer = true,
             )
+            if (!settings.paused) {
+                BackupScheduler.backUpNow(
+                    getApplication(), backupSettingsStore.slotId,
+                    manual = false, userTriggered = true,
+                )
+            }
         }
     }
 
@@ -1724,20 +1758,37 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
         val settings = backupSettingsStore.refresh()
         val (isWifi, isMobile) = BackupScheduler.currentTransports(context)
-        if (!BackupLogic.networkAllowed(settings.network, isWifi, isMobile)) {
-            _notice.value =
-                "Backup is set to ${settings.network.label.lowercase()}; it will " +
-                    "start automatically when that network is available."
-        }
-        // Manual run for THIS account, queued behind any other
-        // account's backup already running.
-        val queued = BackupScheduler.backUpNow(
+        val networkOk =
+            BackupLogic.networkAllowed(settings.network, isWifi, isMobile)
+        // Manual run for THIS account. A stale queued run is
+        // replaced, never allowed to swallow the tap; the notice
+        // names what it is actually waiting for.
+        val result = BackupScheduler.backUpNow(
             context, backupSettingsStore.slotId, manual = true,
         )
-        if (!queued) {
-            _notice.value =
-                "Backup for this account is already queued and " +
-                    "will start by itself."
+        _notice.value = when (result) {
+            BackupScheduler.QueueResult.AlreadyRunning ->
+                "Backup for this account is already running."
+            BackupScheduler.QueueResult.BehindOtherAccount ->
+                "Another account's backup is running; this " +
+                    "account's backup is queued right after it" +
+                    if (networkOk) {
+                        "."
+                    } else {
+                        " and also waits for " +
+                            "${settings.network.label.lowercase()}."
+                    }
+            BackupScheduler.QueueResult.Queued,
+            BackupScheduler.QueueResult.AlreadyQueued,
+            BackupScheduler.QueueResult.Disabled,
+            -> if (networkOk) {
+                "Backup queued for this account — it starts by " +
+                    "itself and progress shows here."
+            } else {
+                "Backup queued for this account, waiting for " +
+                    "${settings.network.label.lowercase()}; it " +
+                    "starts by itself when that is available."
+            }
         }
     }
 

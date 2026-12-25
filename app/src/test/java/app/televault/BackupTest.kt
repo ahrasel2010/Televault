@@ -693,3 +693,71 @@ class FloodWaitParseTest {
         assertTrue(message.contains("retry automatically"))
     }
 }
+
+class BackupQueueStatusTest {
+    @Test
+    fun remainingCountsTickedFolderBeforeScan() {
+        // Screenshot case: new account, WhatsApp Video ticked (1 item),
+        // nothing in Room yet.
+        org.junit.Assert.assertEquals(
+            1, BackupLogic.remainingEstimate(pending = 0, done = 0, selectedItems = 1),
+        )
+        // Already backed up items do not come back as remaining.
+        org.junit.Assert.assertEquals(
+            0, BackupLogic.remainingEstimate(pending = 0, done = 5, selectedItems = 5),
+        )
+        // Room pending wins when it knows more.
+        org.junit.Assert.assertEquals(
+            7, BackupLogic.remainingEstimate(pending = 7, done = 5, selectedItems = 5),
+        )
+    }
+
+    @Test
+    fun immediatelyNeverShowsFutureDueTime() {
+        // Ticked folder, Wi-Fi present: due now, not "+15 minutes".
+        org.junit.Assert.assertEquals(
+            BackupLogic.BackupStatusKind.DueNow,
+            BackupLogic.statusKind(
+                BackupSchedule.Immediately, paused = false,
+                foldersSelected = 1, remaining = 1, due = false,
+                waits = emptyList(),
+            ),
+        )
+        // Ticked folder, no Wi-Fi: waiting, named.
+        org.junit.Assert.assertEquals(
+            BackupLogic.BackupStatusKind.Waiting,
+            BackupLogic.statusKind(
+                BackupSchedule.Immediately, paused = false,
+                foldersSelected = 1, remaining = 1, due = false,
+                waits = listOf(BackupLogic.BackupWait.Wifi),
+            ),
+        )
+        // Nothing remaining: up to date, no clock time.
+        org.junit.Assert.assertEquals(
+            BackupLogic.BackupStatusKind.ImmediatelyUpToDate,
+            BackupLogic.statusKind(
+                BackupSchedule.Immediately, paused = false,
+                foldersSelected = 1, remaining = 0, due = true,
+                waits = emptyList(),
+            ),
+        )
+        // No folder ticked: say that, not a due time.
+        org.junit.Assert.assertEquals(
+            BackupLogic.BackupStatusKind.NoFolders,
+            BackupLogic.statusKind(
+                BackupSchedule.Immediately, paused = false,
+                foldersSelected = 0, remaining = 0, due = true,
+                waits = emptyList(),
+            ),
+        )
+        // Daily still shows its next due time.
+        org.junit.Assert.assertEquals(
+            BackupLogic.BackupStatusKind.NextDue,
+            BackupLogic.statusKind(
+                BackupSchedule.Daily, paused = false,
+                foldersSelected = 3, remaining = 2, due = false,
+                waits = emptyList(),
+            ),
+        )
+    }
+}

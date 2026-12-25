@@ -393,8 +393,23 @@ fun AutoBackupCard(viewModel: AppViewModel) {
             }
 
             // ---- Status ----
+            // Remaining before a run scans: ticked folders' items
+            // count too, so ticking a 1-item folder shows
+            // Remaining: 1 at once instead of 0 (2026-12-25).
+            val selectedFolders = sourceFolders.filter {
+                BackupLogic.isSourceFolderSelected(
+                    it.folderKey,
+                    settings.excludedSourceFolders,
+                    settings.knownSourceFolders,
+                )
+            }
+            val remaining = BackupLogic.remainingEstimate(
+                pending = counts.pending,
+                done = counts.done,
+                selectedItems = selectedFolders.sumOf { it.itemCount },
+            )
             Text(
-                "Backed up: ${counts.done}  •  Remaining: ${counts.pending}" +
+                "Backed up: ${counts.done}  •  Remaining: $remaining" +
                     if (counts.failed > 0) "  •  Failed: ${counts.failed}" else "",
             )
             Text(
@@ -417,34 +432,48 @@ fun AutoBackupCard(viewModel: AppViewModel) {
                     isMobile = transports.second,
                     isCharging = charging,
                 )
+                val kind = BackupLogic.statusKind(
+                    schedule = settings.schedule,
+                    paused = settings.paused,
+                    foldersSelected = selectedFolders.size,
+                    remaining = remaining,
+                    due = now >= dueAt,
+                    waits = waits,
+                )
                 Text(
-                    when {
-                        settings.paused ->
+                    when (kind) {
+                        BackupLogic.BackupStatusKind.Paused ->
                             "Auto Backup is paused and will not run until you tap Resume below."
-                        now >= dueAt && waits.isEmpty() ->
-                            "Backup is due" +
-                                if (dueAt > 0) {
-                                    " (overdue since ${formatDateTime(dueAt)})"
-                                } else {
-                                    ""
-                                } +
-                                " and your conditions are met — it will " +
-                                "start on its own. Tap Back up now to " +
-                                "start it immediately."
-                        now >= dueAt ->
-                            "Backup is overdue" +
-                                if (dueAt > 0) {
-                                    " since ${formatDateTime(dueAt)}"
-                                } else {
-                                    ""
-                                } +
-                                ". Waiting for: " +
+                        BackupLogic.BackupStatusKind.NoFolders ->
+                            "No folder ticked for this account yet — " +
+                                "tick a folder above and backup starts " +
+                                "by itself."
+                        BackupLogic.BackupStatusKind.DueNow ->
+                            "Backup is due now and your conditions are " +
+                                "met — it starts by itself. Tap Back " +
+                                "up now to start it immediately."
+                        BackupLogic.BackupStatusKind.Waiting ->
+                            "Backup is due now. Waiting for: " +
                                 waits.joinToString(" and ") {
                                     BackupLogic.waitLabel(it)
                                 } +
-                                ". It starts by itself when that is available; " +
-                                "your network/charging choice is unchanged."
-                        else ->
+                                ". It starts by itself when that is " +
+                                "available; your network/charging " +
+                                "choice is unchanged."
+                        BackupLogic.BackupStatusKind.ImmediatelyUpToDate ->
+                            "Everything ticked is backed up. New " +
+                                "photos/videos back up within about " +
+                                "15 minutes (sooner while the app is " +
+                                "open)" +
+                                if (waits.isEmpty()) {
+                                    "."
+                                } else {
+                                    ", waiting for " +
+                                        waits.joinToString(" and ") {
+                                            BackupLogic.waitLabel(it)
+                                        } + "."
+                                }
+                        BackupLogic.BackupStatusKind.NextDue ->
                             "Next backup due ${formatDateTime(dueAt)}" +
                                 " (${settings.schedule.label.lowercase()}, " +
                                 settings.network.label.lowercase() +
@@ -458,6 +487,27 @@ fun AutoBackupCard(viewModel: AppViewModel) {
                     },
                     style = MaterialTheme.typography.bodySmall,
                 )
+                // Queued is only claimed when a run really is in
+                // the queue, with what it waits for.
+                val queued = remember(settings, progress) {
+                    activeAccount?.slotId?.let {
+                        BackupScheduler.queuedManual(context, it)
+                    }
+                }
+                if (queued != null) {
+                    Text(
+                        "A backup run for this account is queued" +
+                            if (waits.isEmpty()) {
+                                " and will start by itself."
+                            } else {
+                                ", waiting for " +
+                                    waits.joinToString(" and ") {
+                                        BackupLogic.waitLabel(it)
+                                    } + "."
+                            },
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
             }
             if (settings.lastAttemptMs > 0 &&
                 settings.lastAttemptOutcome.isNotBlank()

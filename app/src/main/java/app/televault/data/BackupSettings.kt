@@ -175,6 +175,17 @@ class BackupSettingsStore(
         }
     }
 
+    /**
+     * The user just changed this account's backup config (ticked a
+     * folder, chose Immediately, enabled backup…). An earlier empty
+     * or failed attempt must not make the new work wait out the
+     * auto-attempt gap, and its stale outcome ("No folders ticked")
+     * must not stay on screen after the user fixed exactly that.
+     */
+    fun clearAttemptGap() {
+        update { it.copy(lastAttemptMs = 0, lastAttemptOutcome = "") }
+    }
+
     /** An attempt started, or ended before/without a queue pass. */
     fun recordAttempt(outcome: String) {
         val now = System.currentTimeMillis()

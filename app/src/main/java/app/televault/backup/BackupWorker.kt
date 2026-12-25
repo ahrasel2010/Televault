@@ -689,11 +689,23 @@ class BackupWorker(
             }
         }
         Diagnostics.log("backup", "run finished: $summary")
-        // Stamp every completed queue pass, even a partial one: the
-        // summary says what remains, and the next due time counts
-        // from this run. Only stamping fully-clean runs froze "Last
-        // backup" 9 days back while 8 files kept failing (1.0.6).
-        settingsStore.recordRunFinished(summary)
+        if (scanned.isEmpty() && scannedAll.isNotEmpty()) {
+            // Nothing was ticked, so nothing backed up: this is NOT
+            // a finished backup run. Stamping lastRunFinished here
+            // pushed "Immediately" 15 minutes into the future and
+            // the screen showed a next-due time while the user had
+            // just ticked a folder (2026-12-25). Record the attempt
+            // only; due stays "now", and ticking a folder clears
+            // the attempt gap and starts a fresh run at once.
+            settingsStore.recordAttempt(summary)
+        } else {
+            // Stamp every completed queue pass, even a partial one:
+            // the summary says what remains, and the next due time
+            // counts from this run. Only stamping fully-clean runs
+            // froze "Last backup" 9 days back while 8 files kept
+            // failing (1.0.6).
+            settingsStore.recordRunFinished(summary)
+        }
         BackupProgress.update { it.copy(message = summary, currentFileName = "") }
         if (manual || uploaded > 0 || failed > 0) {
             BackupNotifications.showDone(context, summary)

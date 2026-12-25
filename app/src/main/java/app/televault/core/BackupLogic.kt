@@ -142,6 +142,54 @@ object BackupLogic {
         lastAttemptMs <= 0 || nowMs - lastAttemptMs >= MIN_AUTO_ATTEMPT_GAP_MS
 
     /**
+     * Remaining files to show before a run has scanned. Room only
+     * learns about a ticked folder's files during a run, so right
+     * after ticking "WhatsApp Video (1 item)" the screen said
+     * Remaining: 0 (2026-12-25). Estimate from the ticked folders'
+     * item counts minus what is already backed up; the run's own
+     * dedup scan replaces this with the exact number.
+     */
+    fun remainingEstimate(pending: Int, done: Int, selectedItems: Int): Int =
+        maxOf(pending, (selectedItems - done).coerceAtLeast(0))
+
+    /** What the Auto Backup status line should say (1.0.12). */
+    enum class BackupStatusKind {
+        Paused, NoFolders, DueNow, Waiting, NextDue, ImmediatelyUpToDate,
+    }
+
+    /**
+     * "Immediately" must never show a future clock time as if the
+     * user had to wait for it: with files remaining it is due now
+     * (or waiting for its named condition); with nothing remaining
+     * it is up to date and new files are picked up as they appear.
+     * A run that backed up nothing because no folder was ticked
+     * does not move the due time at all (worker side), so this
+     * stays DueNow until a real run finishes.
+     */
+    fun statusKind(
+        schedule: BackupSchedule,
+        paused: Boolean,
+        foldersSelected: Int,
+        remaining: Int,
+        due: Boolean,
+        waits: List<BackupWait>,
+    ): BackupStatusKind = when {
+        paused -> BackupStatusKind.Paused
+        foldersSelected <= 0 -> BackupStatusKind.NoFolders
+        schedule == BackupSchedule.Immediately && remaining > 0 ->
+            if (waits.isEmpty()) {
+                BackupStatusKind.DueNow
+            } else {
+                BackupStatusKind.Waiting
+            }
+        schedule == BackupSchedule.Immediately ->
+            BackupStatusKind.ImmediatelyUpToDate
+        due && waits.isEmpty() -> BackupStatusKind.DueNow
+        due -> BackupStatusKind.Waiting
+        else -> BackupStatusKind.NextDue
+    }
+
+    /**
      * Whether the current network satisfies the user's choice.
      * [isWifi] = Wi-Fi/Ethernet transport, [isMobile] = cellular transport.
      * WorkManager has no "cellular only" constraint, so the worker checks

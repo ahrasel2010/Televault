@@ -49,6 +49,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.foundation.BorderStroke
@@ -1506,6 +1508,13 @@ private fun AccountAvatar(
             .size(size)
             .clip(CircleShape)
             .background(MaterialTheme.colorScheme.primary)
+            // The letter-only avatar had no label at all: screen
+            // readers (and UI tests) could not find Settings.
+            .semantics {
+                if (onClick != null) {
+                    contentDescription = "Account and settings"
+                }
+            }
             .then(
                 if (onClick != null) Modifier.clickable { onClick() }
                 else Modifier,

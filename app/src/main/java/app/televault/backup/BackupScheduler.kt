@@ -77,6 +77,27 @@ object BackupScheduler {
     fun periodicWorkName(slotId: String) = "televault-auto-backup-$slotId"
     fun slotTag(slotId: String) = "televault-backup-slot-$slotId"
 
+    /** Tag on one-time runs only (periodic work carries [slotTag]). */
+    fun oneShotTag(slotId: String) = "televault-backup-oneshot-$slotId"
+
+    /** Outcome of asking for a run, so the UI can say the truth. */
+    enum class QueueResult {
+        /** Fresh run queued; starts when its conditions are met. */
+        Queued,
+
+        /** This account's backup is running right now. */
+        AlreadyRunning,
+
+        /** Queued behind another account's running backup. */
+        BehindOtherAccount,
+
+        /** A run for this account is already queued (auto check). */
+        AlreadyQueued,
+
+        /** Backup is off for this account (automatic request). */
+        Disabled,
+    }
+
     // ---- queued-slot record (dedup across due-checks) ----
 
     @Synchronized
@@ -185,6 +206,9 @@ object BackupScheduler {
                 "chargingOnly=${settings.chargingOnly}, resetTimer=$resetTimer",
         )
         if (resetTimer) {
+            // The user changed conditions: an earlier empty/failed
+            // attempt's gap must not block the new work (1.0.12).
+            BackupSettingsStore.get(context, slotId).clearAttemptGap()
             // Conditions may have changed: drop this slot's queued
             // due run (queued under old constraints) and re-evaluate.
             // Other accounts' queued runs are untouched.
@@ -327,13 +351,40 @@ object BackupScheduler {
         slotId: String,
         settings: BackupSettings,
         manual: Boolean,
-    ): Boolean {
-        if (!BackupLogic.shouldQueueBackup(queuedManual(context, slotId), manual)) {
-            Diagnostics.log(
-                "backup",
-                "backup for $slotId already queued; not stacking another",
-            )
-            return false
+        userTriggered: Boolean = false,
+    ): QueueResult {
+        val progress = BackupProgress.state.value
+        if (progress.running && progress.slotId == slotId) {
+            return QueueResult.AlreadyRunning
+        }
+        val alreadyQueued = queuedManual(context, slotId)
+        // A user action (ticked a folder, chose Immediately, tapped
+        // Back up now) must never be swallowed by a run queued
+        // BEFORE that action: that run may sit in retry backoff or
+        // behind old constraints while the screen says "already
+        // queued" and nothing visibly happens (2026-12-25). When
+        // nothing is running, replace the whole chain with a fresh
+        // run for this account and re-queue the other accounts
+        // behind it. When another account is running, this run
+        // honestly queues behind it and reads the fresh settings
+        // when its turn comes.
+        val forceFresh = userTriggered && alreadyQueued != null &&
+            !progress.running
+        if (alreadyQueued != null && !forceFresh) {
+            if (manual && !alreadyQueued && !progress.running) {
+                // Manual tap jumps a merely-queued due run: fall
+                // through and replace it below.
+            } else {
+                Diagnostics.log(
+                    "backup",
+                    "backup for $slotId already queued; not stacking another",
+                )
+                return if (progress.running) {
+                    QueueResult.BehindOtherAccount
+                } else {
+                    QueueResult.AlreadyQueued
+                }
+            }
         }
         val request = OneTimeWorkRequestBuilder<BackupWorker>()
             .setConstraints(constraints(settings, manual = manual))
@@ -342,24 +393,26 @@ object BackupScheduler {
                 if (manual) 5 else 15, TimeUnit.MINUTES,
             )
             .apply {
-                if (manual) {
+                if (manual || userTriggered) {
                     setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
                 }
             }
             .setInputData(workDataOf(INPUT_MANUAL to manual, INPUT_SLOT to slotId))
             .addTag(QUEUE_WORK_NAME)
             .addTag(slotTag(slotId))
+            .addTag(oneShotTag(slotId))
             .build()
         // One shared chain for all accounts: runs execute one after
         // another. APPEND_OR_REPLACE so a cancelled/failed run for
         // one account never cancels the next account's queued run.
-        // A manual Back up now jumps ahead of merely-queued runs
+        // A user-triggered run jumps ahead of merely-queued runs
         // for other accounts (never a running one): those runs are
         // re-queued behind it, so an old account's overdue backup
         // cannot make the current account wait.
-        val othersQueued = if (manual &&
-            !BackupProgress.state.value.running
-        ) {
+        val replaceChain = (manual || userTriggered) &&
+            !BackupProgress.state.value.running &&
+            queuedMap(context).isNotEmpty()
+        val othersQueued = if (replaceChain) {
             queuedMap(context).filterKeys { it != slotId }
         } else {
             emptyMap()
@@ -367,13 +420,16 @@ object BackupScheduler {
         WorkManager.getInstance(context.applicationContext)
             .enqueueUniqueWork(
                 QUEUE_WORK_NAME,
-                if (othersQueued.isNotEmpty()) {
+                if (replaceChain) {
                     ExistingWorkPolicy.REPLACE
                 } else {
                     ExistingWorkPolicy.APPEND_OR_REPLACE
                 },
                 request,
             )
+        // REPLACE cancelled this slot's old queued run too; the
+        // record now describes only the fresh one.
+        clearQueued(context, slotId)
         markQueued(context, slotId, manual)
         for ((otherSlot, otherManual) in othersQueued) {
             clearQueued(context, otherSlot)
@@ -384,24 +440,39 @@ object BackupScheduler {
             }
         }
         Diagnostics.log(
-            "backup", "one-time backup queued for $slotId (manual=$manual)",
+            "backup",
+            "one-time backup queued for $slotId (manual=$manual, " +
+                "userTriggered=$userTriggered, replaced=$replaceChain)",
         )
-        return true
+        return if (BackupProgress.state.value.running) {
+            QueueResult.BehindOtherAccount
+        } else {
+            QueueResult.Queued
+        }
     }
 
     /**
-     * "Back up now" / observer run for [slotId] (default: the
-     * active account). Returns false when an equivalent run is
-     * already queued for that account.
+     * "Back up now" / tick / observer run for [slotId] (default:
+     * the active account). [userTriggered] = the user just acted
+     * (ticked a folder, chose Immediately, tapped the button):
+     * the attempt gap is cleared and a stale queued run is
+     * replaced with a fresh one instead of swallowing the action.
      */
     fun backUpNow(
         context: Context,
         slotId: String = AccountStore.activeSlot(context),
         manual: Boolean = true,
-    ): Boolean {
+        userTriggered: Boolean = manual,
+    ): QueueResult {
         val settings = BackupSettingsStore.get(context, slotId).refresh()
-        if (!manual && !settings.enabled) return false
-        return enqueueRun(context, slotId, settings, manual)
+        if (!manual && !settings.enabled) return QueueResult.Disabled
+        if (userTriggered) {
+            BackupSettingsStore.get(context, slotId).clearAttemptGap()
+        }
+        return enqueueRun(
+            context, slotId, settings, manual,
+            userTriggered = userTriggered,
+        )
     }
 
     /**

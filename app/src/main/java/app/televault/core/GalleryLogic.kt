@@ -34,6 +34,41 @@ object GalleryLogic {
             mediaKindOf(mimeOf(it), nameOf(it)) == kind
     }
 
+    // ---- Cloud back navigation (1.0.10) ----
+
+    /** What one Back press in Cloud does, in priority order. */
+    enum class CloudBackAction {
+        /** Selection open: Back only clears it. */
+        ClearSelection,
+        /** Entered from Folders/dashboard: Back returns there. */
+        ReturnToOrigin,
+        /** Folder picked by chip inside Cloud: Back shows All. */
+        ShowAllFolders,
+        /** Plain All view: Back leaves Cloud (parent handler). */
+        LeaveCloud,
+    }
+
+    /**
+     * 1.0.10: opening a folder from the Folders grid landed in
+     * Cloud with only a folder filter, so Back cleared the filter
+     * and dumped the user into All folders instead of returning
+     * to the Folders grid they came from. The entry origin is now
+     * remembered: origin entry backs out to that screen, a chip
+     * pick inside Cloud backs out to All, and selection always
+     * closes first. (An open viewer is a dialog with its own
+     * Back handler, so it closes before this is consulted.)
+     */
+    fun cloudBackAction(
+        hasSelection: Boolean,
+        folderChatId: Long?,
+        returnTab: Int?,
+    ): CloudBackAction = when {
+        hasSelection -> CloudBackAction.ClearSelection
+        returnTab != null -> CloudBackAction.ReturnToOrigin
+        folderChatId != null -> CloudBackAction.ShowAllFolders
+        else -> CloudBackAction.LeaveCloud
+    }
+
     // ---- Offline files sections (1.0.9) ----
 
     /**

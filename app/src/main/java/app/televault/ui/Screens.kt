@@ -36,6 +36,7 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.grid.GridCells
@@ -69,6 +70,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.TextButton
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.List
 import androidx.compose.material.icons.filled.Phone
@@ -96,6 +98,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
+import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -949,6 +952,9 @@ internal data class CloudRequest(
     val kind: MediaKind,
     val folderChatId: Long?,
     val nonce: Int,
+    // 1.0.10: tab Back returns to (Folders grid / dashboard).
+    // Null = plain Cloud entry, Back follows chip rules.
+    val returnTab: Int? = null,
 )
 
 @Composable
@@ -1151,7 +1157,11 @@ private fun MainScreen(
                     when (tab) {
                         0 -> HomeScreen(viewModel, onGo = { tab = it })
                         1 -> FilesTab(viewModel, onExit = { tab = 0 })
-                        2 -> GalleryScreen(viewModel, cloudRequest) { cloudRequest = null }
+                        2 -> GalleryScreen(
+                            viewModel, cloudRequest,
+                            onCloudRequestConsumed = { cloudRequest = null },
+                            onBackToOrigin = { tab = it },
+                        )
                         3 -> SearchScreen(
                             viewModel,
                             onOpenPeople = { tab = 8 },
@@ -1167,6 +1177,7 @@ private fun MainScreen(
                                 cloudNonce++
                                 cloudRequest = CloudRequest(
                                     kind, folderChatId, cloudNonce,
+                                    returnTab = 5,
                                 )
                                 tab = 2
                             },
@@ -1179,6 +1190,7 @@ private fun MainScreen(
                                 cloudNonce++
                                 cloudRequest = CloudRequest(
                                     kind, folderChatId, cloudNonce,
+                                    returnTab = 7,
                                 )
                                 tab = 2
                             },
@@ -2267,6 +2279,7 @@ private fun GalleryScreen(
     viewModel: AppViewModel,
     cloudRequest: CloudRequest? = null,
     onCloudRequestConsumed: () -> Unit = {},
+    onBackToOrigin: (Int) -> Unit = {},
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -2287,6 +2300,12 @@ private fun GalleryScreen(
     val kind = runCatching { MediaKind.valueOf(kindName) }
         .getOrDefault(MediaKind.Photo)
     var folderFilter by rememberSaveable { mutableStateOf<Long?>(null) }
+    // 1.0.10: where Back returns when Cloud was entered from the
+    // Folders grid (5) or the dashboard (7). Saveable so switching
+    // tabs and coming back keeps the same Back behaviour; picking
+    // a folder by chip inside Cloud clears it (chip entry backs
+    // out to All folders instead).
+    var cloudReturnTab by rememberSaveable { mutableStateOf<Int?>(null) }
     var selected by remember { mutableStateOf<FileEntity?>(null) }
     var showNewFolder by remember { mutableStateOf(false) }
     // Long-press marking (multi-select).
@@ -2297,6 +2316,7 @@ private fun GalleryScreen(
         val request = cloudRequest ?: return@LaunchedEffect
         kindName = request.kind.name
         folderFilter = request.folderChatId
+        cloudReturnTab = request.returnTab
         marked = emptySet()
         onCloudRequestConsumed()
     }
@@ -2403,13 +2423,41 @@ private fun GalleryScreen(
     val markedFiles = remember(visible, marked) {
         visible.filter { fileKey(it) in marked }
     }
-    // Back clears selection first, then the folder filter.
-    BackHandler(enabled = marked.isNotEmpty() || folderFilter != null) {
-        when {
-            marked.isNotEmpty() -> marked = emptySet()
-            folderFilter != null -> folderFilter = null
+    // Back (1.0.10): selection first, then back to the screen
+    // Cloud was entered from (Folders grid / dashboard), then a
+    // chip-picked folder back to All. Plain All falls through to
+    // the parent handler (Home). An open viewer is a dialog with
+    // its own Back handler and closes before this runs.
+    fun cloudGoBack() {
+        when (
+            GalleryLogic.cloudBackAction(
+                hasSelection = marked.isNotEmpty(),
+                folderChatId = folderFilter,
+                returnTab = cloudReturnTab,
+            )
+        ) {
+            GalleryLogic.CloudBackAction.ClearSelection ->
+                marked = emptySet()
+            GalleryLogic.CloudBackAction.ReturnToOrigin -> {
+                val origin = cloudReturnTab
+                cloudReturnTab = null
+                // Leaving the folder: Cloud opened directly later
+                // shows All folders, not this folder again.
+                folderFilter = null
+                marked = emptySet()
+                if (origin != null) onBackToOrigin(origin)
+            }
+            GalleryLogic.CloudBackAction.ShowAllFolders -> {
+                folderFilter = null
+                marked = emptySet()
+            }
+            GalleryLogic.CloudBackAction.LeaveCloud -> Unit
         }
     }
+    BackHandler(
+        enabled = marked.isNotEmpty() || folderFilter != null ||
+            cloudReturnTab != null,
+    ) { cloudGoBack() }
     val galleryGridState = rememberLazyGridState()
     // Collapsing header card (0.5.6): scrolling the photos up folds
     // the Cloud options into one slim row; tapping it or returning
@@ -2448,6 +2496,7 @@ private fun GalleryScreen(
             folders.none { it.chatId == folderFilter }
         ) {
             folderFilter = null
+            cloudReturnTab = null
             marked = emptySet()
         }
     }
@@ -2522,6 +2571,19 @@ private fun GalleryScreen(
             expandLabel = "Show Cloud options",
             collapseLabel = "Hide Cloud options",
             slimActions = {
+                if (cloudReturnTab != null || folderFilter != null) {
+                    HeaderIconButton(
+                        label = if (cloudReturnTab == 5) {
+                            "Back to Folders"
+                        } else if (cloudReturnTab != null) {
+                            "Back"
+                        } else {
+                            "Back to All folders"
+                        },
+                        icon = Icons.AutoMirrored.Filled.ArrowBack,
+                        onClick = { cloudGoBack() },
+                    )
+                }
                 HeaderIconButton(
                     label = if (preparing) "Preparing…" else "Upload",
                     icon = UploadSelectionIcon,
@@ -2530,20 +2592,56 @@ private fun GalleryScreen(
                 )
             },
         ) {
+            if (cloudReturnTab != null || folderFilter != null) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    TextButton(onClick = { cloudGoBack() }) {
+                        Icon(
+                            Icons.AutoMirrored.Filled.ArrowBack,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Text(
+                            when {
+                                cloudReturnTab == 5 -> "Back to Folders"
+                                cloudReturnTab != null -> "Back"
+                                else -> "Back to All folders"
+                            },
+                        )
+                    }
+                    Text(
+                        folders.firstOrNull {
+                            it.chatId == folderFilter
+                        }?.name ?: "All folders",
+                        style = MaterialTheme.typography.titleSmall,
+                        maxLines = 1,
+                    )
+                }
+            }
             Row(
                 modifier = Modifier.horizontalScroll(folderChipsScroll),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 FilterChip(
                     selected = folderFilter == null,
-                    onClick = { folderFilter = null; marked = emptySet() },
+                    onClick = {
+                        folderFilter = null
+                        cloudReturnTab = null
+                        marked = emptySet()
+                    },
                     label = { Text("All folders") },
                 )
                 folders.forEach { folder ->
                     FilterChip(
                         selected = folderFilter == folder.chatId,
                         onClick = {
+                            // Chip entry: Back goes to All folders,
+                            // not to wherever Cloud was opened from.
                             folderFilter = folder.chatId
+                            cloudReturnTab = null
                             marked = emptySet()
                         },
                         label = { Text(folder.name) },
@@ -3585,9 +3683,15 @@ private fun FoldersScreen(
         onOpenFolder(kind, folder.chatId)
     }
 
+    // Saveable (1.0.10): opening a folder and pressing Back must
+    // land on the same scroll position, not the top. The tab
+    // state holder only retains saveable state.
+    val foldersGridState = rememberSaveable(
+        saver = LazyGridState.Saver,
+    ) { LazyGridState() }
     LazyVerticalGrid(
         columns = GridCells.Fixed(if (view == FolderView.Grid) 2 else 1),
-        state = rememberLazyGridState(),
+        state = foldersGridState,
         horizontalArrangement = Arrangement.spacedBy(10.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
         modifier = Modifier.fillMaxSize(),

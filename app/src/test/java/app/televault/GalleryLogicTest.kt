@@ -495,4 +495,33 @@ class OfflineSectionLogicTest {
         )
         assertTrue(empty.values.all { it == 0 })
     }
+
+    @Test
+    fun cloudBackReturnsToOriginNotAllFolders() {
+        // Folders grid entry: Back returns to the grid.
+        assertEquals(
+            GalleryLogic.CloudBackAction.ReturnToOrigin,
+            GalleryLogic.cloudBackAction(false, 42L, 5),
+        )
+        // Dashboard kind jump (no folder): still returns.
+        assertEquals(
+            GalleryLogic.CloudBackAction.ReturnToOrigin,
+            GalleryLogic.cloudBackAction(false, null, 7),
+        )
+        // Chip-picked folder inside Cloud: Back shows All.
+        assertEquals(
+            GalleryLogic.CloudBackAction.ShowAllFolders,
+            GalleryLogic.cloudBackAction(false, 42L, null),
+        )
+        // Plain All view: Back leaves Cloud.
+        assertEquals(
+            GalleryLogic.CloudBackAction.LeaveCloud,
+            GalleryLogic.cloudBackAction(false, null, null),
+        )
+        // Selection closes before any navigation.
+        assertEquals(
+            GalleryLogic.CloudBackAction.ClearSelection,
+            GalleryLogic.cloudBackAction(true, 42L, 5),
+        )
+    }
 }

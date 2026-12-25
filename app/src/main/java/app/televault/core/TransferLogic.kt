@@ -5,6 +5,37 @@ package app.televault.core
  * unit-tested. The repository wires these to real TDLib updates.
  */
 object TransferLogic {
+
+    /**
+     * Who owns the live download banner (1.0.13). One banner slot is
+     * shared by Restore, the offline-sync job, folder-offline and
+     * single viewer/offline downloads, identified by the reason
+     * line. A job that ends must clear ITS banner — the Restore
+     * banner once stayed on screen after "Restore complete"
+     * because per-file downloads deliberately do not clear it
+     * mid-job and the job itself never did — but must not clear a
+     * banner another job has since put up.
+     */
+    enum class BannerOwner { Restore, OfflineSync, FolderOffline, Other }
+
+    fun bannerOwnerOf(reason: String?): BannerOwner = when {
+        reason == null -> BannerOwner.Other
+        reason == "Restore download" -> BannerOwner.Restore
+        reason.startsWith("Folder '") &&
+            reason.contains("for offline use") ->
+            BannerOwner.FolderOffline
+        reason.startsWith("For offline use") ->
+            BannerOwner.OfflineSync
+        else -> BannerOwner.Other
+    }
+
+    /** True when the banner currently up belongs to [owner]. */
+    fun shouldClearBanner(
+        currentReason: String?,
+        owner: BannerOwner,
+    ): Boolean = currentReason != null &&
+        bannerOwnerOf(currentReason) == owner
+
     /** How many times a flood-waited step is retried automatically. */
     const val MAX_FLOOD_RETRIES = 3
 

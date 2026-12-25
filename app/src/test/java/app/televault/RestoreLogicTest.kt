@@ -5,6 +5,7 @@ import app.televault.core.RestoreDestination
 import app.televault.core.RestoreLogic
 import app.televault.core.RestorePhase
 import app.televault.core.RestoreState
+import app.televault.core.TransferLogic
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -117,6 +118,52 @@ class RestoreLogicTest {
         assertTrue(state.isRunning)
         assertFalse(
             RestoreState(RestorePhase.Finished, "").isRunning,
+        )
+    }
+
+    @Test
+    fun bannerOwnershipClearsOnlyOwnJob() {
+        // 1.0.13: the Restore banner stayed up after "Restore
+        // complete" because no one cleared it. Each job clears
+        // only its own banner, never another job's live one.
+        assertEquals(
+            TransferLogic.BannerOwner.Restore,
+            TransferLogic.bannerOwnerOf("Restore download"),
+        )
+        assertEquals(
+            TransferLogic.BannerOwner.OfflineSync,
+            TransferLogic.bannerOwnerOf("For offline use (2 of 5)"),
+        )
+        assertEquals(
+            TransferLogic.BannerOwner.OfflineSync,
+            TransferLogic.bannerOwnerOf("For offline use"),
+        )
+        assertEquals(
+            TransferLogic.BannerOwner.FolderOffline,
+            TransferLogic.bannerOwnerOf(
+                "Folder 'Camera' for offline use (1 of 9)",
+            ),
+        )
+        assertEquals(
+            TransferLogic.BannerOwner.Other,
+            TransferLogic.bannerOwnerOf("Opening file"),
+        )
+        assertTrue(
+            TransferLogic.shouldClearBanner(
+                "Restore download",
+                TransferLogic.BannerOwner.Restore,
+            ),
+        )
+        assertFalse(
+            TransferLogic.shouldClearBanner(
+                "For offline use (2 of 5)",
+                TransferLogic.BannerOwner.Restore,
+            ),
+        )
+        assertFalse(
+            TransferLogic.shouldClearBanner(
+                null, TransferLogic.BannerOwner.Restore,
+            ),
         )
     }
 }

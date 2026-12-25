@@ -19,8 +19,8 @@ android {
         applicationId = "app.televault"
         minSdk = 26
         targetSdk = 36
-        versionCode = 42
-        versionName = "1.0.12"
+        versionCode = 43
+        versionName = "1.0.13"
 
         // Public builds embed NO Telegram API credentials: every user
         // enters their own api_id/api_hash in the setup wizard. The env

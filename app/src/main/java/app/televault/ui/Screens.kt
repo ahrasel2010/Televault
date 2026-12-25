@@ -1054,13 +1054,10 @@ private fun MainScreen(
                 )
             }
         }
-        // Notice / channel-op banners are NOT in this Column: they
-        // appear and disappear while an upload queue runs (queued
-        // notice at pick time, folder create between groups), and in
-        // flow each appearance shoved the whole screen down/up. They
-        // overlay the tab content instead (below), so they never
-        // move anything. The offline banner stays in flow: it can
-        // persist, and overlaying it would cover tab headers.
+        // Notice / channel-op / download banners sit in flow
+        // below the refresh pill (1.0.13): as overlays they covered
+        // screen titles. The one layout shift when a banner comes
+        // or goes is the honest price; covering a heading is not.
         TransferCard(
             viewModel,
             compact = transferCompact,
@@ -1138,6 +1135,48 @@ private fun MainScreen(
                 }
             }
         }
+        // 1.0.13: channel-op / offline-prompt / download / notice
+        // banners are IN FLOW, in their own rows above the tab
+        // content — like the refresh pill. As an overlay they
+        // covered screen titles (the Restore banner sat over the
+        // "Restore" heading). Each banner composable emits nothing
+        // when idle, so no empty row or spacing is left behind.
+        if (channelOpStatus != null) {
+            Card(modifier = Modifier.fillMaxWidth()) {
+                Text(
+                    channelOpStatus!!,
+                    modifier = Modifier.padding(12.dp),
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
+        }
+        // Live download progress (offline / viewer /
+        // save-to-folder): collected in its own
+        // composable so progress ticks do not
+        // recompose the whole screen.
+        OfflineSyncPromptBanner(viewModel)
+        DownloadStatusBanner(viewModel)
+        if (notice != null) {
+            val noticeHasRetry by
+                viewModel.noticeHasRetry.collectAsState()
+            Card(modifier = Modifier.fillMaxWidth()) {
+                Row(
+                    Modifier.padding(12.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(notice!!, modifier = Modifier.weight(1f))
+                    if (noticeHasRetry) {
+                        TextButton(
+                            onClick = { viewModel.retryNotice() },
+                        ) { Text("Retry") }
+                    }
+                    TextButton(onClick = { viewModel.clearNotice() }) {
+                        Text("OK")
+                    }
+                }
+            }
+        }
         Box(
             Modifier
                 .weight(1f)
@@ -1202,55 +1241,6 @@ private fun MainScreen(
                             },
                         )
                         else -> HomeScreen(viewModel, onGo = { tab = it })
-                    }
-                }
-            }
-            // Overlay banners (see note above TransferCard): drawn
-            // over the tab content, zero layout shift when they come
-            // or go mid-upload. Notice stays until OK is tapped.
-            run {
-                Column(
-                    Modifier
-                        .align(Alignment.TopCenter)
-                        .fillMaxWidth()
-                        .padding(horizontal = 8.dp, vertical = 8.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    if (channelOpStatus != null) {
-                        Card(modifier = Modifier.fillMaxWidth()) {
-                            Text(
-                                channelOpStatus!!,
-                                modifier = Modifier.padding(12.dp),
-                                style = MaterialTheme.typography.bodySmall,
-                            )
-                        }
-                    }
-                    // Live download progress (offline / viewer /
-                    // save-to-folder): collected in its own
-                    // composable so progress ticks do not
-                    // recompose the whole screen.
-                    OfflineSyncPromptBanner(viewModel)
-                    DownloadStatusBanner(viewModel)
-                    if (notice != null) {
-                        val noticeHasRetry by
-                            viewModel.noticeHasRetry.collectAsState()
-                        Card(modifier = Modifier.fillMaxWidth()) {
-                            Row(
-                                Modifier.padding(12.dp),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Text(notice!!, modifier = Modifier.weight(1f))
-                                if (noticeHasRetry) {
-                                    TextButton(
-                                        onClick = { viewModel.retryNotice() },
-                                    ) { Text("Retry") }
-                                }
-                                TextButton(onClick = { viewModel.clearNotice() }) {
-                                    Text("OK")
-                                }
-                            }
-                        }
                     }
                 }
             }
@@ -2059,7 +2049,10 @@ private fun TransferCard(
     // Finished cards dismiss themselves after a few seconds (unless
     // more files are queued behind them). Failed keeps its Retry
     // button until the user closes it.
-    LaunchedEffect(transfer.phase, transfer.fileName, transfer.queueRemaining) {
+    LaunchedEffect(
+        transfer.phase, transfer.fileName,
+        transfer.queueRemaining, backupRunning,
+    ) {
         if ((transfer.phase == TransferPhase.Sent ||
                 transfer.phase == TransferPhase.Done ||
                 transfer.phase == TransferPhase.Cancelled) &&

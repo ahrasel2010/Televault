@@ -287,6 +287,24 @@ class TelegramRepository(
     val downloadBanner: StateFlow<DownloadBanner?> =
         _downloadBanner.asStateFlow()
 
+    /**
+     * Clears the download banner only if it still belongs to
+     * [owner] (1.0.13). Every job that puts the banner up calls
+     * this when it ends — finished, failed or cancelled — so the
+     * last file's name never stays on screen, and one job ending
+     * never wipes another job's live banner.
+     */
+    private fun clearDownloadBanner(
+        owner: TransferLogic.BannerOwner,
+    ) {
+        if (TransferLogic.shouldClearBanner(
+                _downloadBanner.value?.reason, owner,
+            )
+        ) {
+            _downloadBanner.value = null
+        }
+    }
+
     /** Structured download state for the in-viewer progress UI. */
     private val _activeDownload =
         MutableStateFlow<ActiveDownloadState?>(null)
@@ -381,7 +399,8 @@ class TelegramRepository(
 
     fun resumeActiveDownload() {
         when {
-            _restoreState.value?.phase == RestorePhase.Paused ->
+            _restoreState.value?.phase == RestorePhase.Paused ||
+                restorePauseRequested ->
                 resumeRestore()
             offlineSyncRunning -> {
                 offlineSyncPauseRequested = false
@@ -414,7 +433,11 @@ class TelegramRepository(
             pausedDownloadEntity != null -> {
                 pausedDownloadEntity = null
                 downloadPauseRequested = false
-                _downloadBanner.value = null
+                if (_downloadBanner.value?.reason ==
+                    pausedDownloadReason
+                ) {
+                    _downloadBanner.value = null
+                }
                 updateActiveDownload {
                     it.copy(
                         phase = ActiveDownloadPhase.Cancelled,
@@ -5527,7 +5550,13 @@ class TelegramRepository(
                         paused = true,
                     )
                 } else {
-                    if (!offlineSyncRunning && !restoreDownloading) {
+                    if (!offlineSyncRunning && !restoreDownloading &&
+                        _downloadBanner.value?.reason == reason
+                    ) {
+                        // Only our own banner: a Restore/offline
+                        // job banner that replaced it mid-download
+                        // belongs to that job, which clears it
+                        // when it ends (1.0.13).
                         _downloadBanner.value = null
                     }
                     downloadPauseRequested = false
@@ -6092,7 +6121,9 @@ class TelegramRepository(
                 offlineSyncRunning = false
                 offlineSyncPauseRequested = false
                 offlineSyncCancelRequested = false
-                _downloadBanner.value = null
+                clearDownloadBanner(
+                    TransferLogic.BannerOwner.FolderOffline,
+                )
                 downloadPauseRequested = false
                 downloadCancelRequested = false
             }
@@ -6265,6 +6296,8 @@ class TelegramRepository(
         offlineSyncCancelRequested = false
         var failed = 0
         var done = 0
+        var cancelled = false
+        try {
         for ((index, file) in pending.withIndex()) {
             if (!awaitOfflineSyncControl(index, pending.size)) break
             val reason = "For offline use " +
@@ -6300,18 +6333,26 @@ class TelegramRepository(
                 done++
             }
         }
-        _downloadBanner.value = null
-        downloadPauseRequested = false
-        downloadCancelRequested = false
+        } finally {
+            // The banner goes when the job ends, however it ends
+            // (1.0.13): an exception mid-run once could leave the
+            // last file's "Downloading…" up forever.
+            cancelled = offlineSyncCancelRequested
+            clearDownloadBanner(
+                TransferLogic.BannerOwner.OfflineSync,
+            )
+            downloadPauseRequested = false
+            downloadCancelRequested = false
+        }
         val remaining = runCatching { pendingOfflineFiles() }
             .getOrDefault(emptyList())
         Diagnostics.log(
             "offline",
             "sync run done: $done downloaded, $failed failed, " +
-                "cancelled=$offlineSyncCancelRequested, " +
+                "cancelled=$cancelled, " +
                 "${remaining.size} still pending",
         )
-        if (offlineSyncCancelRequested) {
+        if (cancelled) {
             // Respect the cancel for this pending set; Settings
             // "Download now" can still start it explicitly.
             if (remaining.isNotEmpty()) {
@@ -6567,6 +6608,16 @@ class TelegramRepository(
                     break
                 }
                 val file = all[index]
+                // The banner names the file being dealt with now,
+                // even when it turns out already-there and no
+                // download overwrites the previous file's line
+                // (1.0.13). The download poll replaces this with
+                // live progress; the job's finally clears it.
+                _downloadBanner.value = DownloadBanner(
+                    text = "Restore: file ${index + 1} of " +
+                        "${all.size} — '${file.name}'",
+                    reason = "Restore download",
+                )
                 setRestoreState(
                     RestoreState(
                         phase = RestorePhase.Downloading,
@@ -6647,6 +6698,12 @@ class TelegramRepository(
             restoreDownloading = false
             restorePauseRequested = false
             restoreCancelRequested = false
+            // Finished, failed or cancelled: the Restore banner
+            // leaves with the job (1.0.13). Per-file downloads do
+            // not clear it mid-job, and nothing else did — the
+            // last file's "Downloading…" sat over the Restore
+            // screen after "Restore complete".
+            clearDownloadBanner(TransferLogic.BannerOwner.Restore)
         }
     }
 
@@ -6668,6 +6725,18 @@ class TelegramRepository(
         destination: RestoreDestination = RestoreDestination.Gallery,
     ): Boolean {
         while (restorePauseRequested && !restoreCancelRequested) {
+            // The banner must agree with the job: paused, with
+            // Resume — not still "Downloading…" with Pause
+            // (1.0.13).
+            if (_downloadBanner.value?.paused != true ||
+                _downloadBanner.value?.reason != "Restore download"
+            ) {
+                _downloadBanner.value = DownloadBanner(
+                    text = "Restore paused — tap Resume to continue.",
+                    reason = "Restore download",
+                    paused = true,
+                )
+            }
             val prev = _restoreState.value
             setRestoreState(
                 RestoreState(
@@ -6754,6 +6823,10 @@ class TelegramRepository(
         if (destination == RestoreDestination.AppOffline) {
             return RestoreOne.Saved
         }
+        _downloadBanner.value = DownloadBanner(
+            text = "Saving '${file.name}' to the gallery…",
+            reason = "Restore download",
+        )
         return runCatching {
             val outcome = withContext(Dispatchers.IO) {
                 GallerySaver.save(context, File(path), file, folderName)

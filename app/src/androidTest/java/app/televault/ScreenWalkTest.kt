@@ -247,6 +247,20 @@ class ScreenWalkTest {
             tapText("Accounts")
             capture("15-accounts")
             back()
+
+            // Restore: title + destination visible, and no stuck
+            // "Restore download" banner over it (1.0.13 — the
+            // banner once stayed after Restore complete and
+            // covered the heading as an overlay).
+            tapText("Restore All")
+            text("Downloaded files go to:").assertIsDisplayed()
+            text("Restore + download all").assertIsDisplayed()
+            assert(
+                composeRule.onAllNodesWithText("Restore download")
+                    .fetchSemanticsNodes().isEmpty(),
+            ) { "stuck Restore download banner on Restore screen" }
+            capture("16-restore")
+            back()
         }
     }
 

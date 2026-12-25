@@ -1402,6 +1402,12 @@ internal fun RestoreSection(
 @Composable
 internal fun AccountsCard(viewModel: AppViewModel) {
     val accounts by viewModel.accounts.collectAsState()
+    val switching by viewModel.repository.switching.collectAsState()
+    val authState by viewModel.repository.authState.collectAsState()
+    val switchTargetName by viewModel.repository
+        .switchTargetName.collectAsState()
+    val switchBusy = switching ||
+        app.televault.td.AuthWatchdogLogic.isConnecting(authState)
     val filesState by viewModel.files.collectAsState()
     val files = filesState ?: emptyList()
 
@@ -1478,9 +1484,24 @@ internal fun AccountsCard(viewModel: AppViewModel) {
                         if (!account.isActive) {
                             OutlinedButton(
                                 onClick = { viewModel.switchAccount(account.slotId) },
-                            ) { Text("Switch") }
+                                enabled = !switchBusy,
+                            ) {
+                                Text(
+                                    if (switchBusy &&
+                                        switchTargetName ==
+                                        account.displayName
+                                    ) {
+                                        "Switching…"
+                                    } else {
+                                        "Switch"
+                                    },
+                                )
+                            }
                         }
-                        TextButton(onClick = { removeTarget = account.slotId }) {
+                        TextButton(
+                            onClick = { removeTarget = account.slotId },
+                            enabled = !switchBusy,
+                        ) {
                             Text("Remove", color = MaterialTheme.colorScheme.error)
                         }
                     }

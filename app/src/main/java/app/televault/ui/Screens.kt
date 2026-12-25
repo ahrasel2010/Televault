@@ -168,6 +168,9 @@ fun TeleVaultApp(viewModel: AppViewModel) {
         val hasCredentials by viewModel.hasCredentials.collectAsState()
         val authState by viewModel.repository.authState.collectAsState()
         val fatalError by viewModel.repository.fatalError.collectAsState()
+        val authStuck by viewModel.repository.authStuck.collectAsState()
+        val switchTargetName by viewModel.repository
+            .switchTargetName.collectAsState()
         val localFiles by viewModel.files.collectAsState()
         val localFolders by viewModel.folders.collectAsState()
         val hasLocalIndex = !localFiles.isNullOrEmpty() ||
@@ -226,9 +229,20 @@ fun TeleVaultApp(viewModel: AppViewModel) {
 
             if (fatalError != null) {
                 Card(modifier = Modifier.fillMaxWidth()) {
-                    Column(Modifier.padding(12.dp)) {
+                    Column(
+                        Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
                         Text("Problem", style = MaterialTheme.typography.titleMedium)
                         Text(fatalError!!)
+                        if (authStuck) {
+                            Button(
+                                onClick = {
+                                    viewModel.repository.retryConnection()
+                                },
+                                modifier = Modifier.fillMaxWidth(),
+                            ) { Text("Retry connection") }
+                        }
                     }
                 }
             }
@@ -270,10 +284,20 @@ fun TeleVaultApp(viewModel: AppViewModel) {
                                 verticalArrangement = Arrangement.spacedBy(10.dp),
                             ) {
                                 StatusCard(
-                                    "Connecting… showing your saved files. " +
-                                        "Downloaded files open offline; " +
-                                        "uploads and downloads wait for connection.",
+                                    app.televault.td.AuthWatchdogLogic
+                                        .connectingText(
+                                            switchTargetName, authStuck,
+                                        ),
                                 )
+                                if (authStuck) {
+                                    Button(
+                                        onClick = {
+                                            viewModel.repository
+                                                .retryConnection()
+                                        },
+                                        modifier = Modifier.fillMaxWidth(),
+                                    ) { Text("Retry connection") }
+                                }
                                 Box(Modifier.weight(1f)) {
                                     MainScreen(viewModel, themeChoice, onThemeChange)
                                 }
@@ -604,6 +628,10 @@ private fun AuthAlternatives(
     onOffline: () -> Unit,
 ) {
     val accounts by viewModel.accounts.collectAsState()
+    val switching by viewModel.repository.switching.collectAsState()
+    val authState by viewModel.repository.authState.collectAsState()
+    val busy = switching ||
+        app.televault.td.AuthWatchdogLogic.isConnecting(authState)
     val others = accounts.filter { !it.isActive && it.hasCredentials }
     if (others.isEmpty() && !hasLocalIndex) return
     Card(modifier = Modifier.fillMaxWidth()) {
@@ -615,11 +643,16 @@ private fun AuthAlternatives(
             others.forEach { account ->
                 OutlinedButton(
                     onClick = { viewModel.switchAccount(account.slotId) },
+                    enabled = !busy,
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Text(
-                        "Switch to " +
-                            account.displayName.ifBlank { "other account" },
+                        if (busy) {
+                            "Switching…"
+                        } else {
+                            "Switch to " +
+                                account.displayName.ifBlank { "other account" }
+                        },
                     )
                 }
             }
@@ -4230,6 +4263,9 @@ private fun SettingsScreen(
 ) {
     val me by viewModel.repository.me.collectAsState()
     val connection by viewModel.repository.connection.collectAsState()
+    val authStuck by viewModel.repository.authStuck.collectAsState()
+    val switchTargetName by viewModel.repository
+        .switchTargetName.collectAsState()
     val filesState by viewModel.files.collectAsState()
     val foldersState by viewModel.folders.collectAsState()
     val trash by viewModel.trashFiles.collectAsState()
@@ -4362,8 +4398,13 @@ private fun SettingsScreen(
                     AccountAvatar(me, size = 64.dp)
                     Column(Modifier.weight(1f)) {
                         Text(
-                            me?.displayName?.takeIf { it.isNotBlank() }
-                                ?: "Telegram account",
+                            app.televault.td.AuthWatchdogLogic
+                                .profileTitle(
+                                    me?.displayName,
+                                    switchTargetName ?: accounts
+                                        .firstOrNull { it.isActive }
+                                        ?.displayName,
+                                ),
                             style = MaterialTheme.typography.titleLarge,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
@@ -4384,11 +4425,11 @@ private fun SettingsScreen(
                             )
                         }
                         Text(
-                            when {
-                                me == null -> "Loading account…"
-                                me?.isPremium == true -> "Telegram Premium"
-                                else -> "Free account · 2 GB per file"
-                            },
+                            app.televault.td.AuthWatchdogLogic
+                                .profileSubtitle(
+                                    me?.displayName, me?.isPremium,
+                                    authStuck,
+                                ),
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme
                                 .onSurfaceVariant,
@@ -4415,6 +4456,14 @@ private fun SettingsScreen(
                         connection,
                         style = MaterialTheme.typography.bodyMedium,
                     )
+                }
+                if (authStuck) {
+                    Button(
+                        onClick = {
+                            viewModel.repository.retryConnection()
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) { Text("Retry connection") }
                 }
                 Text(
                     if (filesState == null || foldersState == null) {

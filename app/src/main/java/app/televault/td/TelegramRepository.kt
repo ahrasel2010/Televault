@@ -47,6 +47,8 @@ import app.televault.backup.BackupScheduler
 import app.televault.backup.ManualUploadScheduler
 import app.televault.media.GallerySaver
 import app.televault.media.Thumbnails
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -284,6 +286,40 @@ class TelegramRepository(
 
     private val _fatalError = MutableStateFlow<String?>(null)
     val fatalError: StateFlow<String?> = _fatalError.asStateFlow()
+
+    // ---- Account switch / auth watchdog (1.0.15) ----
+    // Before this, Starting/WaitTdlibParameters could hang
+    // forever with no error and no Retry (the 2026-12-25
+    // switch screenshot), a parameters failure killed the
+    // update collector silently, a double-tap switch raced
+    // on mutable globals, and "Switched account." was shown
+    // before Ready. Now: one switch at a time under a mutex,
+    // every client carries a generation so a dead client's
+    // updates can never touch the new one, parameters use
+    // captured slot/credentials, and a watchdog restarts the
+    // client once then surfaces a visible error + Retry.
+    private val switchMutex = Mutex()
+    @Volatile private var clientGeneration = 0
+    @Volatile private var closedSignal: CompletableDeferred<Unit>? = null
+    @Volatile private var closedSignalGeneration = -1
+    private var authWatchdogJob: Job? = null
+    @Volatile private var authAutoRetriesUsed = 0
+
+    /** True only while a switch close+start is in flight. */
+    private val _switching = MutableStateFlow(false)
+    val switching: StateFlow<Boolean> = _switching.asStateFlow()
+
+    /**
+     * Saved name of the account being connected to, until
+     * Ready/GetMe replaces it. Null on a plain cold start.
+     */
+    private val _switchTargetName = MutableStateFlow<String?>(null)
+    val switchTargetName: StateFlow<String?> =
+        _switchTargetName.asStateFlow()
+
+    /** Watchdog gave up: show the error and a Retry button. */
+    private val _authStuck = MutableStateFlow(false)
+    val authStuck: StateFlow<Boolean> = _authStuck.asStateFlow()
 
     /**
      * Set when the logged-in Telegram account already exists in
@@ -586,14 +622,41 @@ class TelegramRepository(
 
     val isStarted: Boolean get() = client != null
 
-    fun start(creds: ApiCredentials, slotId: String = _activeSlot.value) {
-        if (client != null) return
+    fun start(
+        creds: ApiCredentials,
+        slotId: String = _activeSlot.value,
+        displayName: String? = null,
+    ) {
+        if (client != null) {
+            // A stuck client must never block recovery: start()
+            // on the same slot is a retry request, not a no-op.
+            if (_authStuck.value && slotId == _activeSlot.value) {
+                retryConnection()
+            }
+            return
+        }
+        startInternal(creds, slotId, displayName, resetAutoRetry = true)
+    }
+
+    private fun startInternal(
+        creds: ApiCredentials,
+        slotId: String,
+        displayName: String?,
+        resetAutoRetry: Boolean,
+    ): Boolean {
         _activeSlot.value = slotId
         if (secretStore.slotId != slotId) secretStore = SecretStore(context, slotId)
+        val store = secretStore
         credentials = creds
+        if (displayName != null) _switchTargetName.value = displayName
+        if (resetAutoRetry) authAutoRetriesUsed = 0
+        _authStuck.value = false
         _fatalError.value = null
         _authState.value = AuthState.Starting
-        try {
+        val generation = ++clientGeneration
+        closedSignal = CompletableDeferred()
+        closedSignalGeneration = generation
+        return try {
             // Capture TDLib warnings/errors into diagnostics (redacted). Verbosity 2 = warnings.
             Client.setLogMessageHandler(2) { level, message ->
                 Diagnostics.log("tdlib-log", "level=$level $message")
@@ -601,36 +664,217 @@ class TelegramRepository(
             val created = TdClient.create()
             client = created
             readyHandled = false
-            Diagnostics.log("auth", "TDLib client created, waiting for parameters state")
-            updatesJob = scope.launch { created.updates.collect { onUpdate(it) } }
+            Diagnostics.log(
+                "auth",
+                "TDLib client created (gen=$generation slot=$slotId), " +
+                    "waiting for parameters state",
+            )
+            updatesJob = scope.launch {
+                created.updates.collect { update ->
+                    // One bad update must never kill the collector:
+                    // before 1.0.15 a non-TdException inside
+                    // sendParameters silently ended all auth
+                    // updates and the app hung on "Connecting…".
+                    try {
+                        onUpdate(update, generation, slotId, creds, store, created)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Throwable) {
+                        Diagnostics.log(
+                            "auth",
+                            "update handling failed " +
+                                "(${update.javaClass.simpleName}): ${e.message}",
+                        )
+                        if (generation == clientGeneration &&
+                            AuthWatchdogLogic.isConnecting(_authState.value)
+                        ) {
+                            _authStuck.value = true
+                            _fatalError.value =
+                                "Telegram setup hit a problem: " +
+                                    "${e.message ?: e.javaClass.simpleName}. " +
+                                    "Tap Retry."
+                        }
+                    }
+                }
+            }
             created.sendAsync(TdApi.SetLogVerbosityLevel(2))
+            startAuthWatchdog(generation, slotId, creds, displayName)
+            true
         } catch (e: UnsatisfiedLinkError) {
             Diagnostics.log("auth", "Native library libtdjni.so missing: ${e.message}")
+            client = null
+            _authStuck.value = true
             _fatalError.value =
                 "Native TDLib library is missing in this APK. " +
                     "Use the APK built by GitHub Actions (it contains libtdjni.so)."
+            false
         } catch (e: Throwable) {
             Diagnostics.log("auth", "Failed to create TDLib client: ${e.message}")
-            _fatalError.value = "Could not start TDLib: ${e.message}"
+            client = null
+            _authStuck.value = true
+            _fatalError.value =
+                "Could not start TDLib: ${e.message}. Tap Retry."
+            false
+        }
+    }
+
+    /**
+     * Connecting gets a deadline (1.0.15): one automatic client
+     * restart, then a visible error with a Retry button. The
+     * state/elapsed/retry count go to diagnostics so a hang is
+     * never again a mystery screenshot.
+     */
+    private fun startAuthWatchdog(
+        generation: Int,
+        slotId: String,
+        creds: ApiCredentials,
+        displayName: String?,
+    ) {
+        authWatchdogJob?.cancel()
+        val startedAtMs = System.currentTimeMillis()
+        authWatchdogJob = scope.launch {
+            delay(AuthWatchdogLogic.TIMEOUT_MS)
+            if (generation != clientGeneration) return@launch
+            val state = _authState.value
+            val elapsed = System.currentTimeMillis() - startedAtMs
+            when (
+                AuthWatchdogLogic.decide(elapsed, authAutoRetriesUsed, state)
+            ) {
+                AuthWatchdogLogic.Decision.Wait -> Unit
+                AuthWatchdogLogic.Decision.AutoRetry -> {
+                    authAutoRetriesUsed++
+                    Diagnostics.log(
+                        "auth",
+                        "watchdog: still ${state.javaClass.simpleName} " +
+                            "after ${elapsed}ms (gen=$generation " +
+                            "slot=$slotId); auto-restarting client once",
+                    )
+                    restartClientInternal(generation, slotId, creds, displayName)
+                }
+                AuthWatchdogLogic.Decision.GiveUp -> {
+                    Diagnostics.log(
+                        "auth",
+                        "watchdog: giving up, still " +
+                            "${state.javaClass.simpleName} after " +
+                            "${elapsed}ms (gen=$generation slot=$slotId " +
+                            "autoRetries=$authAutoRetriesUsed); " +
+                            "showing Retry",
+                    )
+                    _authStuck.value = true
+                    _fatalError.value = AuthWatchdogLogic.stuckError(
+                        _switchTargetName.value,
+                    )
+                }
+            }
+        }
+    }
+
+    /** Close + fresh client for the same slot, serialized. */
+    private suspend fun restartClientInternal(
+        generation: Int,
+        slotId: String,
+        creds: ApiCredentials,
+        displayName: String?,
+    ) {
+        switchMutex.withLock {
+            // Someone else (a switch, a manual retry) may have
+            // already replaced this client while we waited.
+            if (generation != clientGeneration) return
+            if (slotId != _activeSlot.value) return
+            if (_authState.value == AuthState.Ready) return
+            closeClientInternal(clearTarget = false)
+            startInternal(
+                creds, slotId, displayName, resetAutoRetry = false,
+            )
+        }
+    }
+
+    /**
+     * The Retry button (1.0.15): restarts the current slot's
+     * client from any connecting/stuck state. No-op when Ready
+     * or when no credentials are known yet.
+     */
+    fun retryConnection() {
+        val creds = credentials ?: return
+        val slotId = _activeSlot.value
+        val name = _switchTargetName.value
+        scope.launch {
+            switchMutex.withLock {
+                if (slotId != _activeSlot.value) return@withLock
+                if (_authState.value == AuthState.Ready &&
+                    !_authStuck.value
+                ) {
+                    return@withLock
+                }
+                Diagnostics.log(
+                    "auth",
+                    "manual Retry tapped (slot=$slotId " +
+                        "state=${_authState.value.javaClass.simpleName})",
+                )
+                authAutoRetriesUsed = 0
+                closeClientInternal(clearTarget = false)
+                startInternal(
+                    creds, slotId, name, resetAutoRetry = true,
+                )
+            }
         }
     }
 
     private fun requireClient(): TdClient =
         client ?: throw IllegalStateException("TDLib client not started")
 
-    private suspend fun onUpdate(update: TdApi.Update) {
+    private suspend fun onUpdate(
+        update: TdApi.Update,
+        generation: Int,
+        slotId: String,
+        creds: ApiCredentials,
+        store: SecretStore,
+        source: TdClient,
+    ) {
+        // A closed/replaced client's late updates must never
+        // touch the new account's state (1.0.15 generation
+        // guard). Closed still releases whoever is waiting for
+        // this client to die, even if it is already stale.
+        if (generation != clientGeneration) {
+            if (update is TdApi.UpdateAuthorizationState &&
+                update.authorizationState is TdApi.AuthorizationStateClosed &&
+                closedSignalGeneration == generation
+            ) {
+                // Only this client's own signal: a very late
+                // Closed from an older client must not release
+                // a later close-wait for the new client.
+                closedSignal?.complete(Unit)
+            }
+            return
+        }
         when (update) {
             is TdApi.UpdateAuthorizationState -> {
                 val mapped = AuthStateMapper.map(update.authorizationState)
                 Diagnostics.log("auth", "state -> ${mapped.javaClass.simpleName}")
                 _authState.value = mapped
                 when (mapped) {
-                    AuthState.WaitTdlibParameters -> sendParameters()
+                    AuthState.WaitTdlibParameters ->
+                        sendParameters(generation, slotId, creds, store, source)
                     // Async: folder sync/scan must never block the update
                     // stream (upload progress updates queue behind it).
-                    AuthState.Ready -> scope.launch { onReady() }
-                    AuthState.Closed -> onClosed()
-                    else -> Unit
+                    AuthState.Ready -> {
+                        authWatchdogJob?.cancel()
+                        _authStuck.value = false
+                        scope.launch { onReady(generation) }
+                    }
+                    AuthState.Closed -> {
+                        closedSignal?.complete(Unit)
+                        onClosed(generation)
+                    }
+                    else -> {
+                        // Any real progress ends the watchdog:
+                        // waiting for a code/password is the
+                        // user's move, not a hang.
+                        if (!AuthWatchdogLogic.isConnecting(mapped)) {
+                            authWatchdogJob?.cancel()
+                            _authStuck.value = false
+                        }
+                    }
                 }
             }
             is TdApi.UpdateConnectionState -> {
@@ -708,36 +952,44 @@ class TelegramRepository(
         }
     }
 
-    private suspend fun sendParameters() {
-        val creds = credentials ?: return
+    private suspend fun sendParameters(
+        generation: Int,
+        slotId: String,
+        creds: ApiCredentials,
+        store: SecretStore,
+        source: TdClient,
+    ) {
+        // Captured slot/credentials/store (1.0.15): reading the
+        // mutable globals here let a fast second switch point
+        // this client at the wrong account's directory.
+        if (generation != clientGeneration) return
         // Per-account TDLib directory. The original account's Phase 0-2
         // directory ("tdlib") is renamed on first Phase 3 launch so the
         // existing session survives the update — no re-login.
-        val slotId = _activeSlot.value
         val dbDir = File(context.filesDir, Phase3Logic.accountDirName(slotId))
         val filesDir = File(context.filesDir, Phase3Logic.accountFilesDirName(slotId))
-        if (slotId == AccountStore.MAIN_SLOT) {
-            val legacyDb = File(context.filesDir, "tdlib")
-            if (legacyDb.exists() && !dbDir.exists()) {
-                runCatching { legacyDb.renameTo(dbDir) }
-                    .onFailure {
-                        Diagnostics.log("auth", "tdlib dir migration failed: ${it.message}")
-                    }
-            }
-            val legacyFiles = File(context.filesDir, "tdlib-files")
-            if (legacyFiles.exists() && !filesDir.exists()) {
-                runCatching { legacyFiles.renameTo(filesDir) }
-            }
-        }
-        dbDir.mkdirs()
-        filesDir.mkdirs()
         try {
-            requireClient().send(
+            if (slotId == AccountStore.MAIN_SLOT) {
+                val legacyDb = File(context.filesDir, "tdlib")
+                if (legacyDb.exists() && !dbDir.exists()) {
+                    runCatching { legacyDb.renameTo(dbDir) }
+                        .onFailure {
+                            Diagnostics.log("auth", "tdlib dir migration failed: ${it.message}")
+                        }
+                }
+                val legacyFiles = File(context.filesDir, "tdlib-files")
+                if (legacyFiles.exists() && !filesDir.exists()) {
+                    runCatching { legacyFiles.renameTo(filesDir) }
+                }
+            }
+            dbDir.mkdirs()
+            filesDir.mkdirs()
+            source.send(
                 TdApi.SetTdlibParameters(
                     false,
                     dbDir.absolutePath,
                     filesDir.absolutePath,
-                    secretStore.databaseEncryptionKey(),
+                    store.databaseEncryptionKey(),
                     true, // useFileDatabase
                     true, // useChatInfoDatabase
                     true, // useMessageDatabase
@@ -751,20 +1003,45 @@ class TelegramRepository(
                 ),
             )
             Diagnostics.log("auth", "TDLib parameters sent (api_id accepted locally)")
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: TdException) {
             Diagnostics.log("auth", "SetTdlibParameters failed: ${e.message}")
-            _fatalError.value =
-                "Telegram rejected the setup: ${e.message}. " +
-                    "Check api_id/api_hash, then reset setup and try again."
+            if (generation == clientGeneration) {
+                _authStuck.value = true
+                _fatalError.value =
+                    "Telegram rejected the setup: ${e.message}. " +
+                        "Check api_id/api_hash, then tap Retry or " +
+                        "reset setup."
+            }
+        } catch (e: Throwable) {
+            // Encryption key, directory, a dead client: before
+            // 1.0.15 only TdException was caught, so anything
+            // else killed the update collector and the app hung
+            // on "Connecting…" with no error at all.
+            Diagnostics.log(
+                "auth",
+                "SetTdlibParameters failed (${e.javaClass.simpleName}): " +
+                    "${e.message}",
+            )
+            if (generation == clientGeneration) {
+                _authStuck.value = true
+                _fatalError.value =
+                    "Telegram setup failed: " +
+                        "${e.message ?: e.javaClass.simpleName}. Tap Retry."
+            }
         }
     }
 
-    private suspend fun onReady() {
+    private suspend fun onReady(generation: Int) {
+        if (generation != clientGeneration) return
         if (readyHandled) return
         readyHandled = true
         _fatalError.value = null
+        _authStuck.value = false
         try {
             val me = requireClient().send(TdApi.GetMe())
+            if (generation != clientGeneration) return
             _me.value = MeInfo(
                 displayName = listOfNotNull(me.firstName, me.lastName)
                     .filter { it.isNotBlank() }.joinToString(" "),
@@ -798,6 +1075,7 @@ class TelegramRepository(
                     }
                 }
             }
+            _switchTargetName.value = null
             handleAccountScope(me.id)
             Diagnostics.log(
                 "auth",
@@ -845,7 +1123,10 @@ class TelegramRepository(
         _channelOpStatus.value = null
     }
 
-    private fun onClosed() {
+    private fun onClosed(generation: Int) {
+        if (generation != clientGeneration) return
+        authWatchdogJob?.cancel()
+        _authStuck.value = false
         // Client is dead after Closed; a fresh one is needed for the next login.
         updatesJob?.cancel()
         updatesJob = null
@@ -1058,6 +1339,7 @@ class TelegramRepository(
         // Synchronous: a queued auto refresh must not survive into
         // the wipe and re-queue against the next login.
         cancelAutoRefresh()
+        _switching.value = false
         scope.launch {
             // Stop every piece of old-session work first: a flood
             // retry or pending channel op must never execute against
@@ -1089,11 +1371,18 @@ class TelegramRepository(
             }
             val c = client
             if (c != null) {
-                runCatching { c.send(TdApi.Close()) }
-                // Wait briefly for Closed so files are released before deleting.
-                withTimeoutOrNull(5_000) {
-                    _authState.first { it == AuthState.Closed }
+                val signal = closedSignal
+                // The Close send itself gets a deadline too
+                // (1.0.15): a hung send must not hang the reset.
+                withTimeoutOrNull(3_000) {
+                    runCatching { c.send(TdApi.Close()) }
                 }
+                // Wait briefly for Closed so files are released before deleting.
+                withTimeoutOrNull(5_000) { signal?.await() }
+                clientGeneration++
+                authWatchdogJob?.cancel()
+                _authStuck.value = false
+                _switchTargetName.value = null
                 // Even if Closed never arrived, drop the dead client:
                 // start() refuses to create a new one while this is set,
                 // which left the app stuck on "Starting" forever.
@@ -1228,41 +1517,82 @@ class TelegramRepository(
      * then starts a fresh client with the slot's credentials/directory.
      * Returns false when a transfer/backup owns the client right now.
      */
-    suspend fun switchAccount(slotId: String, creds: ApiCredentials): Boolean {
-        if (slotId == _activeSlot.value && client != null) return true
+    suspend fun switchAccount(
+        slotId: String,
+        creds: ApiCredentials,
+        displayName: String = "",
+    ): Boolean = switchMutex.withLock {
+        // Serialized (1.0.15): a double-tap or a second switch
+        // mid-flight queues here instead of racing the first
+        // client's close/start on mutable globals.
+        if (slotId == _activeSlot.value && client != null &&
+            !_authStuck.value
+        ) {
+            return@withLock true
+        }
         if (isTransferBusy() || isBackupTransferActive()) {
             _fatalError.value =
                 "Wait for the current upload/backup to finish, then switch account."
-            return false
+            return@withLock false
         }
-        closeClient()
-        AccountStore.setActiveSlot(context, slotId)
-        _activeSlot.value = slotId
-        secretStore = SecretStore(context, slotId)
-        _authState.value = AuthState.Starting
-        start(creds, slotId)
-        return true
+        _switching.value = true
+        _switchTargetName.value =
+            displayName.takeIf { it.isNotBlank() }
+        try {
+            closeClientInternal(clearTarget = false)
+            AccountStore.setActiveSlot(context, slotId)
+            _activeSlot.value = slotId
+            secretStore = SecretStore(context, slotId)
+            _authState.value = AuthState.Starting
+            // Honest result: true only if a client really
+            // started. Ready is announced separately, when it
+            // actually happens — never here.
+            startInternal(
+                creds, slotId, _switchTargetName.value,
+                resetAutoRetry = true,
+            )
+        } finally {
+            _switching.value = false
+        }
     }
 
     /** Closes the TDLib client without logging out (session persists). */
     suspend fun closeClient() {
+        switchMutex.withLock { closeClientInternal(clearTarget = true) }
+    }
+
+    private suspend fun closeClientInternal(clearTarget: Boolean) {
         watchdogJob?.cancel()
         retryJob?.cancel()
+        authWatchdogJob?.cancel()
         cancelAutoRefresh()
         cancelChannelOpProcessing()
         uploadGeneration++
         // Persisted manual queue survives a client close (1.0.14).
-        val c = client ?: return
-        runCatching { c.send(TdApi.Close()) }
-        withTimeoutOrNull(5_000) { _authState.first { it == AuthState.Closed } }
-        updatesJob?.cancel()
-        updatesJob = null
-        client = null
+        val c = client
+        if (c != null) {
+            val signal = closedSignal
+            // Invalidate the old client first: its late updates
+            // (except Closed, which releases the wait below)
+            // can no longer touch state.
+            clientGeneration++
+            // The Close send gets its own deadline (1.0.15):
+            // before, a hung send hung the whole switch.
+            withTimeoutOrNull(3_000) {
+                runCatching { c.send(TdApi.Close()) }
+            }
+            withTimeoutOrNull(5_000) { signal?.await() }
+            updatesJob?.cancel()
+            updatesJob = null
+            client = null
+        }
         _me.value = null
         _testChat.value = null
         foldersLoaded = false
         foldersScanned = false
         _connection.value = "Not connected"
+        _authStuck.value = false
+        if (clearTarget) _switchTargetName.value = null
         readyHandled = false
     }
 
@@ -1273,11 +1603,13 @@ class TelegramRepository(
      * backup account by surprise. Sessions on disk are untouched.
      */
     suspend fun closeBackupSession(restoreSlot: String) {
-        closeClient()
-        _activeSlot.value = restoreSlot
-        secretStore = SecretStore(context, restoreSlot)
-        _duplicateAccountWarning.value = null
-        _authState.value = AuthState.Starting
+        switchMutex.withLock {
+            closeClientInternal(clearTarget = true)
+            _activeSlot.value = restoreSlot
+            secretStore = SecretStore(context, restoreSlot)
+            _duplicateAccountWarning.value = null
+            _authState.value = AuthState.Starting
+        }
     }
 
     // ---- Test channel ----

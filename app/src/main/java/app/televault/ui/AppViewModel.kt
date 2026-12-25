@@ -1977,15 +1977,23 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun switchAccount(slotId: String) {
+        // Double-tap guard (1.0.15): one switch at a time, and
+        // not while the current client is still connecting.
+        if (repository.switching.value) return
         vault.lock()
         val credentials = credentialsForSlot(slotId)
         if (credentials == null) {
             _notice.value = "That account has no API keys saved."
             return
         }
+        val targetName = accounts.value
+            .firstOrNull { it.slotId == slotId }?.displayName.orEmpty()
+        _notice.value =
+            app.televault.td.AuthWatchdogLogic.switchingText(targetName)
         viewModelScope.launch {
-            val ok = runCatching { repository.switchAccount(slotId, credentials) }
-                .getOrDefault(false)
+            val ok = runCatching {
+                repository.switchAccount(slotId, credentials, targetName)
+            }.getOrDefault(false)
             if (ok) {
                 secretStore = SecretStore(getApplication(), slotId)
                 _apiSource.value = ApiSource.Own
@@ -2002,7 +2010,30 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     } else {
                         "pending:$slotId"
                     }
-                _notice.value = "Switched account."
+                // "Switched" only when Ready actually arrives
+                // (1.0.15) — before, it was announced while the
+                // new client was still Connecting, or hung.
+                var waitedMs = 0L
+                while (waitedMs < 150_000L) {
+                    val state = repository.authState.value
+                    if (state == app.televault.td.AuthState.Ready) {
+                        _notice.value = app.televault.td
+                            .AuthWatchdogLogic.switchedText(targetName)
+                        break
+                    }
+                    if (repository.authStuck.value ||
+                        (state != app.televault.td.AuthState.Starting &&
+                            state != app.televault.td.AuthState
+                                .WaitTdlibParameters)
+                    ) {
+                        // Login step or stuck: the screen itself
+                        // says what is needed; drop the notice.
+                        _notice.value = null
+                        break
+                    }
+                    kotlinx.coroutines.delay(500)
+                    waitedMs += 500
+                }
             } else {
                 _notice.value = "Could not switch account right now."
             }

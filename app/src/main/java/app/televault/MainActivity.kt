@@ -7,6 +7,7 @@ import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.lifecycleScope
 import app.televault.backup.BackupScheduler
+import app.televault.core.AppForeground
 import app.televault.core.Diagnostics
 import app.televault.td.TransferPhase
 import app.televault.ui.AppViewModel
@@ -61,6 +62,7 @@ class MainActivity : FragmentActivity() {
 
     override fun onResume() {
         super.onResume()
+        AppForeground.set(true)
         // Opening the app / coming back to it refreshes the folder
         // list and file index in the background — no manual
         // Refresh / rescan needed to see earlier files. A cold
@@ -105,6 +107,7 @@ class MainActivity : FragmentActivity() {
 
     override fun onStop() {
         super.onStop()
+        AppForeground.set(false)
         stoppedAtMs = System.currentTimeMillis()
         // Leaving the app locks the Vault (master key wiped), except
         // during a short grace window for the system file picker /

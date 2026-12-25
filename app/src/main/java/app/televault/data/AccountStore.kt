@@ -9,7 +9,11 @@ data class AccountInfo(
     val userId: String,
     val displayName: String,
     val isActive: Boolean,
-    val isBackupTarget: Boolean,
+    /** Same Telegram account already added in another slot. */
+    val isDuplicate: Boolean = false,
+    /** This account's own Auto Backup switch/schedule (per-account). */
+    val backupEnabled: Boolean = false,
+    val backupScheduleLabel: String = "",
     val hasCredentials: Boolean,
 )
 
@@ -43,7 +47,12 @@ object AccountStore {
         ensureSlotKnown(context, slotId)
     }
 
-    /** Slot Auto Backup uploads into; defaults to the main account. */
+    /**
+     * Legacy (pre-1.0.11) single "backup target" slot. Auto Backup
+     * is per-account now: the account you are in backs up into
+     * itself. This value is only a fallback for backup work queued
+     * by older versions, which carried no slot id.
+     */
     fun backupTargetSlot(context: Context): String =
         prefs(context).getString(KEY_BACKUP_TARGET_SLOT, MAIN_SLOT) ?: MAIN_SLOT
 
@@ -55,8 +64,9 @@ object AccountStore {
     fun knownSlots(context: Context): List<String> {
         val stored = prefs(context).getStringSet(KEY_SLOTS, emptySet())
             ?.toSet() ?: emptySet()
-        return (stored + MAIN_SLOT + activeSlot(context) + backupTargetSlot(context))
-            .sorted()
+        return Phase3Logic.sortedSlots(
+            stored + MAIN_SLOT + activeSlot(context) + backupTargetSlot(context),
+        )
     }
 
     fun ensureSlotKnown(context: Context, slotId: String) {

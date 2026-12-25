@@ -1416,6 +1416,13 @@ internal fun AccountsCard(viewModel: AppViewModel) {
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Text("Accounts", style = MaterialTheme.typography.titleMedium)
+            Text(
+                "Each account is separate: its own folders, Vault, " +
+                    "Auto Backup settings and counts. There is no " +
+                    "limit on how many accounts you can add. Removing " +
+                    "one account does not touch the others.",
+                style = MaterialTheme.typography.bodySmall,
+            )
             if (accounts.isEmpty()) {
                 Text("No accounts yet.")
             }
@@ -1444,7 +1451,16 @@ internal fun AccountsCard(viewModel: AppViewModel) {
                     )
                     val badges = buildList {
                         if (account.isActive) add("Active")
-                        if (account.isBackupTarget) add("Backup target")
+                        if (account.isDuplicate) {
+                            add("Duplicate account — remove one copy")
+                        }
+                        add(
+                            if (account.backupEnabled) {
+                                "Auto Backup on (${account.backupScheduleLabel})"
+                            } else {
+                                "Auto Backup off"
+                            },
+                        )
                         if (!account.hasCredentials) add("No API keys set")
                     }
                     if (badges.isNotEmpty()) {
@@ -1463,11 +1479,6 @@ internal fun AccountsCard(viewModel: AppViewModel) {
                             OutlinedButton(
                                 onClick = { viewModel.switchAccount(account.slotId) },
                             ) { Text("Switch") }
-                        }
-                        if (!account.isBackupTarget) {
-                            OutlinedButton(
-                                onClick = { viewModel.setBackupTarget(account.slotId) },
-                            ) { Text("Backup here") }
                         }
                         TextButton(onClick = { removeTarget = account.slotId }) {
                             Text("Remove", color = MaterialTheme.colorScheme.error)

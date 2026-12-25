@@ -3,6 +3,8 @@ package app.televault.td
 import android.content.Context
 import android.os.Build
 import app.televault.core.AccountLogic
+import app.televault.core.BackupConfigSnapshot
+import app.televault.core.BackupConfigSync
 import app.televault.core.BackupLogic
 import app.televault.core.Diagnostics
 import app.televault.core.FileMeta
@@ -262,6 +264,16 @@ class TelegramRepository(
 
     private val _fatalError = MutableStateFlow<String?>(null)
     val fatalError: StateFlow<String?> = _fatalError.asStateFlow()
+
+    /**
+     * Set when the logged-in Telegram account already exists in
+     * another slot (same account added twice). The UI warns and
+     * Auto Backup refuses to run for duplicate slots; nothing is
+     * deleted automatically.
+     */
+    private val _duplicateAccountWarning = MutableStateFlow<String?>(null)
+    val duplicateAccountWarning: StateFlow<String?> =
+        _duplicateAccountWarning.asStateFlow()
 
     /**
      * Live full-file download banner: progress ("Downloading
@@ -986,7 +998,6 @@ class TelegramRepository(
         val slotId = _activeSlot.value
         val accountId = accountStamp()
         val storeToClear = secretStore
-        val isBackupTarget = AccountStore.backupTargetSlot(context) == slotId
         // Synchronous: a queued auto refresh must not survive into
         // the wipe and re-queue against the next login.
         cancelAutoRefresh()
@@ -1006,14 +1017,14 @@ class TelegramRepository(
             // Only this slot's persisted channel ops go; other
             // accounts keep theirs.
             runCatching { clearPersistedChannelOpsForSlot(slotId) }
-            if (isBackupTarget) {
-                runCatching {
-                    val store = app.televault.data.BackupSettingsStore
-                        .get(context, slotId)
-                    store.update { it.copy(enabled = false, paused = false) }
-                    app.televault.backup.BackupScheduler.cancelAll(context)
-                    app.televault.backup.BackupProgress.cancelRequested.set(true)
-                }
+            // Only THIS slot's backup stops; other accounts keep
+            // their config, schedule and queued runs.
+            runCatching {
+                val store = app.televault.data.BackupSettingsStore
+                    .get(context, slotId)
+                store.update { it.copy(enabled = false, paused = false) }
+                app.televault.backup.BackupScheduler
+                    .cancelAll(context, slotId)
             }
             val c = client
             if (c != null) {
@@ -1122,9 +1133,27 @@ class TelegramRepository(
                     displayName = _me.value?.displayName ?: known?.displayName ?: "",
                     addedAtMs = known?.addedAtMs?.takeIf { it > 0 }
                         ?: System.currentTimeMillis(),
-                    backupTarget = AccountStore.backupTargetSlot(context) == slotId,
+                    // Legacy column; backup is per-account since 1.0.11.
+                    backupTarget = false,
                 ),
             )
+            val duplicateOf = dao.accounts().firstOrNull {
+                it.slotId != slotId && it.userId == current
+            }
+            _duplicateAccountWarning.value = if (duplicateOf != null) {
+                Diagnostics.log(
+                    "auth",
+                    "duplicate account: slot $slotId is the same " +
+                        "Telegram account as ${duplicateOf.slotId}",
+                )
+                "This Telegram account is already added in TeleVault" +
+                    (duplicateOf.displayName.takeIf { it.isNotBlank() }
+                        ?.let { " as $it" } ?: "") +
+                    ". Remove the duplicate in Settings > Accounts; " +
+                    "Auto Backup will not run for a duplicate account."
+            } else {
+                null
+            }
         }.onFailure {
             Diagnostics.log("auth", "account scope setup failed: ${it.message}")
         }
@@ -1177,6 +1206,20 @@ class TelegramRepository(
         foldersScanned = false
         _connection.value = "Not connected"
         readyHandled = false
+    }
+
+    /**
+     * Closes a session a background backup started for another
+     * account and points the in-memory slot back at the account
+     * the UI last used, so opening the app never lands on the
+     * backup account by surprise. Sessions on disk are untouched.
+     */
+    suspend fun closeBackupSession(restoreSlot: String) {
+        closeClient()
+        _activeSlot.value = restoreSlot
+        secretStore = SecretStore(context, restoreSlot)
+        _duplicateAccountWarning.value = null
+        _authState.value = AuthState.Starting
     }
 
     // ---- Test channel ----
@@ -3521,6 +3564,16 @@ class TelegramRepository(
                     }
             }
         }
+        // Per-account Auto Backup config rides in the Registry
+        // channel (TVCFG1): a new phone login restores schedule/
+        // network/charging/folder selection for THIS account.
+        // Best-effort: config sync must never break folder sync.
+        runCatching { syncBackupConfig(registryChatId, slotId, accountId) }
+            .onFailure {
+                Diagnostics.log(
+                    "backup", "config sync failed: ${it.message}",
+                )
+            }
         // Adopt the Phase 0 test channel as a folder so its files show up.
         val testChatId = secretStore.testChatId
         if (testChatId != 0L &&
@@ -3733,6 +3786,204 @@ class TelegramRepository(
                 ),
             )
             saveRegistry(merged, registryChatId)
+        }
+    }
+
+    // ---- Per-account Auto Backup config in the Registry ----
+
+    private suspend fun loadBackupConfig(
+        registryChatId: Long,
+    ): BackupConfigSnapshot? {
+        val c = requireClient()
+        var fromMessageId = 0L
+        repeat(5) {
+            val history = c.send(
+                TdApi.GetChatHistory(registryChatId, fromMessageId, 0, 50, false),
+            )
+            if (history.messages.isEmpty()) return null
+            for (message in history.messages) {
+                val text = (message.content as? TdApi.MessageText)?.text?.text
+                if (text != null && text.startsWith(BackupConfigSync.PREFIX)) {
+                    secretStore.registryConfigMessageId = message.id
+                    return BackupConfigSync.decode(text)
+                }
+            }
+            fromMessageId = history.messages.last().id
+        }
+        return null
+    }
+
+    private fun localBackupSnapshot(
+        slotId: String,
+    ): BackupConfigSnapshot? {
+        val store = app.televault.data.BackupSettingsStore.get(context, slotId)
+        val settings = store.refresh()
+        if (!settings.isConfigured) return null
+        // Selected folder names from this phone's scan; without a
+        // scan (no permission) fall back to any pending restored
+        // names so a push never wipes the selection to empty.
+        val selectedNames = runCatching {
+            app.televault.backup.MediaScanner
+                .scanSourceFolders(context, settings.includeSmallPhotos)
+                .filter {
+                    BackupLogic.isSourceFolderSelected(
+                        it.folderKey,
+                        settings.excludedSourceFolders,
+                        settings.knownSourceFolders,
+                    )
+                }
+                .map {
+                    BackupConfigSync.folderNameKey(it.bucketName, it.kind)
+                }
+                .toSet()
+        }.getOrDefault(emptySet())
+        return BackupConfigSnapshot(
+            enabled = settings.enabled,
+            schedule = settings.schedule,
+            network = settings.network,
+            chargingOnly = settings.chargingOnly,
+            includeSmallPhotos = settings.includeSmallPhotos,
+            selectedFolderNames = selectedNames.ifEmpty {
+                settings.pendingSelectedFolderNames ?: emptySet()
+            },
+            updatedAtMs = settings.configUpdatedAtMs
+                .takeIf { it > 0 } ?: System.currentTimeMillis(),
+        )
+    }
+
+    private suspend fun saveBackupConfigMessage(
+        registryChatId: Long,
+        snapshot: BackupConfigSnapshot,
+    ) {
+        val c = requireClient()
+        val text = BackupConfigSync.encode(snapshot)
+        if (text.length > 4096) {
+            Diagnostics.log(
+                "backup",
+                "backup config too large for one Registry message; " +
+                    "folder selection stays local-only",
+            )
+            return
+        }
+        val content = TdApi.InputMessageText(
+            TdApi.FormattedText(text, emptyArray()), null, true,
+        )
+        val messageId = secretStore.registryConfigMessageId
+        if (messageId != 0L) {
+            val edited = runCatching {
+                c.send(TdApi.EditMessageText(registryChatId, messageId, null, content))
+            }.getOrNull()
+            if (edited != null) return
+        }
+        val sent = c.send(
+            TdApi.SendMessage(registryChatId, null, null, null, null, content),
+        )
+        secretStore.registryConfigMessageId = sent.id
+    }
+
+    /**
+     * Pushes the active account's backup config to its Registry.
+     * Called (debounced) after the user changes backup settings.
+     */
+    suspend fun saveBackupConfigToRegistry() {
+        if (_authState.value != AuthState.Ready) return
+        val slotId = _activeSlot.value
+        val snapshot = localBackupSnapshot(slotId) ?: return
+        registryMutex.withLock {
+            if (_activeSlot.value != slotId) return
+            val registryChatId = ensureRegistryChat()
+            saveBackupConfigMessage(registryChatId, snapshot)
+            Diagnostics.log(
+                "backup", "backup config saved to Registry for $slotId",
+            )
+        }
+    }
+
+    private suspend fun syncBackupConfig(
+        registryChatId: Long,
+        slotId: String,
+        accountId: String,
+    ) {
+        val remote = loadBackupConfig(registryChatId)
+        val store = app.televault.data.BackupSettingsStore.get(context, slotId)
+        val local = store.refresh()
+        when {
+            BackupConfigSync.shouldRestore(
+                local.isConfigured, local.configUpdatedAtMs, remote,
+            ) -> {
+                val snapshot = remote ?: return
+                if (accountStamp() != accountId ||
+                    _activeSlot.value != slotId
+                ) {
+                    return
+                }
+                // Map folder names onto this phone when a scan is
+                // possible; otherwise keep them pending until the
+                // folder list loads (permission granted).
+                val phoneFolders = runCatching {
+                    withContext(Dispatchers.IO) {
+                        app.televault.backup.MediaScanner.scanSourceFolders(
+                            context, snapshot.includeSmallPhotos,
+                        )
+                    }
+                }.getOrDefault(emptyList())
+                val applied = store.update { settings ->
+                    val base = settings.copy(
+                        enabled = snapshot.enabled,
+                        schedule = snapshot.schedule,
+                        network = snapshot.network,
+                        chargingOnly = snapshot.chargingOnly,
+                        includeSmallPhotos = snapshot.includeSmallPhotos,
+                        configUpdatedAtMs = snapshot.updatedAtMs,
+                    )
+                    if (phoneFolders.isNotEmpty()) {
+                        val (known, excluded) =
+                            BackupConfigSync.selectionForPhone(
+                                snapshot.selectedFolderNames, phoneFolders,
+                            )
+                        base.copy(
+                            knownSourceFolders = known,
+                            excludedSourceFolders = excluded,
+                            pendingSelectedFolderNames = null,
+                        )
+                    } else {
+                        base.copy(
+                            pendingSelectedFolderNames =
+                                snapshot.selectedFolderNames,
+                        )
+                    }
+                }
+                Diagnostics.log(
+                    "backup",
+                    "backup config restored from Registry for $slotId " +
+                        "(enabled=${snapshot.enabled}, " +
+                        "${snapshot.selectedFolderNames.size} folder(s))",
+                )
+                // Schedule under the restored choices; permission
+                // and network/charging gates still apply, so a
+                // restored ON switch uploads nothing until the
+                // user grants photo permission on this phone.
+                app.televault.backup.BackupScheduler.apply(
+                    context, slotId, applied, resetTimer = false,
+                )
+                app.televault.backup.BackupScheduler
+                    .checkDue(context, slotId, source = "config-restore")
+            }
+            BackupConfigSync.shouldPush(
+                local.isConfigured, local.configUpdatedAtMs, remote,
+            ) -> {
+                val snapshot = localBackupSnapshot(slotId) ?: return
+                if (accountStamp() != accountId ||
+                    _activeSlot.value != slotId
+                ) {
+                    return
+                }
+                saveBackupConfigMessage(registryChatId, snapshot)
+                Diagnostics.log(
+                    "backup",
+                    "local backup config pushed to Registry for $slotId",
+                )
+            }
         }
     }
 

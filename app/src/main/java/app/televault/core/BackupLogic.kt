@@ -70,6 +70,25 @@ object BackupLogic {
     fun isDue(schedule: BackupSchedule, lastRunFinishedMs: Long, nowMs: Long): Boolean =
         nowMs >= dueAtMs(schedule, lastRunFinishedMs)
 
+    /**
+     * Whether to enqueue a backup run for one account slot, given
+     * what is already queued for that slot ([queuedManual]: null =
+     * nothing queued, false = an automatic/due run, true = a manual
+     * "Back up now"). Automatic checks never stack duplicates, and
+     * a manual tap is never dropped behind a merely-queued due run
+     * (that run may be waiting for charging, which manual bypasses)
+     * — but a second manual tap while one is already queued adds
+     * nothing. Runs for DIFFERENT accounts always queue: they run
+     * one after another, never in parallel, never into the wrong
+     * account.
+     */
+    fun shouldQueueBackup(queuedManual: Boolean?, manual: Boolean): Boolean =
+        when {
+            queuedManual == null -> true
+            manual && !queuedManual -> true
+            else -> false
+        }
+
     /** Why a due backup cannot start yet. Empty = conditions are met. */
     enum class BackupWait {
         Paused, Wifi, MobileData, AnyNetwork, Charging,

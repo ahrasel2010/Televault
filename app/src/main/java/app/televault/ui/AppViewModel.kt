@@ -14,7 +14,11 @@ import app.televault.backup.MediaScanner
 import app.televault.backup.MediaAccess
 import app.televault.core.BackupLogic
 import app.televault.core.BackupNetwork
+import app.televault.core.BackupConfigSync
 import app.televault.core.BackupSchedule
+import app.televault.core.Phase3Logic
+import app.televault.core.RestoreDestination
+import app.televault.core.TransferLogic
 import app.televault.core.Diagnostics
 import app.televault.core.FileMeta
 import app.televault.core.Hashing
@@ -46,6 +50,7 @@ import app.televault.td.TransferPhase
 import app.televault.td.TransferState
 import app.televault.vault.VaultManager
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -1417,9 +1422,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     // ---- Auto Backup (Phase 2) ----
 
-    // The settings store is per backup-target account; when the
-    // target changes the UI must follow the NEW account's settings,
-    // not keep showing (and editing) the old account's.
+    // Per-account Auto Backup (1.0.11): the settings store follows
+    // the ACTIVE account. Switching account rebinds it, so the
+    // screen always shows (and edits) the account you are in —
+    // never another account's config or counts.
     private var backupSettingsStore = BackupSettingsStore.get(app)
     private val _backupSettings =
         MutableStateFlow(backupSettingsStore.settings.value)
@@ -1427,7 +1433,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private var backupSettingsJob: Job? = null
 
     private fun rebindBackupSettingsStore() {
-        backupSettingsStore = BackupSettingsStore.get(getApplication())
+        val slotId = AccountStore.activeSlot(getApplication())
+        backupSettingsStore =
+            BackupSettingsStore.get(getApplication(), slotId)
         backupSettingsJob?.cancel()
         backupSettingsJob = viewModelScope.launch {
             backupSettingsStore.settings.collect { _backupSettings.value = it }
@@ -1437,15 +1445,35 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     init {
         rebindBackupSettingsStore()
+        viewModelScope.launch {
+            repository.activeSlot.collect { slotId ->
+                if (slotId != backupSettingsStore.slotId) {
+                    _duplicateCount.value = null
+                    rebindBackupSettingsStore()
+                    refreshSourceFolders()
+                }
+            }
+        }
+        viewModelScope.launch {
+            repository.duplicateAccountWarning.collect { warning ->
+                if (warning != null) _notice.value = warning
+            }
+        }
     }
     val backupProgress: StateFlow<BackupProgressState> = BackupProgress.state
     @OptIn(ExperimentalCoroutinesApi::class)
     val backupCounts: StateFlow<BackupCounts> = combine(
-        db.dao().accountsFlow(), _accountStamp,
-    ) { accounts, stamp ->
-        val targetSlot = AccountStore.backupTargetSlot(getApplication())
-        accounts.firstOrNull { it.slotId == targetSlot }?.userId
-            ?.takeIf { it.isNotBlank() } ?: stamp
+        db.dao().accountsFlow(), repository.activeSlot, _accountStamp,
+    ) { accounts, activeSlot, stamp ->
+        // Counts belong to the account on screen. A new account
+        // shows its own zero, never the previous account's totals.
+        accounts.firstOrNull { it.slotId == activeSlot }?.userId
+            ?.takeIf { it.isNotBlank() }
+            ?: if (activeSlot == AccountStore.MAIN_SLOT) {
+                stamp
+            } else {
+                "pending:$activeSlot"
+            }
     }.flatMapLatest { db.dao().backupCountsFlowForAccount(it) }
         .stateIn(viewModelScope, SharingStarted.Eagerly, BackupCounts())
 
@@ -1475,10 +1503,53 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 _sourceFolders.value = withContext(Dispatchers.IO) {
                     MediaScanner.scanSourceFolders(context, includeSmall)
                 }
+                // Folder selection restored from the Registry
+                // before permission existed: apply it now, keeping
+                // the restored timestamp (not a new local change).
+                val pending =
+                    backupSettingsStore.refresh().pendingSelectedFolderNames
+                if (pending != null && _sourceFolders.value.isNotEmpty()) {
+                    val (known, excluded) =
+                        BackupConfigSync
+                            .selectionForPhone(pending, _sourceFolders.value)
+                    val applied = backupSettingsStore.update {
+                        it.copy(
+                            knownSourceFolders = known,
+                            excludedSourceFolders = excluded,
+                            pendingSelectedFolderNames = null,
+                        )
+                    }
+                    if (applied.enabled) {
+                        BackupScheduler.apply(
+                            context, backupSettingsStore.slotId, applied,
+                            resetTimer = false,
+                        )
+                        BackupScheduler.checkDue(
+                            context, backupSettingsStore.slotId,
+                            source = "config-restore-folders",
+                        )
+                    }
+                }
                 if (backupSettingsStore.refresh().knownSourceFolders == null) {
                     val listed = _sourceFolders.value.map { it.folderKey }.toSet()
                     backupSettingsStore.update {
-                        it.copy(knownSourceFolders = listed)
+                        it.copy(
+                            knownSourceFolders = listed,
+                            // Fresh account: nothing ticked until
+                            // the user ticks it, so enabling backup
+                            // never uploads the whole phone into a
+                            // new account unasked. An account that
+                            // already ran keeps its selection.
+                            excludedSourceFolders = if (
+                                it.lastRunFinishedMs == 0L &&
+                                !it.enabled &&
+                                it.excludedSourceFolders.isEmpty()
+                            ) {
+                                listed
+                            } else {
+                                it.excludedSourceFolders
+                            },
+                        )
                     }
                 }
             } catch (e: Exception) {
@@ -1489,8 +1560,35 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    private var configSyncJob: Job? = null
+
+    /**
+     * A user config change: stamp it (Registry sync last-writer
+     * wins) and push this account's config to its Registry,
+     * debounced so ticking many folders sends one message edit.
+     */
+    private fun onBackupConfigChanged() {
+        backupSettingsStore.update {
+            it.copy(configUpdatedAtMs = System.currentTimeMillis())
+        }
+        val slotId = backupSettingsStore.slotId
+        configSyncJob?.cancel()
+        configSyncJob = viewModelScope.launch {
+            delay(3_000)
+            if (repository.activeSlot.value == slotId) {
+                runCatching { repository.saveBackupConfigToRegistry() }
+                    .onFailure {
+                        Diagnostics.log(
+                            "backup",
+                            "config save to Registry failed: ${it.message}",
+                        )
+                    }
+            }
+        }
+    }
+
     fun setSourceFolderEnabled(folderKey: String, enabled: Boolean) {
-        backupSettingsStore.update { settings ->
+        val updated = backupSettingsStore.update { settings ->
             settings.copy(
                 excludedSourceFolders = if (enabled) {
                     settings.excludedSourceFolders - folderKey
@@ -1501,6 +1599,18 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 // folders can be opted in from Settings.
                 knownSourceFolders =
                     (settings.knownSourceFolders ?: emptySet()) + folderKey,
+            )
+        }
+        // Ticking a folder with Immediately schedule starts this
+        // account's backup right away (its own network/charging
+        // choices still apply).
+        onBackupConfigChanged()
+        if (enabled && updated.enabled &&
+            updated.schedule == BackupSchedule.Immediately &&
+            !updated.paused
+        ) {
+            BackupScheduler.backUpNow(
+                getApplication(), backupSettingsStore.slotId, manual = false,
             )
         }
     }
@@ -1518,41 +1628,82 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     (settings.knownSourceFolders ?: emptySet()) + listed,
             )
         }
+        onBackupConfigChanged()
     }
 
     fun setIncludeSmallPhotos(include: Boolean) {
         backupSettingsStore.update { it.copy(includeSmallPhotos = include) }
+        onBackupConfigChanged()
         refreshSourceFolders()
     }
 
     fun setBackupEnabled(enabled: Boolean) {
+        if (enabled && isActiveAccountDuplicate()) {
+            _notice.value =
+                "This Telegram account is added twice. Remove the " +
+                    "duplicate in Settings > Accounts first; Auto " +
+                    "Backup will not run for a duplicate account."
+            return
+        }
         val settings = backupSettingsStore.update { it.copy(enabled = enabled) }
+        onBackupConfigChanged()
         if (enabled) {
-            BackupScheduler.apply(getApplication(), settings, resetTimer = true)
+            BackupScheduler.apply(
+                getApplication(), backupSettingsStore.slotId, settings,
+                resetTimer = true,
+            )
         } else {
-            BackupScheduler.cancelAll(getApplication())
-            if (repository.isBackupTransferActive()) repository.cancelUpload()
+            BackupScheduler.cancelAll(
+                getApplication(), backupSettingsStore.slotId,
+            )
+            val progress = BackupProgress.state.value
+            if (repository.isBackupTransferActive() &&
+                (progress.slotId == backupSettingsStore.slotId ||
+                    progress.slotId.isBlank())
+            ) {
+                repository.cancelUpload()
+            }
         }
     }
 
     fun setBackupSchedule(schedule: BackupSchedule) {
+        // (kick below when Immediately is chosen while enabled)
         val settings = backupSettingsStore.update { it.copy(schedule = schedule) }
+        onBackupConfigChanged()
+        if (settings.enabled && schedule == BackupSchedule.Immediately &&
+            !settings.paused
+        ) {
+            BackupScheduler.backUpNow(
+                getApplication(), backupSettingsStore.slotId, manual = false,
+            )
+        }
         if (settings.enabled) {
-            BackupScheduler.apply(getApplication(), settings, resetTimer = true)
+            BackupScheduler.apply(
+                getApplication(), backupSettingsStore.slotId, settings,
+                resetTimer = true,
+            )
         }
     }
 
     fun setBackupNetwork(network: BackupNetwork) {
         val settings = backupSettingsStore.update { it.copy(network = network) }
+        onBackupConfigChanged()
         if (settings.enabled) {
-            BackupScheduler.apply(getApplication(), settings, resetTimer = true)
+            BackupScheduler.apply(
+                getApplication(), backupSettingsStore.slotId, settings,
+                resetTimer = true,
+            )
         }
     }
 
     fun setBackupChargingOnly(chargingOnly: Boolean) {
         val settings = backupSettingsStore.update { it.copy(chargingOnly = chargingOnly) }
+        onBackupConfigChanged()
         if (settings.enabled) {
-            BackupScheduler.apply(getApplication(), settings, resetTimer = true)
+            BackupScheduler.apply(
+                getApplication(), backupSettingsStore.slotId, settings,
+                resetTimer = true,
+            )
         }
     }
 
@@ -1564,6 +1715,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     "then tap Back up now."
             return
         }
+        if (isActiveAccountDuplicate()) {
+            _notice.value =
+                "This Telegram account is added twice. Remove the " +
+                    "duplicate in Settings > Accounts first; Auto " +
+                    "Backup will not run for a duplicate account."
+            return
+        }
         val settings = backupSettingsStore.refresh()
         val (isWifi, isMobile) = BackupScheduler.currentTransports(context)
         if (!BackupLogic.networkAllowed(settings.network, isWifi, isMobile)) {
@@ -1571,11 +1729,34 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 "Backup is set to ${settings.network.label.lowercase()}; it will " +
                     "start automatically when that network is available."
         }
-        BackupScheduler.backUpNow(context, manual = true)
+        // Manual run for THIS account, queued behind any other
+        // account's backup already running.
+        val queued = BackupScheduler.backUpNow(
+            context, backupSettingsStore.slotId, manual = true,
+        )
+        if (!queued) {
+            _notice.value =
+                "Backup for this account is already queued and " +
+                    "will start by itself."
+        }
+    }
+
+    /** True when the active slot duplicates another slot's account. */
+    private fun isActiveAccountDuplicate(): Boolean =
+        accounts.value.firstOrNull { it.isActive }?.isDuplicate == true
+
+    /** Settings store of the running backup, else the active account. */
+    private fun runningBackupStore(): BackupSettingsStore {
+        val progress = BackupProgress.state.value
+        return if (progress.running && progress.slotId.isNotBlank()) {
+            BackupSettingsStore.get(getApplication(), progress.slotId)
+        } else {
+            backupSettingsStore
+        }
     }
 
     fun pauseBackup() {
-        backupSettingsStore.update { it.copy(paused = true) }
+        runningBackupStore().update { it.copy(paused = true) }
         BackupProgress.pauseRequested.set(true)
         BackupProgress.update { it.copy(paused = true) }
         // Only the backup's own transfer pauses; a manual upload
@@ -1584,7 +1765,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun resumeBackup() {
-        backupSettingsStore.update { it.copy(paused = false) }
+        val store = runningBackupStore()
+        store.update { it.copy(paused = false) }
         BackupProgress.pauseRequested.set(false)
         BackupProgress.update { it.copy(paused = false) }
         if (repository.isBackupTransferActive() ||
@@ -1594,14 +1776,16 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
         // If no run is active (paused across a restart), kick one.
         if (!BackupProgress.state.value.running &&
-            backupSettingsStore.refresh().enabled
+            store.refresh().enabled
         ) {
-            BackupScheduler.backUpNow(getApplication(), manual = true)
+            BackupScheduler.backUpNow(
+                getApplication(), store.slotId, manual = true,
+            )
         }
     }
 
     fun cancelBackup() {
-        backupSettingsStore.update { it.copy(paused = false) }
+        runningBackupStore().update { it.copy(paused = false) }
         BackupProgress.cancelRequested.set(true)
         BackupProgress.pauseRequested.set(false)
         if (repository.isBackupTransferActive()) repository.cancelUpload()
@@ -1670,13 +1854,19 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     val accounts: StateFlow<List<AccountInfo>> = combine(
         db.dao().accountsFlow(), repository.activeSlot, repository.me,
-    ) { rows, activeSlot, me ->
+        _backupSettings,
+    ) { rows, activeSlot, me, _ ->
         val context = getApplication<Application>()
-        val targetSlot = AccountStore.backupTargetSlot(context)
-        val slots = (AccountStore.knownSlots(context) + rows.map { it.slotId })
-            .distinct().sorted()
+        // Numeric order, no account limit: slot10 lists after slot9.
+        val slots = Phase3Logic.sortedSlots(
+            AccountStore.knownSlots(context) + rows.map { it.slotId },
+        )
+        val duplicates = Phase3Logic.duplicateSlots(
+            rows.associate { it.slotId to it.userId },
+        )
         slots.map { slotId ->
             val row = rows.firstOrNull { it.slotId == slotId }
+            val backup = BackupSettingsStore.get(context, slotId).refresh()
             AccountInfo(
                 slotId = slotId,
                 userId = row?.userId ?: "",
@@ -1687,7 +1877,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     else -> "Account ${slotId.removePrefix("slot")}"
                 },
                 isActive = slotId == activeSlot,
-                isBackupTarget = slotId == targetSlot,
+                isDuplicate = slotId in duplicates,
+                backupEnabled = backup.enabled,
+                backupScheduleLabel = backup.schedule.label,
                 hasCredentials = CredentialResolver.resolve(
                     SecretStore(context, slotId),
                 ).first != null,
@@ -1804,19 +1996,20 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 _accountStamp.value =
                     mainRow?.userId?.takeIf { it.isNotBlank() } ?: "default"
             }
-            val wasBackupTarget =
-                AccountStore.backupTargetSlot(context) == slotId
+            // Stop only this account's backup work; every other
+            // account's config/schedule/queue stays untouched.
+            runCatching { BackupScheduler.cancelAll(context, slotId) }
             val row = runCatching {
                 db.dao().accounts().firstOrNull { it.slotId == slotId }
             }.getOrNull()
             withContext(Dispatchers.IO) {
                 File(
                     context.filesDir,
-                    app.televault.core.Phase3Logic.accountDirName(slotId),
+                    Phase3Logic.accountDirName(slotId),
                 ).deleteRecursively()
                 File(
                     context.filesDir,
-                    app.televault.core.Phase3Logic.accountFilesDirName(slotId),
+                    Phase3Logic.accountFilesDirName(slotId),
                 ).deleteRecursively()
             }
             SecretStore(context, slotId).clearAll()
@@ -1850,33 +2043,17 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 db.dao().deleteAccount(slotId)
             }
             AccountStore.forgetSlot(context, slotId)
-            if (wasBackupTarget) {
-                // forgetSlot reset the target to main; follow it in
-                // the settings UI and reschedule/cancel accordingly.
-                rebindBackupSettingsStore()
-                runCatching { BackupScheduler.refresh(context) }
-            }
+            rebindBackupSettingsStore()
+            runCatching { BackupScheduler.refresh(context) }
             _notice.value =
                 "Account removed from this phone. Its Telegram files are untouched."
         }
     }
 
-    fun setBackupTarget(slotId: String) {
-        val context = getApplication<Application>()
-        AccountStore.setBackupTargetSlot(context, slotId)
-        // Point the settings UI at the new target's store right away.
-        rebindBackupSettingsStore()
-        viewModelScope.launch {
-            runCatching { db.dao().setBackupTarget(slotId) }
-            BackupScheduler.refresh(context)
-            _notice.value = "Auto Backup will upload into that account."
-        }
-    }
-
     fun restoreAll(
         downloadAll: Boolean,
-        destination: app.televault.core.RestoreDestination =
-            app.televault.core.RestoreDestination.Gallery,
+        destination: RestoreDestination =
+            RestoreDestination.Gallery,
     ) {
         viewModelScope.launch {
             runCatching { repository.restoreAll(downloadAll, destination) }
@@ -1946,7 +2123,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                                     ?: "Download paused.",
                             )
                         offline -> showNoticeWithRetry(
-                            app.televault.core.TransferLogic
+                            TransferLogic
                                 .downloadFailureMessage(
                                     file.name,
                                     repository.lastDownloadError,
@@ -1961,7 +2138,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 }
                 .onFailure {
                     showNoticeWithRetry(
-                        app.televault.core.TransferLogic
+                        TransferLogic
                             .downloadFailureMessage(
                                 file.name, it.message,
                                 offlineMarked = offline,
@@ -2146,7 +2323,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             val path = runCatching { ensureDownloaded(file) }.getOrNull()
             if (path == null) {
                 showNoticeWithRetry(
-                    app.televault.core.TransferLogic
+                    TransferLogic
                         .downloadFailureMessage(
                             file.name, repository.lastDownloadError,
                             offlineMarked = false,

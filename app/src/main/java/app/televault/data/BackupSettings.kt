@@ -50,7 +50,26 @@ data class BackupSettings(
      * backed up until ticked (see BackupLogic.isSourceFolderSelected).
      */
     val knownSourceFolders: Set<String>? = null,
-)
+    /**
+     * When the user last changed this account's backup config
+     * (0 = never configured on this phone). Drives Registry
+     * config sync last-writer-wins; worker attempt/run stamps
+     * never touch it.
+     */
+    val configUpdatedAtMs: Long = 0,
+    /**
+     * Folder names ("bucketName|Kind") restored from the Registry
+     * before photo permission/a folder scan was available on this
+     * phone. Applied (and cleared) when the folder list loads.
+     * Null = nothing pending.
+     */
+    val pendingSelectedFolderNames: Set<String>? = null,
+) {
+    /** True once the user really configured backup for this account. */
+    val isConfigured: Boolean
+        get() = configUpdatedAtMs > 0 || enabled ||
+            lastRunFinishedMs > 0
+}
 
 class BackupSettingsStore(
     context: Context,
@@ -91,6 +110,14 @@ class BackupSettingsStore(
         } else {
             null
         },
+        configUpdatedAtMs = prefs.getLong(KEY_CONFIG_UPDATED, 0),
+        pendingSelectedFolderNames =
+            if (prefs.getBoolean(KEY_PENDING_INIT, false)) {
+                prefs.getStringSet(KEY_PENDING_FOLDERS, emptySet())
+                    ?.toSet() ?: emptySet()
+            } else {
+                null
+            },
     )
 
     /** Re-read from disk (the worker may have updated the last-run fields). */
@@ -118,6 +145,12 @@ class BackupSettingsStore(
             .putBoolean(KEY_PAUSED, next.paused)
             .putBoolean(KEY_KNOWN_INIT, next.knownSourceFolders != null)
             .putStringSet(KEY_KNOWN_FOLDERS, next.knownSourceFolders ?: emptySet())
+            .putLong(KEY_CONFIG_UPDATED, next.configUpdatedAtMs)
+            .putBoolean(KEY_PENDING_INIT, next.pendingSelectedFolderNames != null)
+            .putStringSet(
+                KEY_PENDING_FOLDERS,
+                next.pendingSelectedFolderNames ?: emptySet(),
+            )
             .commit()
         _settings.value = next
         return next
@@ -169,12 +202,22 @@ class BackupSettingsStore(
         private const val KEY_PAUSED = "paused"
         private const val KEY_KNOWN_INIT = "known_folders_init"
         private const val KEY_KNOWN_FOLDERS = "known_source_folders"
+        private const val KEY_CONFIG_UPDATED = "config_updated_at_ms"
+        private const val KEY_PENDING_INIT = "pending_folders_init"
+        private const val KEY_PENDING_FOLDERS = "pending_selected_folders"
 
         private val instances = mutableMapOf<String, BackupSettingsStore>()
 
-        /** Settings for the account Auto Backup targets (default: main). */
+        /**
+         * Settings for the ACTIVE account (1.0.11 per-account Auto
+         * Backup). Before this, every screen and worker read the
+         * single "backup target" account's settings, so adding a
+         * new account and ticking a folder there silently edited
+         * the old account's config and showed its counts, while
+         * the backup itself waited forever for a switch back.
+         */
         fun get(context: Context): BackupSettingsStore =
-            get(context, AccountStore.backupTargetSlot(context))
+            get(context, AccountStore.activeSlot(context))
 
         fun get(context: Context, slotId: String): BackupSettingsStore =
             synchronized(this) {

@@ -7,9 +7,9 @@ import app.televault.core.Diagnostics
 
 /**
  * Hourly, unconstrained due-check (1.0.6). It never uploads anything
- * itself: it asks [BackupScheduler.checkDue] whether a scheduled run
- * is overdue, and that queues the real backup under the user's own
- * network/charging constraints. This exists because the daily
+ * itself: it refreshes every account's plan and due-checks each one,
+ * queueing overdue backups under each account's own
+ * network/charging constraints, one account after another. This exists because the daily
  * periodic work alone silently did not run for 9 days (flex window +
  * UNMETERED gating + HyperOS deferral + the app-start re-plan), with
  * nothing on screen saying why.
@@ -19,7 +19,7 @@ class BackupWatchdogWorker(
     params: WorkerParameters,
 ) : Worker(appContext, params) {
     override fun doWork(): Result {
-        runCatching { BackupScheduler.checkDue(applicationContext, source = "watchdog") }
+        runCatching { BackupScheduler.refresh(applicationContext) }
             .onFailure {
                 Diagnostics.log("backup", "watchdog check failed: ${it.message}")
             }

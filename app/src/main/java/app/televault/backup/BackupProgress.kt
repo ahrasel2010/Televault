@@ -8,6 +8,8 @@ import java.util.concurrent.atomic.AtomicBoolean
 /** Live Auto Backup progress, shown in Settings and the notification. */
 data class BackupProgressState(
     val running: Boolean = false,
+    /** Account slot this run belongs to (per-account backup). */
+    val slotId: String = "",
     val paused: Boolean = false,
     val totalToDo: Int = 0,
     val finishedThisRun: Int = 0,

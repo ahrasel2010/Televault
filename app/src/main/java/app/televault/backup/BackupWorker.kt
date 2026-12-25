@@ -8,7 +8,9 @@ import android.os.Build
 import androidx.work.CoroutineWorker
 import androidx.work.ForegroundInfo
 import androidx.work.WorkerParameters
+import app.televault.core.AppForeground
 import app.televault.core.BackupLogic
+import app.televault.core.Phase3Logic
 import app.televault.core.Diagnostics
 import app.televault.core.FileMeta
 import app.televault.core.MediaKind
@@ -57,8 +59,24 @@ class BackupWorker(
     /** Telegram user id Auto Backup uploads into (the backup-target account). */
     @Volatile private var accountId: String = "default"
 
-    /** Slot Auto Backup uploads into, captured at run start. */
+    /** Slot this run backs up (its own account), captured at start. */
     @Volatile private var targetSlot: String = ""
+
+    /**
+     * True when this worker started the Telegram client itself
+     * (app closed, another account due). The session is closed
+     * again afterwards so the UI never wakes up on the wrong
+     * account; if the user opens the app mid-run, that account
+     * becomes the active one instead (they are looking at it).
+     */
+    @Volatile private var selfStartedSession: Boolean = false
+    @Volatile private var restoreSlot: String = ""
+
+    /** This run's account slot from input; legacy work has none. */
+    private val slotId: String
+        get() = inputData.getString(BackupScheduler.INPUT_SLOT)
+            ?.takeIf { it.isNotBlank() }
+            ?: AccountStore.backupTargetSlot(applicationContext)
 
     /**
      * True when the running client no longer belongs to the backup
@@ -99,13 +117,19 @@ class BackupWorker(
     private fun retryOrGiveUp(
         settingsStore: app.televault.data.BackupSettingsStore,
         reason: String,
+        retryable: Boolean = true,
     ): Result {
         Diagnostics.log(
             "backup",
             "attempt ended: $reason (runAttemptCount=$runAttemptCount, manual=$manual)",
         )
         settingsStore.recordAttempt(reason)
-        return if (runAttemptCount >= MAX_WORK_RETRIES) {
+        if (retryable && runAttemptCount < MAX_WORK_RETRIES) {
+            // Still queued (WorkManager retry): keep the dedup
+            // record so due-checks do not stack a second run.
+            BackupScheduler.markQueued(applicationContext, slotId, manual)
+        }
+        return if (!retryable || runAttemptCount >= MAX_WORK_RETRIES) {
             Diagnostics.log(
                 "backup",
                 "giving up this work request after $runAttemptCount retries; " +
@@ -118,18 +142,34 @@ class BackupWorker(
     }
 
     override suspend fun doWork(): Result {
+        // This run belongs to one account slot; its settings,
+        // counts and uploads are that account's alone (1.0.11).
+        targetSlot = slotId
         if (!BackupProgress.tryAcquireRun()) {
-            // Retry, not success: a manual run that raced a finishing
-            // worker must not be silently dropped.
-            Diagnostics.log("backup", "another backup run is active; retrying later")
-            return retryOrGiveUp(
-                BackupSettingsStore.get(applicationContext),
-                "Another backup run was already active; will retry.",
+            // Another account's backup is running: queue behind it
+            // via WorkManager retry, one account after another.
+            // Not recorded as this account's attempt — it did not
+            // fail, it is simply waiting its turn.
+            Diagnostics.log(
+                "backup",
+                "backup for $slotId waiting: another account's run " +
+                    "is active; retrying later",
             )
+            BackupScheduler.markQueued(applicationContext, slotId, manual)
+            return if (runAttemptCount >= MAX_WORK_RETRIES) {
+                // Give up this request; the watchdog/foreground
+                // due-check queues a fresh one for this account.
+                BackupScheduler.clearQueued(applicationContext, slotId)
+                Result.success()
+            } else {
+                Result.retry()
+            }
         }
+        BackupScheduler.clearQueued(applicationContext, slotId)
         // Guard released in finally below, whatever happens: a leaked
         // guard would silently skip every later backup in this process.
-        val settingsStore = BackupSettingsStore.get(applicationContext)
+        val settingsStore =
+            BackupSettingsStore.get(applicationContext, slotId)
         val settings = try {
             settingsStore.refresh()
         } catch (e: Exception) {
@@ -153,7 +193,11 @@ class BackupWorker(
         BackupProgress.cancelRequested.set(false)
         BackupProgress.pauseRequested.set(false)
         BackupProgress.update {
-            BackupProgressState(running = true, message = "Preparing backup…")
+            BackupProgressState(
+                running = true,
+                slotId = slotId,
+                message = "Preparing backup…",
+            )
         }
         try {
             return runBackup(settingsStore)
@@ -167,6 +211,7 @@ class BackupWorker(
                 repository.pauseUpload()
             }
             Diagnostics.log("backup", "run cancelled; upload paused, state kept in Room")
+            BackupScheduler.markQueued(applicationContext, slotId, manual)
             throw e
         } catch (e: Exception) {
             Diagnostics.log("backup", "run failed: ${e.message}")
@@ -175,6 +220,25 @@ class BackupWorker(
                 "Backup attempt failed: ${e.message}. Will retry.",
             )
         } finally {
+            if (selfStartedSession) {
+                val repository = RepositoryProvider.get(applicationContext)
+                if (AppForeground.isForeground) {
+                    // User opened the app during this account's
+                    // backup and is looking at it: adopt it as the
+                    // active account instead of closing under them.
+                    AccountStore.setActiveSlot(applicationContext, slotId)
+                } else {
+                    runCatching {
+                        repository.closeBackupSession(restoreSlot)
+                    }.onFailure {
+                        Diagnostics.log(
+                            "backup",
+                            "closing backup session failed: ${it.message}",
+                        )
+                    }
+                }
+                selfStartedSession = false
+            }
             BackupProgress.update { it.copy(running = false, paused = false) }
             BackupNotifications.clearProgress(applicationContext)
             BackupProgress.releaseRun()
@@ -212,24 +276,62 @@ class BackupWorker(
             BackupProgress.update {
                 it.copy(message = "Waiting for ${settings.network.label.lowercase()}…")
             }
+            // Not a WorkManager retry: that would block the shared
+            // queue (and another account's manual backup) behind a
+            // run that cannot start. Due-checks requeue it.
             return retryOrGiveUp(
                 settingsStore,
                 "Waiting for ${settings.network.label.lowercase()} " +
                     "(your network choice); backup starts when it is available.",
+                retryable = false,
             )
         }
 
-        // Auto Backup uploads into the chosen target account. If the
-        // app UI is currently using a different account, wait instead
-        // of switching the client under the user.
-        val targetSlot = AccountStore.backupTargetSlot(context)
+        // Per-account backup (1.0.11): this run uploads into its
+        // own account. If the UI client is running a DIFFERENT
+        // account, wait (honestly, in this account's own status)
+        // instead of switching under the user; when the app is
+        // closed the worker starts this account's session itself.
+        // A manual Back up now is tapped inside this account, so
+        // it always matches and starts at once.
+        val targetSlot = slotId
         this.targetSlot = targetSlot
         val repository0 = RepositoryProvider.get(context)
         if (repository0.isStarted && repository0.activeSlot.value != targetSlot) {
-            val summary = "Backup waiting: switch to the backup account in " +
-                "Settings, or it will run when the app is closed."
+            val accounts = runCatching {
+                IndexDb.get(context).dao().accounts()
+            }.getOrDefault(emptyList())
+            fun nameOf(slot: String) = accounts
+                .firstOrNull { it.slotId == slot }?.displayName
+                ?.takeIf { it.isNotBlank() } ?: "another account"
+            val summary = "Backup waiting: TeleVault is open on " +
+                "${nameOf(repository0.activeSlot.value)}. Backup for " +
+                "${nameOf(targetSlot)} runs when you switch to that " +
+                "account or close the app."
             Diagnostics.log("backup", summary)
-            return retryOrGiveUp(settingsStore, summary)
+            // End this request instead of retrying in the shared
+            // queue: the old account's overdue run must never
+            // block the current account's manual backup behind it
+            // (the 2026-12-25 failure). Watchdog/foreground
+            // due-checks requeue it; closing the app lets it run.
+            return retryOrGiveUp(settingsStore, summary, retryable = false)
+        }
+        // Duplicate slot (same Telegram account added twice): never
+        // run two configs into one account.
+        val knownAccounts = runCatching {
+            IndexDb.get(context).dao().accounts()
+        }.getOrDefault(emptyList())
+        if (targetSlot in Phase3Logic.duplicateSlots(
+                knownAccounts.associate { it.slotId to it.userId },
+            )
+        ) {
+            val summary = "Backup stopped: this Telegram account is " +
+                "added twice in TeleVault. Remove the duplicate " +
+                "account in Settings, then backup will run."
+            Diagnostics.log("backup", summary)
+            settingsStore.recordAttempt(summary)
+            if (manual) BackupNotifications.showDone(context, summary)
+            return Result.success()
         }
         val secretStore = SecretStore(context, targetSlot)
         val (credentials, _) = CredentialResolver.resolve(secretStore)
@@ -239,6 +341,10 @@ class BackupWorker(
             return Result.success()
         }
         val repository = repository0
+        if (!repository.isStarted) {
+            selfStartedSession = true
+            restoreSlot = AccountStore.activeSlot(context)
+        }
         repository.start(credentials, targetSlot)
         when (val auth = repository.awaitAuthReady(AUTH_WAIT_MS)) {
             AuthState.Ready -> Unit
@@ -260,6 +366,23 @@ class BackupWorker(
         }
 
         accountId = repository.accountStamp()
+        // First login of a duplicate slot is only recognisable now
+        // that the real user id is known.
+        val accountsNow = runCatching {
+            IndexDb.get(context).dao().accounts()
+        }.getOrDefault(emptyList())
+        if (targetSlot in Phase3Logic.duplicateSlots(
+                accountsNow.associate { it.slotId to it.userId },
+            )
+        ) {
+            val summary = "Backup stopped: this Telegram account is " +
+                "added twice in TeleVault. Remove the duplicate " +
+                "account in Settings, then backup will run."
+            Diagnostics.log("backup", summary)
+            settingsStore.recordAttempt(summary)
+            if (manual) BackupNotifications.showDone(context, summary)
+            return Result.success()
+        }
         val db = IndexDb.get(context)
         val dao = db.dao()
         repository.ensureFoldersLoaded()
@@ -310,10 +433,23 @@ class BackupWorker(
         // a partial scan would mark unseen folders as brand-new
         // (and therefore excluded) forever after.
         if (effectiveSettings.knownSourceFolders == null && mediaScan.complete) {
+            val allKeys = scannedAll.map { item -> item.folderKey }.toSet()
             effectiveSettings = settingsStore.update {
                 it.copy(
-                    knownSourceFolders =
-                        scannedAll.map { item -> item.folderKey }.toSet(),
+                    knownSourceFolders = allKeys,
+                    // A brand-new account starts with NO folder
+                    // ticked: enabling backup must never upload the
+                    // whole phone into a fresh account unasked.
+                    // Legacy accounts that already ran keep their
+                    // selection exactly as it was.
+                    excludedSourceFolders = if (
+                        it.lastRunFinishedMs == 0L &&
+                        it.excludedSourceFolders.isEmpty()
+                    ) {
+                        allKeys
+                    } else {
+                        it.excludedSourceFolders
+                    },
                 )
             }
         }
@@ -399,6 +535,9 @@ class BackupWorker(
                 finishedThisRun = 0,
                 alreadyBackedUp = alreadyBackedUp,
                 message = when {
+                    scanned.isEmpty() && scannedAll.isNotEmpty() ->
+                        "No folders ticked for this account yet. " +
+                            "Tick a folder in Settings > Auto Backup."
                     queue.isNotEmpty() -> "Backing up…"
                     exhaustedCount > 0 ->
                         "$exhaustedCount file(s) failed repeatedly. " +
@@ -517,7 +656,15 @@ class BackupWorker(
 
         trimCache(context)
         val summary = buildString {
-            append("Backed up $uploaded new")
+            if (scanned.isEmpty() && scannedAll.isNotEmpty()) {
+                append(
+                    "No folders ticked for this account yet, so " +
+                        "nothing was backed up. Tick a folder in " +
+                        "Settings > Auto Backup.",
+                )
+            } else {
+                append("Backed up $uploaded new")
+            }
             val alreadyTotal = duplicates + alreadyBackedUp
             if (alreadyTotal > 0) append(", $alreadyTotal already on Telegram")
             if (failed > 0) append(", $failed failed (will retry)")
@@ -527,7 +674,7 @@ class BackupWorker(
                         "(tap Back up now to retry)",
                 )
             }
-            append(".")
+            if (!(scanned.isEmpty() && scannedAll.isNotEmpty())) append(".")
             if (partialAccess) {
                 append(" Only selected photos/videos were included.")
             }
@@ -537,8 +684,8 @@ class BackupWorker(
             }
             if (stoppedForNetwork) append(" Waiting for ${settings.network.label.lowercase()}.")
             if (accountSwitchedStop) {
-                append(" Stopped: account switched; backup will run " +
-                    "for the backup account later.")
+                append(" Stopped: account switched; this account's " +
+                    "backup will continue later.")
             }
         }
         Diagnostics.log("backup", "run finished: $summary")
@@ -574,6 +721,7 @@ class BackupWorker(
                 )
                 Result.success()
             } else {
+                BackupScheduler.markQueued(context, slotId, manual)
                 Result.retry()
             }
         } else {

@@ -21,7 +21,16 @@ class BackupActionReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val appContext = context.applicationContext
         val repository = RepositoryProvider.get(appContext)
-        val settingsStore = BackupSettingsStore.get(appContext)
+        // Act on the RUNNING backup's account, not whichever
+        // account the UI happens to be on.
+        val progress = BackupProgress.state.value
+        val settingsStore = if (progress.running &&
+            progress.slotId.isNotBlank()
+        ) {
+            BackupSettingsStore.get(appContext, progress.slotId)
+        } else {
+            BackupSettingsStore.get(appContext)
+        }
         when (intent.action) {
             ACTION_PAUSE -> {
                 settingsStore.update { it.copy(paused = true) }
@@ -47,7 +56,9 @@ class BackupActionReceiver : BroadcastReceiver() {
                 if (!BackupProgress.state.value.running &&
                     settingsStore.refresh().enabled
                 ) {
-                    BackupScheduler.backUpNow(appContext, manual = true)
+                    BackupScheduler.backUpNow(
+                        appContext, settingsStore.slotId, manual = true,
+                    )
                 }
             }
             ACTION_CANCEL -> {

@@ -175,6 +175,12 @@ class SecretStore(context: Context, val slotId: String = AccountStore.MAIN_SLOT)
         get() = prefs.getLong(KEY_REGISTRY_MESSAGE, 0L)
         set(value) = prefs.edit().putLong(KEY_REGISTRY_MESSAGE, value).apply()
 
+    /** Message holding this account's Auto Backup config (TVCFG1). */
+    var registryConfigMessageId: Long
+        get() = prefs.getLong(KEY_REGISTRY_CONFIG_MESSAGE, 0L)
+        set(value) =
+            prefs.edit().putLong(KEY_REGISTRY_CONFIG_MESSAGE, value).apply()
+
     /**
      * Clears ids that belong to one Telegram account (registry/test
      * channel) when a different account logs in. Credentials and the
@@ -185,6 +191,7 @@ class SecretStore(context: Context, val slotId: String = AccountStore.MAIN_SLOT)
             .remove(KEY_TEST_CHAT)
             .remove(KEY_REGISTRY_CHAT)
             .remove(KEY_REGISTRY_MESSAGE)
+            .remove(KEY_REGISTRY_CONFIG_MESSAGE)
             .apply()
     }
 
@@ -223,5 +230,7 @@ class SecretStore(context: Context, val slotId: String = AccountStore.MAIN_SLOT)
         private const val KEY_USE_OWN_API = "use_own_api"
         private const val KEY_REGISTRY_CHAT = "registry_chat_id"
         private const val KEY_REGISTRY_MESSAGE = "registry_message_id"
+        private const val KEY_REGISTRY_CONFIG_MESSAGE =
+            "registry_config_message_id"
     }
 }

@@ -66,6 +66,8 @@ fun AutoBackupCard(viewModel: AppViewModel) {
     val counts by viewModel.backupCounts.collectAsState()
     val sourceFolders by viewModel.sourceFolders.collectAsState()
     val sourceFoldersLoading by viewModel.sourceFoldersLoading.collectAsState()
+    val accounts by viewModel.accounts.collectAsState()
+    val activeAccount = accounts.firstOrNull { it.isActive }
     val duplicateCount by viewModel.duplicateCount.collectAsState()
     val duplicateBusy by viewModel.duplicateBusy.collectAsState()
     var showRemoveDuplicates by remember { mutableStateOf(false) }
@@ -142,6 +144,24 @@ fun AutoBackupCard(viewModel: AppViewModel) {
                             viewModel.setBackupEnabled(enabled)
                         }
                     },
+                )
+            }
+            Text(
+                "Backs up to: " +
+                    (activeAccount?.displayName?.takeIf { it.isNotBlank() }
+                        ?: "this account") +
+                    " (the account you are in). Every account has its " +
+                    "own Auto Backup settings, folders and counts — " +
+                    "switch account to configure that account's backup.",
+                style = MaterialTheme.typography.bodySmall,
+            )
+            if (activeAccount?.isDuplicate == true) {
+                Text(
+                    "This Telegram account is added twice in TeleVault. " +
+                        "Auto Backup will not run for a duplicate " +
+                        "account — remove the duplicate in " +
+                        "Settings > Accounts.",
+                    color = MaterialTheme.colorScheme.error,
                 )
             }
             Text(
@@ -288,6 +308,15 @@ fun AutoBackupCard(viewModel: AppViewModel) {
                         "$selectedCount of ${sourceFolders.size} folders selected",
                         style = MaterialTheme.typography.bodySmall,
                     )
+                    if (selectedCount == 0) {
+                        Text(
+                            "No folder ticked for this account yet — " +
+                                "nothing will back up until you tick " +
+                                "at least one folder below.",
+                            color = MaterialTheme.colorScheme.error,
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
                     FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalArrangement = Arrangement.spacedBy(4.dp),
@@ -443,6 +472,20 @@ fun AutoBackupCard(viewModel: AppViewModel) {
             }
 
             if (progress.running) {
+                if (progress.slotId.isNotBlank() &&
+                    activeAccount != null &&
+                    progress.slotId != activeAccount.slotId
+                ) {
+                    Text(
+                        "Backup for " +
+                            (accounts.firstOrNull {
+                                it.slotId == progress.slotId
+                            }?.displayName ?: "another account") +
+                            " is running. This account's backup " +
+                            "queues after it.",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
                 LinearProgressIndicator(
                     progress = { progress.fraction },
                     modifier = Modifier.fillMaxWidth(),

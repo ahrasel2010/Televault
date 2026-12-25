@@ -3,6 +3,11 @@ package app.televault
 import app.televault.core.MediaKind
 import app.televault.core.FileMeta
 import app.televault.core.PartMeta
+import app.televault.core.BackupConfigSnapshot
+import app.televault.core.BackupConfigSync
+import app.televault.core.BackupLogic
+import app.televault.core.BackupNetwork
+import app.televault.core.BackupSchedule
 import app.televault.core.Phase3Logic
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -171,5 +176,61 @@ class Phase3LogicTest {
             1700000000000,
             PartMeta.decodeCaption(part.encodeCaption())?.trashedAtMs,
         )
+    }
+
+    @Test
+    fun tenPlusAccountsSortNumericallyAndDuplicatesDetected() {
+        val slots = (1..12).map { "slot$it" }.reversed()
+        assertEquals((1..12).map { "slot$it" }, Phase3Logic.sortedSlots(slots))
+        assertEquals("slot13", Phase3Logic.nextSlotId(slots))
+        val duplicates = Phase3Logic.duplicateSlots(
+            mapOf(
+                "slot1" to "111", "slot2" to "222", "slot3" to "111",
+                "slot4" to "", "slot5" to "",
+            ),
+        )
+        assertEquals(setOf("slot1", "slot3"), duplicates)
+    }
+
+    @Test
+    fun backupConfigSyncRoundTripAndRestoreRules() {
+        val snapshot = BackupConfigSnapshot(
+            enabled = true,
+            schedule = BackupSchedule.Immediately,
+            network = BackupNetwork.WifiOnly,
+            chargingOnly = false,
+            includeSmallPhotos = true,
+            selectedFolderNames = setOf("WhatsApp|Photo", "Camera|Video"),
+            updatedAtMs = 123456789L,
+        )
+        assertEquals(snapshot, BackupConfigSync.decode(BackupConfigSync.encode(snapshot)))
+        // Fresh phone adopts; configured phone last-writer-wins.
+        assertTrue(BackupConfigSync.shouldRestore(false, 0, snapshot))
+        assertFalse(BackupConfigSync.shouldRestore(true, 999999999L, snapshot))
+        assertTrue(BackupConfigSync.shouldRestore(true, 100L, snapshot))
+        assertFalse(BackupConfigSync.shouldPush(false, 0, null))
+        assertTrue(BackupConfigSync.shouldPush(true, 100L, null))
+        assertFalse(BackupConfigSync.shouldPush(true, 100L, snapshot))
+        // Folder names map onto this phone's bucket ids.
+        val phone = listOf(
+            BackupLogic.SourceFolderSummary("ext|9|Photo", "WhatsApp", MediaKind.Photo, 3, 10),
+            BackupLogic.SourceFolderSummary("ext|8|Video", "Camera", MediaKind.Video, 2, 10),
+            BackupLogic.SourceFolderSummary("ext|7|Photo", "Camera", MediaKind.Photo, 2, 10),
+        )
+        val (known, excluded) =
+            BackupConfigSync.selectionForPhone(snapshot.selectedFolderNames, phone)
+        assertEquals(3, known.size)
+        assertEquals(setOf("ext|7|Photo"), excluded)
+    }
+
+    @Test
+    fun backupQueueDecisionNeverStacksOrDropsManual() {
+        assertTrue(BackupLogic.shouldQueueBackup(null, manual = false))
+        assertTrue(BackupLogic.shouldQueueBackup(null, manual = true))
+        assertFalse(BackupLogic.shouldQueueBackup(false, manual = false))
+        // Manual tap must not die behind a queued due run.
+        assertTrue(BackupLogic.shouldQueueBackup(false, manual = true))
+        assertFalse(BackupLogic.shouldQueueBackup(true, manual = true))
+        assertFalse(BackupLogic.shouldQueueBackup(true, manual = false))
     }
 }

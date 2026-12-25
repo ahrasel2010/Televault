@@ -211,4 +211,32 @@ object Phase3Logic {
         while ("slot$n" in existing) n++
         return "slot$n"
     }
+
+    /**
+     * Slots in numeric order (slot2 before slot10). There is no
+     * artificial account limit — 10, 20 or more accounts must list,
+     * switch and back up independently; plain lexicographic sort
+     * put slot10 second and made long lists confusing.
+     */
+    fun sortedSlots(slots: Collection<String>): List<String> =
+        slots.distinct().sortedWith(
+            compareBy(
+                { it.removePrefix("slot").toIntOrNull() ?: Int.MAX_VALUE },
+                { it },
+            ),
+        )
+
+    /**
+     * Slots that hold the SAME Telegram user id as another slot
+     * (the same account added twice). Blank ids (never logged in)
+     * never count. Duplicate slots must not run Auto Backup: two
+     * configs uploading into one account would double-upload and
+     * fight over the same folders.
+     */
+    fun duplicateSlots(userIdBySlot: Map<String, String>): Set<String> {
+        val byUser = userIdBySlot.entries
+            .filter { it.value.isNotBlank() }
+            .groupBy({ it.value }, { it.key })
+        return byUser.values.filter { it.size > 1 }.flatten().toSet()
+    }
 }

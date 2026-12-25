@@ -67,6 +67,12 @@ object BackupScheduler {
     const val INPUT_MANUAL = "manual"
     const val INPUT_SLOT = "slot_id"
 
+    /** True for the wake-up run scheduled at a flood-wait expiry. */
+    const val INPUT_FLOOD_WAKE = "flood_wake"
+
+    fun floodWakeWorkName(slotId: String) =
+        "televault-backup-flood-wake-$slotId"
+
     private const val QUEUE_PREFS = "televault_backup_queue"
     private const val KEY_QUEUED = "queued_slots"
 
@@ -431,6 +437,10 @@ object BackupScheduler {
         // record now describes only the fresh one.
         clearQueued(context, slotId)
         markQueued(context, slotId, manual)
+        // A fresh run supersedes any pending flood wake-up for
+        // this slot: the wake-up must not fire a second, unscheduled
+        // pass after this run finishes (1.0.14).
+        cancelFloodWake(context, slotId)
         for ((otherSlot, otherManual) in othersQueued) {
             clearQueued(context, otherSlot)
             val otherSettings =
@@ -476,6 +486,58 @@ object BackupScheduler {
     }
 
     /**
+     * Schedules the flood-wait wake-up (1.0.14): a one-time backup
+     * run that fires when Telegram's rate limit expires, under
+     * this account's own network/charging conditions (a manual
+     * "Back up now" run keeps its charging bypass, never its
+     * network choice). If the app stays alive the in-process
+     * countdown resumes first and this wake-up is cancelled; if
+     * the app is closed/killed during the wait, WorkManager wakes
+     * this run and the Room queue finishes by itself. A user
+     * Pause still wins: the worker checks it before running.
+     */
+    fun scheduleFloodWake(
+        context: Context,
+        slotId: String,
+        delayMs: Long,
+        manual: Boolean,
+    ) {
+        val settings = BackupSettingsStore.get(context, slotId).refresh()
+        val request = OneTimeWorkRequestBuilder<BackupWorker>()
+            .setInitialDelay(delayMs.coerceAtLeast(0), TimeUnit.MILLISECONDS)
+            .setConstraints(constraints(settings, manual = manual))
+            .setBackoffCriteria(BackoffPolicy.LINEAR, 5, TimeUnit.MINUTES)
+            .setInputData(
+                workDataOf(
+                    INPUT_MANUAL to manual,
+                    INPUT_SLOT to slotId,
+                    INPUT_FLOOD_WAKE to true,
+                ),
+            )
+            .addTag(floodWakeWorkName(slotId))
+            .build()
+        WorkManager.getInstance(context.applicationContext)
+            .enqueueUniqueWork(
+                floodWakeWorkName(slotId),
+                ExistingWorkPolicy.REPLACE,
+                request,
+            )
+        markQueued(context, slotId, manual)
+        Diagnostics.log(
+            "backup",
+            "flood wake scheduled for $slotId in ${delayMs / 1000}s " +
+                "(manual=$manual, network=${settings.network.label}, " +
+                "chargingOnly=${settings.chargingOnly})",
+        )
+    }
+
+    /** The flood wait resolved in-process: the wake-up is not needed. */
+    fun cancelFloodWake(context: Context, slotId: String) {
+        WorkManager.getInstance(context.applicationContext)
+            .cancelUniqueWork(floodWakeWorkName(slotId))
+    }
+
+    /**
      * Turning backup off / removing an account stops only that
      * account's work; other accounts' plans and queued runs stay.
      */
@@ -486,6 +548,7 @@ object BackupScheduler {
         val workManager = WorkManager.getInstance(context.applicationContext)
         workManager.cancelUniqueWork(periodicWorkName(slotId))
         workManager.cancelAllWorkByTag(slotTag(slotId))
+        cancelFloodWake(context, slotId)
         clearQueued(context, slotId)
         val progress = BackupProgress.state.value
         if (progress.running &&

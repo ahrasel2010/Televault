@@ -2095,39 +2095,50 @@ private fun TransferCard(
         TransferPhase.Failed -> "Retry"
         else -> "Pause"
     }
+    // Pause works during a flood wait and during pacing between
+    // files too (1.0.14): RateLimited/Preparing used to leave the
+    // Pause button disabled exactly while Telegram made the
+    // upload wait.
     val slot1Enabled = when (transfer.phase) {
-        TransferPhase.Uploading, TransferPhase.Paused -> true
+        TransferPhase.Uploading, TransferPhase.RateLimited,
+        TransferPhase.Preparing, TransferPhase.Paused -> true
         TransferPhase.Failed -> transfer.retryableUpload
         else -> false
     }
     val cancelEnabled = when (transfer.phase) {
         TransferPhase.Uploading, TransferPhase.RateLimited,
+        TransferPhase.Preparing,
         TransferPhase.Paused, TransferPhase.Failed,
         -> true
         else -> false
     }
+    // Whose transfer is on the card: a running backup waiting
+    // behind a manual upload must not swallow its Pause/Cancel.
+    val backupOwnsCard = backupRunning &&
+        !viewModel.repository.isManualTransferActive()
     fun onSlot1() {
         when (transfer.phase) {
-            TransferPhase.Uploading ->
-                if (backupRunning) {
+            TransferPhase.Uploading, TransferPhase.RateLimited,
+            TransferPhase.Preparing ->
+                if (backupOwnsCard) {
                     viewModel.pauseBackup()
                 } else {
-                    viewModel.repository.pauseUpload()
+                    viewModel.repository.pauseManualUploads()
                 }
             TransferPhase.Paused, TransferPhase.Failed ->
-                if (backupRunning) {
+                if (backupOwnsCard) {
                     viewModel.resumeBackup()
                 } else {
-                    viewModel.repository.resumeUpload()
+                    viewModel.repository.resumeManualUploads()
                 }
             else -> Unit
         }
     }
     fun onCancel() {
-        if (backupRunning) {
+        if (backupOwnsCard) {
             viewModel.cancelBackup()
         } else {
-            viewModel.repository.cancelUpload()
+            viewModel.repository.cancelManualUploads()
         }
     }
     if (compact) {

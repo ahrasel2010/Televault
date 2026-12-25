@@ -568,6 +568,18 @@ fun AutoBackupCard(viewModel: AppViewModel) {
                 if (progress.message.isNotBlank()) {
                     Text(progress.message, style = MaterialTheme.typography.bodySmall)
                 }
+                if (progress.floodResumeAtMs > System.currentTimeMillis()) {
+                    // Flood wait (1.0.14): when it resumes by
+                    // itself, so closing the app is a safe choice.
+                    Text(
+                        "Telegram rate limit — backup continues " +
+                            "automatically at " +
+                            formatDateTime(progress.floodResumeAtMs) +
+                            ". No need to tap Retry; you can close " +
+                            "the app. Pause/Cancel still work.",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     if (progress.paused) {
                         Button(onClick = { viewModel.resumeBackup() }) { Text("Resume") }

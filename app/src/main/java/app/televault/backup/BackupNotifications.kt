@@ -19,6 +19,8 @@ object BackupNotifications {
     const val CHANNEL_ID = "auto_backup"
     const val PROGRESS_NOTIFICATION_ID = 4201
     const val DONE_NOTIFICATION_ID = 4202
+    const val MANUAL_UPLOAD_NOTIFICATION_ID = 4203
+    const val MANUAL_UPLOAD_DONE_NOTIFICATION_ID = 4204
 
     fun ensureChannel(context: Context) {
         val manager = context.getSystemService(NotificationManager::class.java) ?: return
@@ -75,11 +77,20 @@ object BackupNotifications {
                 "Backing up ${minOf(state.finishedThisRun + 1, state.totalToDo)} of ${state.totalToDo}"
             else -> "TeleVault backup"
         }
-        val text = state.currentFileName.ifBlank { state.message }
+        // The message carries the flood-wait countdown + resume
+        // time (1.0.14); showing only the file name hid it, so
+        // the notification said nothing while Telegram made the
+        // backup wait. File name stays, message follows it.
+        val text = when {
+            state.message.isBlank() -> state.currentFileName
+            state.currentFileName.isBlank() -> state.message
+            else -> "${state.currentFileName} — ${state.message}"
+        }
         val builder = NotificationCompat.Builder(context, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_backup)
             .setContentTitle(title)
             .setContentText(text)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(text))
             .setContentIntent(openAppIntent(context))
             .setOngoing(true)
             .setOnlyAlertOnce(true)
@@ -147,5 +158,117 @@ object BackupNotifications {
     fun clearProgress(context: Context) {
         context.getSystemService(NotificationManager::class.java)
             ?.cancel(PROGRESS_NOTIFICATION_ID)
+    }
+
+    // ---- Manual upload queue (1.0.14) ----
+
+    private fun manualActionIntent(
+        context: Context,
+        action: String,
+        requestCode: Int,
+        slotId: String,
+    ): PendingIntent {
+        val intent = Intent(context, BackupActionReceiver::class.java)
+            .setAction(action)
+            .putExtra(BackupActionReceiver.EXTRA_SLOT, slotId)
+            // Distinct data per slot+action so PendingIntents for
+            // two accounts never overwrite each other.
+            .setData(android.net.Uri.parse("televault://manual/$slotId/$action"))
+        return PendingIntent.getBroadcast(
+            context, requestCode, intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or
+                PendingIntent.FLAG_IMMUTABLE,
+        )
+    }
+
+    /**
+     * Ongoing manual-upload notification: queue count, current
+     * file, and the flood-wait countdown/resume time when Telegram
+     * rate-limits, with Pause/Resume + Cancel that work during
+     * the wait too.
+     */
+    fun manualUploadNotification(
+        context: Context,
+        slotId: String,
+        title: String,
+        text: String,
+        paused: Boolean,
+    ): Notification {
+        ensureChannel(context)
+        val builder = NotificationCompat.Builder(context, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_stat_backup)
+            .setContentTitle(title)
+            .setContentText(text)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(text))
+            .setContentIntent(openAppIntent(context))
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+        if (paused) {
+            builder.addAction(
+                android.R.drawable.ic_media_play,
+                "Resume",
+                manualActionIntent(
+                    context,
+                    BackupActionReceiver.ACTION_MANUAL_RESUME,
+                    42032,
+                    slotId,
+                ),
+            )
+        } else {
+            builder.addAction(
+                android.R.drawable.ic_media_pause,
+                "Pause",
+                manualActionIntent(
+                    context,
+                    BackupActionReceiver.ACTION_MANUAL_PAUSE,
+                    42031,
+                    slotId,
+                ),
+            )
+        }
+        builder.addAction(
+            android.R.drawable.ic_menu_close_clear_cancel,
+            "Cancel",
+            manualActionIntent(
+                context,
+                BackupActionReceiver.ACTION_MANUAL_CANCEL,
+                42033,
+                slotId,
+            ),
+        )
+        return builder.build()
+    }
+
+    fun showManualUpload(
+        context: Context,
+        slotId: String,
+        title: String,
+        text: String,
+        paused: Boolean,
+    ) {
+        ensureChannel(context)
+        context.getSystemService(NotificationManager::class.java)?.notify(
+            MANUAL_UPLOAD_NOTIFICATION_ID,
+            manualUploadNotification(context, slotId, title, text, paused),
+        )
+    }
+
+    fun clearManualUpload(context: Context) {
+        context.getSystemService(NotificationManager::class.java)
+            ?.cancel(MANUAL_UPLOAD_NOTIFICATION_ID)
+    }
+
+    fun showManualUploadDone(context: Context, summary: String) {
+        ensureChannel(context)
+        val notification = NotificationCompat.Builder(context, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_stat_backup)
+            .setContentTitle("TeleVault upload")
+            .setContentText(summary)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(summary))
+            .setContentIntent(openAppIntent(context))
+            .setAutoCancel(true)
+            .build()
+        context.getSystemService(NotificationManager::class.java)
+            ?.notify(MANUAL_UPLOAD_DONE_NOTIFICATION_ID, notification)
     }
 }

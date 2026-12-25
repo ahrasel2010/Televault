@@ -21,6 +21,15 @@ data class BackupProgressState(
     val message: String = "",
     /** e.g. "Part 2 of 3" for a split large file. */
     val partInfo: String = "",
+    /** True for a user-tapped "Back up now" run (charging bypassed). */
+    val manual: Boolean = false,
+    /**
+     * Epoch ms when a Telegram flood wait ends and this backup
+     * continues by itself (1.0.14), 0 when not rate-limited.
+     * Shown as a clock time on screen; a WorkManager wake-up at
+     * this time finishes the queue even if the app is killed.
+     */
+    val floodResumeAtMs: Long = 0,
 ) {
     val fraction: Float
         get() = if (totalToDo > 0) {

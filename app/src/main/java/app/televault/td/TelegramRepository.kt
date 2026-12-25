@@ -10,6 +10,8 @@ import app.televault.core.Diagnostics
 import app.televault.core.FileMeta
 import app.televault.core.GalleryLogic
 import app.televault.core.Hashing
+import app.televault.core.ManualUploadEntry
+import app.televault.core.ManualUploadQueueLogic
 import app.televault.core.OfflinePending
 import app.televault.core.OfflineSyncAction
 import app.televault.core.OfflineSyncLogic
@@ -36,8 +38,13 @@ import app.televault.data.FileEntity
 import app.televault.data.FilePartEntity
 import app.televault.data.FolderEntity
 import app.televault.data.IndexDb
+import app.televault.data.ManualUploadQueueStore
 import app.televault.data.OfflineSyncSettingsStore
 import app.televault.data.SecretStore
+import app.televault.backup.BackupNotifications
+import app.televault.backup.BackupProgress
+import app.televault.backup.BackupScheduler
+import app.televault.backup.ManualUploadScheduler
 import app.televault.media.GallerySaver
 import app.televault.media.Thumbnails
 import kotlinx.coroutines.CoroutineScope
@@ -74,6 +81,14 @@ data class MeInfo(
 
 data class TestChat(val chatId: Long, val title: String)
 
+/**
+ * A flood wait was interrupted by the user's Pause/Cancel (only
+ * thrown where the caller can honour it, e.g. Auto Backup folder
+ * creation). The queue item stays pending; nothing is lost.
+ */
+class FloodWaitInterruptedException :
+    Exception("Flood wait interrupted by pause/cancel")
+
 /** A Telegram contact the user can share a file with. */
 data class ShareTarget(val userId: Long, val displayName: String, val username: String)
 
@@ -94,6 +109,11 @@ data class TransferState(
     val retryableUpload: Boolean = false,
     /** Files still waiting in the upload queue behind this transfer. */
     val queueRemaining: Int = 0,
+    /**
+     * Epoch ms when a Telegram flood wait ends and this transfer
+     * continues by itself (1.0.14), 0 when not rate-limited.
+     */
+    val floodResumeAtMs: Long = 0,
 ) {
     /** Finished states the UI may auto-dismiss / close. */
     val isTerminal: Boolean
@@ -543,18 +563,25 @@ class TelegramRepository(
         currentOnDone = null
         done?.invoke(false)
     }
-    private data class QueuedUpload(
-        val file: File,
-        val meta: FileMeta,
-        val chatId: Long,
-        val slotId: String,
-        val accountId: String,
-    )
-    private val uploadQueue = ArrayDeque<QueuedUpload>()
+    /**
+     * Manual upload queue (1.0.14): persisted in
+     * ManualUploadQueueStore and processed by ManualUploadWorker,
+     * so closing/killing the app during a flood wait loses
+     * nothing. This set only tracks which slots a worker in THIS
+     * process is processing right now.
+     */
+    private val manualQueueProcessingSlots = mutableSetOf<String>()
+    private val manualQueueLock = Any()
+
+    fun isManualQueueProcessing(slotId: String): Boolean =
+        synchronized(manualQueueLock) { slotId in manualQueueProcessingSlots }
+
+    /** True while the single transfer slot holds a manual upload. */
+    fun isManualTransferActive(): Boolean =
+        currentTransferOwner == TransferOwner.Manual && isTransferBusy()
+
     /** Guards check-and-set of the single transfer slot. */
     private val transferLock = Any()
-    private val uploadQueueLock = Any()
-    private var queueProcessing = false
     val dao get() = db.dao()
 
     val isStarted: Boolean get() = client != null
@@ -655,9 +682,10 @@ class TelegramRepository(
                     // never the Phase0 test channel.
                     val targetChatId = uploadChatId
                     val meta = uploadMeta
-                    if (flood != null && targetChatId != 0L && meta != null &&
-                        floodAttempts < TransferLogic.MAX_FLOOD_RETRIES
-                    ) {
+                    if (flood != null && targetChatId != 0L && meta != null) {
+                        // No retry cap (1.0.14): wait it out, however
+                        // many times Telegram asks, until it sends
+                        // or the user pauses/cancels.
                         scheduleFloodRetry(flood, uploadGeneration) {
                             sendUploadedMessage(
                                 targetChatId, uploadFileId, meta, uploadGeneration,
@@ -827,15 +855,21 @@ class TelegramRepository(
         cancelAutoRefresh()
         cancelChannelOpProcessing()
         uploadGeneration++
-        synchronized(uploadQueueLock) {
-            uploadQueue.clear()
-            queueProcessing = false
-        }
+        // The persisted manual queue is NOT cleared (1.0.14): it
+        // resumes after the next login / worker wake-up.
         if (isTransferBusy()) {
+            val queued = ManualUploadQueueStore
+                .load(context, _activeSlot.value).size
             _transfer.value = TransferState(
                 phase = TransferPhase.Failed,
-                message = "Connection closed. Log in again and retry.",
+                message = if (queued > 0) {
+                    "Connection closed. $queued queued file(s) are " +
+                        "kept and will upload after you log in again."
+                } else {
+                    "Connection closed. Log in again and retry."
+                },
                 retryableUpload = true,
+                queueRemaining = queued,
             )
             failAwaited()
         }
@@ -1033,9 +1067,13 @@ class TelegramRepository(
             cancelAutoRefresh()
             cancelChannelOpProcessing()
             uploadGeneration++
-            synchronized(uploadQueueLock) {
-                uploadQueue.clear()
-                queueProcessing = false
+            // Only this slot's manual queue goes; other accounts
+            // keep theirs (1.0.14 persisted queue).
+            runCatching {
+                ManualUploadQueueStore.clearSlot(context, slotId)
+                    .forEach { File(it.filePath).delete() }
+                ManualUploadScheduler.cancelWake(context, slotId)
+                BackupNotifications.clearManualUpload(context)
             }
             // Only this slot's persisted channel ops go; other
             // accounts keep theirs.
@@ -1213,10 +1251,7 @@ class TelegramRepository(
         cancelAutoRefresh()
         cancelChannelOpProcessing()
         uploadGeneration++
-        synchronized(uploadQueueLock) {
-            uploadQueue.clear()
-            queueProcessing = false
-        }
+        // Persisted manual queue survives a client close (1.0.14).
         val c = client ?: return
         runCatching { c.send(TdApi.Close()) }
         withTimeoutOrNull(5_000) { _authState.first { it == AuthState.Closed } }
@@ -1380,7 +1415,9 @@ class TelegramRepository(
             earlySentOldId = 0
             uploadGeneration++
             sendTriggered = false
-            floodAttempts = 0
+            // floodAttempts is NOT reset per file (1.0.14): the
+            // backoff margin keeps growing across a queue while
+            // Telegram keeps limiting, and resets on a success.
             lastProgressBytes = -1
             lastProgressAtMs = System.currentTimeMillis()
             lastProgressUiAtMs = 0L
@@ -1391,7 +1428,8 @@ class TelegramRepository(
                 phase = TransferPhase.Uploading,
                 fileName = meta.name,
                 totalBytes = meta.sizeBytes,
-                message = "Uploading… keep the app open. You can pause and resume to test.",
+                message = "Uploading…",
+                queueRemaining = queueRemainingBehindCurrent(),
             )
             uploadGeneration
         }
@@ -1512,7 +1550,6 @@ class TelegramRepository(
                 currentAwaited = true
                 uploadGeneration++
                 sendTriggered = true
-                floodAttempts = 0
                 currentOnDone = { success ->
                     if (cont.isActive) {
                         cont.resume(
@@ -1527,6 +1564,7 @@ class TelegramRepository(
                     totalBytes = meta.sizeBytes,
                     doneBytes = meta.sizeBytes,
                     message = "Already on Telegram; adding to this folder…",
+                    queueRemaining = queueRemainingBehindCurrent(),
                 )
                 uploadGeneration
             }
@@ -1581,9 +1619,21 @@ class TelegramRepository(
             "split upload '${meta.name}': ${plan.size} part(s), " +
                 "${alreadyDoneParts.size} already done",
         )
+        var sentParts = 0
         for (part in plan) {
             if (part.index in alreadyDoneParts) continue
             if (shouldStop()) return UploadOutcome.Cancelled
+            if (sentParts > 0) {
+                // Pacing between part sends (1.0.14): sequential
+                // parts are still sequential messages to Telegram.
+                var pacingLeft = TransferLogic.UPLOAD_PACING_MS
+                while (pacingLeft > 0) {
+                    if (shouldStop()) return UploadOutcome.Cancelled
+                    val tick = minOf(250L, pacingLeft)
+                    delay(tick)
+                    pacingLeft -= tick
+                }
+            }
             onPartStarted(part, plan.size)
             val (partFile, partSha) = createPartFile(part)
                 ?: return UploadOutcome.Failed
@@ -1620,6 +1670,7 @@ class TelegramRepository(
                 owner = owner,
             )) {
                 UploadOutcome.Success -> {
+                    sentParts++
                     val messageId = _lastUpload.value
                         ?.takeIf { it.meta.sha256 == partSha }?.messageId ?: 0
                     onPartDone(part, messageId, partSha)
@@ -1803,7 +1854,7 @@ class TelegramRepository(
             }
             val e2 = tdError
             val flood = e2.floodWaitSeconds
-            if (flood != null && floodAttempts < TransferLogic.MAX_FLOOD_RETRIES) {
+            if (flood != null) {
                 scheduleFloodRetry(flood, generation) { preliminaryUpload(chatId, generation) }
             } else {
                 _transfer.update {
@@ -1926,10 +1977,130 @@ class TelegramRepository(
         }
     }
 
+    /** Files queued behind the current manual file (processor-maintained). */
+    @Volatile private var manualQueueRemainingBehind: Int = 0
+
+    /** Queue depth behind the current transfer, for honest status lines. */
+    private fun queueRemainingBehindCurrent(): Int =
+        when (currentTransferOwner) {
+            TransferOwner.Backup -> {
+                val progress = BackupProgress.state.value
+                (progress.totalToDo - progress.finishedThisRun - 1)
+                    .coerceAtLeast(0)
+            }
+            TransferOwner.Manual ->
+                if (isManualQueueProcessing(_activeSlot.value)) {
+                    manualQueueRemainingBehind.coerceAtLeast(0)
+                } else {
+                    ManualUploadQueueStore
+                        .load(context, _activeSlot.value).size
+                }
+        }
+
+    /** Clock time a flood wait ends, e.g. "3:45 PM" / "Fri 3:45 PM". */
+    private fun floodClock(resumeAtMs: Long): String {
+        val pattern = if (resumeAtMs - System.currentTimeMillis() >
+            12 * 60 * 60_000L
+        ) {
+            "EEE h:mm a"
+        } else {
+            "h:mm a"
+        }
+        return java.text.SimpleDateFormat(pattern, java.util.Locale.US)
+            .format(java.util.Date(resumeAtMs))
+    }
+
     /**
-     * Shows a visible countdown and retries [action] after Telegram's flood
-     * wait plus backoff. Bounded by TransferLogic.MAX_FLOOD_RETRIES at the
-     * call sites; after that the caller surfaces a Failed state with Retry.
+     * True when closing the app during a flood wait is safe: Auto
+     * Backup's queue is in Room and the manual queue is persisted,
+     * and both get a WorkManager wake-up at the resume time. A
+     * one-off upload (e.g. a Vault blob) has no persisted queue,
+     * so its status honestly says to keep the app open.
+     */
+    private fun floodCanCloseApp(): Boolean =
+        when (currentTransferOwner) {
+            TransferOwner.Backup -> true
+            TransferOwner.Manual -> ManualUploadQueueStore
+                .load(context, _activeSlot.value).isNotEmpty()
+        }
+
+    /**
+     * Schedules the WorkManager wake-up that finishes this job if
+     * the app is closed/killed during the flood wait, under the
+     * job's own conditions (backup network/charging; manual =
+     * connected network). Cancelled when the job completes
+     * in-process, so it never fires a second unscheduled pass.
+     */
+    private fun scheduleFloodWake(resumeAtMs: Long) {
+        val delayMs = TransferLogic.floodWakeDelayMs(
+            resumeAtMs, System.currentTimeMillis(),
+        )
+        runCatching {
+            when (currentTransferOwner) {
+                TransferOwner.Backup -> {
+                    val progress = BackupProgress.state.value
+                    val slotId = progress.slotId.ifBlank { _activeSlot.value }
+                    BackupProgress.update {
+                        it.copy(floodResumeAtMs = resumeAtMs)
+                    }
+                    BackupScheduler.scheduleFloodWake(
+                        context, slotId, delayMs, progress.manual,
+                    )
+                }
+                TransferOwner.Manual -> {
+                    val slotId = _activeSlot.value
+                    ManualUploadQueueStore.setFloodResumeAtMs(
+                        context, slotId, resumeAtMs,
+                    )
+                    if (ManualUploadQueueStore
+                            .load(context, slotId).isNotEmpty()
+                    ) {
+                        ManualUploadScheduler.scheduleWake(
+                            context, slotId, delayMs,
+                        )
+                    }
+                }
+            }
+        }.onFailure {
+            Diagnostics.log("upload", "flood wake schedule failed: ${it.message}")
+        }
+    }
+
+    /** Flood resolved/completed in-process: drop the wake-up. */
+    private fun clearFloodWake() {
+        runCatching {
+            when (currentTransferOwner) {
+                TransferOwner.Backup -> {
+                    val slotId = BackupProgress.state.value.slotId
+                        .ifBlank { _activeSlot.value }
+                    BackupProgress.update { it.copy(floodResumeAtMs = 0) }
+                    BackupScheduler.cancelFloodWake(context, slotId)
+                }
+                TransferOwner.Manual -> {
+                    val slotId = _activeSlot.value
+                    ManualUploadQueueStore.setFloodResumeAtMs(
+                        context, slotId, 0L,
+                    )
+                    if (ManualUploadQueueStore
+                            .load(context, slotId).isEmpty()
+                    ) {
+                        ManualUploadScheduler.cancelWake(context, slotId)
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * Waits out a Telegram flood limit and retries [action] by
+     * itself (1.0.14): full Telegram wait plus growing backoff,
+     * NO retry cap, a visible countdown with the resume clock
+     * time on screen/notification, the queue behind it untouched,
+     * and a WorkManager wake-up so closing/killing the app during
+     * the wait still finishes the job. Pause/Cancel interrupt the
+     * wait immediately (generation bump + retryJob cancel); the
+     * wake-up then finds the paused/cancelled state and does
+     * nothing. The user never has to tap Retry for a flood wait.
      */
     private fun scheduleFloodRetry(
         floodWaitSeconds: Int,
@@ -1938,42 +2109,69 @@ class TelegramRepository(
     ) {
         floodAttempts++
         val attempt = floodAttempts
-        val waitSeconds = TransferLogic.retryDelaySeconds(floodWaitSeconds, attempt)
+        val waitSeconds = TransferLogic.retryDelaySeconds(
+            floodWaitSeconds, attempt,
+        )
+        val resumeAtMs = TransferLogic.floodResumeAtMs(
+            System.currentTimeMillis(), waitSeconds,
+        )
+        val queueRemaining = queueRemainingBehindCurrent()
+        val canCloseApp = floodCanCloseApp()
         Diagnostics.log(
             "upload",
-            "flood wait ${floodWaitSeconds}s; retry $attempt/${TransferLogic.MAX_FLOOD_RETRIES} " +
-                "in ${waitSeconds}s",
+            "flood wait ${floodWaitSeconds}s; attempt $attempt " +
+                "(no cap) resumes in ${waitSeconds}s at " +
+                "${floodClock(resumeAtMs)}, queueRemaining=" +
+                "$queueRemaining, owner=$currentTransferOwner",
         )
+        scheduleFloodWake(resumeAtMs)
         watchdogJob?.cancel()
         retryJob?.cancel()
         retryJob = scope.launch {
-            for (remaining in waitSeconds downTo 1) {
+            while (true) {
                 if (generation != uploadGeneration) return@launch
+                val remaining = TransferLogic.floodRemainingSeconds(
+                    resumeAtMs, System.currentTimeMillis(),
+                )
+                if (remaining <= 0) break
                 _transfer.update {
                     it.copy(
                         phase = TransferPhase.RateLimited,
                         speedBps = 0,
-                        message = "Telegram rate limit — retrying in ${remaining}s " +
-                            "(attempt $attempt/${TransferLogic.MAX_FLOOD_RETRIES}). " +
-                            "Keep the app open.",
+                        queueRemaining = queueRemainingBehindCurrent(),
+                        floodResumeAtMs = resumeAtMs,
+                        message = TransferLogic.floodUploadMessage(
+                            remainingSeconds = remaining,
+                            resumeClock = floodClock(resumeAtMs),
+                            queueRemaining = queueRemainingBehindCurrent(),
+                            canCloseApp = canCloseApp,
+                        ),
                     )
                 }
                 delay(1_000)
             }
             if (generation != uploadGeneration) return@launch
             _transfer.update {
-                it.copy(phase = TransferPhase.Uploading, message = "Retrying…")
+                it.copy(
+                    phase = TransferPhase.Uploading,
+                    floodResumeAtMs = 0,
+                    message = "Continuing automatically…",
+                )
             }
             action()
         }
     }
 
     fun pauseUpload() {
-        // Only an in-flight upload can pause; pausing between files (or a
-        // finished transfer) would corrupt the visible state. A
-        // fileId of 0 (PreliminaryUploadFile not back yet) still
-        // pauses: the generation bump stops the pending upload from
+        // Only an in-flight upload can pause. Preparing (pacing /
+        // queued between files) pauses through the job's own flag
+        // (pauseManualUploads / BackupProgress.pauseRequested), so
+        // Resume never re-uploads the previous file. A fileId of 0
+        // (PreliminaryUploadFile not back yet) still pauses: the
+        // generation bump stops the pending upload from
         // proceeding, instead of the pause being silently ignored.
+        // RateLimited pauses too (1.0.14): the countdown stops and
+        // the persisted queue + Pause choice survive a kill.
         if (_transfer.value.phase != TransferPhase.Uploading &&
             _transfer.value.phase != TransferPhase.RateLimited
         ) return
@@ -1986,7 +2184,9 @@ class TelegramRepository(
             it.copy(
                 phase = TransferPhase.Paused,
                 speedBps = 0,
-                message = "Paused at ${it.doneBytes} bytes. Resume re-checks server progress.",
+                floodResumeAtMs = 0,
+                message = "Paused. Resume continues from where it stopped; " +
+                    "queued files stay queued.",
             )
         }
         if (fileId != 0) {
@@ -1997,6 +2197,118 @@ class TelegramRepository(
                 Diagnostics.log("upload", "paused fileId=$fileId")
             }
         }
+    }
+
+    /**
+     * Pauses the persisted manual queue for [slotId] (transfer
+     * card / notification). Works during a flood wait and during
+     * pacing between files; the choice is persisted, so a kill
+     * or flood wake-up never resumes a queue the user paused.
+     */
+    fun pauseManualUploads(slotId: String = _activeSlot.value) {
+        val queue = ManualUploadQueueStore.load(context, slotId)
+        // Only a real queue gets the persisted Pause choice: a
+        // one-off transfer (Vault blob) must not leave the next
+        // manual queue paused before it starts.
+        if (queue.isNotEmpty()) {
+            ManualUploadQueueStore.setPaused(context, slotId, true)
+        }
+        if (slotId == _activeSlot.value &&
+            currentTransferOwner == TransferOwner.Manual &&
+            (_transfer.value.phase == TransferPhase.Uploading ||
+                _transfer.value.phase == TransferPhase.RateLimited)
+        ) {
+            pauseUpload()
+        } else if (slotId == _activeSlot.value && queue.isNotEmpty() &&
+            !isBackupTransferActive()
+        ) {
+            _transfer.update {
+                it.copy(
+                    phase = TransferPhase.Paused,
+                    speedBps = 0,
+                    floodResumeAtMs = 0,
+                    fileName = queue.first().meta.name,
+                    totalBytes = queue.first().meta.sizeBytes,
+                    queueRemaining = (queue.size - 1).coerceAtLeast(0),
+                    message = "Paused — ${queue.size} file(s) queued. " +
+                        "Tap Resume to continue.",
+                )
+            }
+        }
+        if (queue.isNotEmpty()) {
+            BackupNotifications.showManualUpload(
+                context, slotId,
+                "TeleVault upload paused",
+                "${queue.size} file(s) queued. Tap Resume to continue.",
+                paused = true,
+            )
+        }
+        Diagnostics.log("upload", "manual queue paused for $slotId")
+    }
+
+    /** Resumes a paused manual queue (card / notification). */
+    fun resumeManualUploads(slotId: String = _activeSlot.value) {
+        ManualUploadQueueStore.setPaused(context, slotId, false)
+        if (slotId == _activeSlot.value &&
+            currentTransferOwner == TransferOwner.Manual &&
+            _transfer.value.phase == TransferPhase.Paused &&
+            (currentAwaited ||
+                ManualUploadQueueStore.load(context, slotId).isEmpty())
+        ) {
+            // Worker is suspended in uploadAndAwait: resume the
+            // current file; the queue continues behind it. If a
+            // flood limit is still in force Telegram will say so
+            // again and the countdown restarts — no hammering.
+            resumeUpload()
+        } else {
+            ManualUploadScheduler.enqueueRun(
+                context, slotId,
+                forceFresh = !isManualQueueProcessing(slotId),
+            )
+        }
+        Diagnostics.log("upload", "manual queue resumed for $slotId")
+    }
+
+    /**
+     * Cancels the whole persisted manual queue for [slotId]:
+     * current file, every queued file, and the flood wake-up.
+     * Queued copies are deleted so cancelled GBs do not linger.
+     */
+    fun cancelManualUploads(slotId: String = _activeSlot.value) {
+        val entries = ManualUploadQueueStore.clearSlot(context, slotId)
+        entries.forEach { runCatching { File(it.filePath).delete() } }
+        ManualUploadScheduler.cancelWake(context, slotId)
+        BackupNotifications.clearManualUpload(context)
+        if (slotId == _activeSlot.value &&
+            currentTransferOwner == TransferOwner.Manual &&
+            isTransferBusy()
+        ) {
+            cancelUpload()
+            _transfer.update {
+                it.copy(
+                    queueRemaining = 0,
+                    floodResumeAtMs = 0,
+                    message = if (entries.size > 1) {
+                        "Upload cancelled. ${entries.size} queued " +
+                            "file(s) were not uploaded."
+                    } else {
+                        "Upload cancelled."
+                    },
+                )
+            }
+        } else if (slotId == _activeSlot.value && entries.isNotEmpty() &&
+            !isBackupTransferActive()
+        ) {
+            _transfer.value = TransferState(
+                phase = TransferPhase.Cancelled,
+                message = "Upload cancelled. ${entries.size} queued " +
+                    "file(s) were not uploaded.",
+            )
+        }
+        Diagnostics.log(
+            "upload",
+            "manual queue cancelled for $slotId (${entries.size} file(s))",
+        )
     }
 
     fun resumeUpload() {
@@ -2027,6 +2339,7 @@ class TelegramRepository(
                     phase = TransferPhase.Sending,
                     message = "Resuming…",
                     retryableUpload = false,
+                    floodResumeAtMs = 0,
                 )
             }
             scope.launch {
@@ -2035,26 +2348,38 @@ class TelegramRepository(
             return
         }
         _transfer.update {
-            it.copy(phase = TransferPhase.Uploading, message = "Resuming…", retryableUpload = false)
+            it.copy(
+                phase = TransferPhase.Uploading,
+                message = "Resuming…",
+                retryableUpload = false,
+                floodResumeAtMs = 0,
+            )
         }
         scope.launch { preliminaryUpload(chatId, generation) }
     }
 
+    /**
+     * Cancels the current transfer only. The persisted manual
+     * queue is cancelled through cancelManualUploads, Auto Backup
+     * through its own flags — cancelling one job must never drop
+     * the other's queue (1.0.14).
+     */
     fun cancelUpload() {
         val fileId = uploadFileId
         uploadGeneration++
         watchdogJob?.cancel()
         retryJob?.cancel()
         sendingMessageId = 0
-        synchronized(uploadQueueLock) {
-            uploadQueue.clear()
-            queueProcessing = false
-        }
         val done = currentOnDone
         currentOnDone = null
         currentAwaited = false
         _transfer.update {
-            it.copy(phase = TransferPhase.Cancelled, speedBps = 0, message = "Upload cancelled.")
+            it.copy(
+                phase = TransferPhase.Cancelled,
+                speedBps = 0,
+                floodResumeAtMs = 0,
+                message = "Upload cancelled.",
+            )
         }
         done?.invoke(false)
         scope.launch {
@@ -2145,7 +2470,7 @@ class TelegramRepository(
             if (e is kotlinx.coroutines.CancellationException) throw e
             Diagnostics.log("upload", "send failed: ${e.message}")
             val flood = (e as? TdException)?.floodWaitSeconds
-            if (flood != null && floodAttempts < TransferLogic.MAX_FLOOD_RETRIES) {
+            if (flood != null) {
                 scheduleFloodRetry(flood, generation) {
                     sendUploadedMessage(chatId, fileId, meta, generation)
                 }
@@ -2415,13 +2740,20 @@ class TelegramRepository(
                         .any { it.messageId == message.id }
                 }.getOrDefault(false)
             }
-            val remaining = synchronized(uploadQueueLock) { uploadQueue.size }
+            val remaining = queueRemainingBehindCurrent()
+            if (indexed) {
+                // A success ends the flood streak: backoff resets
+                // and the kill-insurance wake-up is dropped.
+                floodAttempts = 0
+                clearFloodWake()
+            }
             _transfer.update {
                 it.copy(
                     phase = if (indexed) TransferPhase.Sent else TransferPhase.Failed,
                     doneBytes = it.totalBytes,
                     speedBps = 0,
                     queueRemaining = remaining,
+                    floodResumeAtMs = 0,
                     retryableUpload = !indexed,
                     message = when {
                         !indexed ->
@@ -2483,152 +2815,470 @@ class TelegramRepository(
         }
     }
 
-    /** Queues files for sequential upload into one folder. */
+    /**
+     * Queues files for sequential upload into one folder (1.0.14
+     * persisted queue). Copies move out of cacheDir into
+     * filesDir/manual-uploads so a cache clear cannot strand the
+     * queue, entries persist per account, and a WorkManager
+     * worker processes them one at a time with pacing between
+     * files. Closing/killing the app — including during a
+     * Telegram flood wait — loses nothing: the worker (or the
+     * flood wake-up) finishes the queue by itself.
+     */
     fun enqueueUploads(files: List<Pair<File, FileMeta>>, chatId: Long) {
-        // Locked with processNextInQueue: enqueueing from the UI while
-        // the queue drains on another thread must never strand files
-        // in a queue nobody is processing. Stamped with the current
-        // account: queued files must never upload into another
-        // account after a switch.
+        if (files.isEmpty()) return
         val slotId = _activeSlot.value
         val accountId = accountStamp()
-        val shouldStart = synchronized(uploadQueueLock) {
-            files.forEach { (file, meta) ->
-                uploadQueue.addLast(
-                    QueuedUpload(file, meta, chatId, slotId, accountId),
-                )
+        val dir = File(context.filesDir, "manual-uploads")
+            .apply { mkdirs() }
+        val now = System.currentTimeMillis()
+        val entries = files.map { (file, meta) ->
+            val id = java.util.UUID.randomUUID().toString()
+            val safeName = meta.name
+                .replace(Regex("[^A-Za-z0-9._-]"), "_")
+                .take(120).ifBlank { "file" }
+            val dest = File(dir, "$id-$safeName")
+            val stored = when {
+                file.absolutePath == dest.absolutePath -> file
+                runCatching { file.renameTo(dest) }.getOrDefault(false) &&
+                    dest.exists() -> dest
+                else -> file // rename failed: persist the cache path
             }
-            Diagnostics.log(
-                "upload",
-                "queued ${files.size} file(s), queue=${uploadQueue.size}",
+            ManualUploadEntry(
+                id = id,
+                filePath = stored.absolutePath,
+                meta = meta,
+                chatId = chatId,
+                slotId = slotId,
+                accountId = accountId,
+                enqueuedAtMs = now,
             )
-            if (queueProcessing) {
-                false
-            } else {
-                queueProcessing = true
-                true
-            }
         }
-        if (shouldStart) processNextInQueue()
+        ManualUploadQueueStore.append(context, entries)
+        val total = ManualUploadQueueStore.load(context, slotId).size
+        Diagnostics.log(
+            "upload",
+            "queued ${entries.size} file(s) for $slotId, queue=$total",
+        )
+        if (!isTransferBusy() && !isBackupTransferActive()) {
+            val paused = ManualUploadQueueStore.isPaused(context, slotId)
+            _transfer.value = TransferState(
+                phase = if (paused) {
+                    TransferPhase.Paused
+                } else {
+                    TransferPhase.Preparing
+                },
+                fileName = entries.first().meta.name,
+                totalBytes = entries.first().meta.sizeBytes,
+                queueRemaining = (total - 1).coerceAtLeast(0),
+                message = if (paused) {
+                    "Paused — $total file(s) queued. Tap Resume to continue."
+                } else {
+                    "Queued $total file(s) — uploading one by one. " +
+                        "You can close the app; the queue finishes by itself."
+                },
+            )
+        }
+        ManualUploadScheduler.enqueueRun(
+            context, slotId,
+            forceFresh = !isManualQueueProcessing(slotId),
+        )
     }
 
-    private fun processNextInQueue() {
-        val next = synchronized(uploadQueueLock) {
-            val first = uploadQueue.removeFirstOrNull()
-            if (first == null) queueProcessing = false
-            first
-        } ?: return
-        val (file, meta, chatId) = Triple(next.file, next.meta, next.chatId)
-        scope.launch {
-            // Broad guard: ANY failure (DAO, thumbnail, scan, split
-            // planning) must reset queueProcessing and surface,
-            // never strand the queue with processing stuck true.
-            val outcome = try {
-                if (next.slotId != _activeSlot.value ||
-                    next.accountId != accountStamp()
-                ) {
-                    Diagnostics.log(
-                        "upload",
-                        "queued upload dropped: account switched",
-                    )
-                    UploadOutcome.Cancelled
-                } else if (SplitLogic.needsSplit(meta.sizeBytes, splitThresholdBytes)) {
-                    // Resume an interrupted manual split: parts already in the
-                    // channel (found by rescan) are not uploaded again.
-                    runCatching {
-                        scanFolder(
-                            chatId, GalleryLogic.FolderScanMode.FULL,
-                        )
-                    }
-                    val alreadyDone = dao.fileParts(
-                        next.accountId, chatId, meta.sha256,
-                    ).filter {
-                        it.totalParts ==
-                            SplitLogic.plan(meta.sizeBytes, splitThresholdBytes).size
-                    }.map { it.partIndex }.toSet()
-                    // Thumbnail/duration come from the whole original: part
-                    // files are byte ranges and cannot be decoded as video.
-                    val thumb = withTimeoutOrNull(20_000) {
-                        withContext(Dispatchers.IO) {
-                            Thumbnails.generate(
-                                context, file, meta.sha256, meta.mimeType, meta.name,
+    enum class ManualQueueOutcome {
+        Done, Paused, Cancelled, Busy, WaitingAccount,
+    }
+
+    data class ManualQueueResult(
+        val outcome: ManualQueueOutcome,
+        val uploaded: Int = 0,
+        val duplicates: Int = 0,
+        val failed: Int = 0,
+        val remaining: Int = 0,
+        val summary: String = "",
+    )
+
+    /**
+     * Processes the persisted manual queue for [slotId], one file
+     * at a time (ManualUploadWorker calls this). Flood waits are
+     * waited out inside the upload itself with no cap; pacing
+     * separates files; Pause/Cancel work during waits and pacing;
+     * a failure keeps the entry and the rest of the queue intact
+     * for the worker's retry instead of dropping files. Started
+     * entries are dedup-checked against a fresh scan on resume,
+     * so a kill just after a send never duplicates the file.
+     */
+    suspend fun processManualUploadQueue(
+        slotId: String,
+    ): ManualQueueResult {
+        synchronized(manualQueueLock) {
+            if (slotId in manualQueueProcessingSlots) {
+                return ManualQueueResult(
+                    ManualQueueOutcome.Busy,
+                    remaining = ManualUploadQueueStore
+                        .load(context, slotId).size,
+                )
+            }
+            manualQueueProcessingSlots += slotId
+        }
+        var uploaded = 0
+        var duplicates = 0
+        var failed = 0
+        var lastFailure = ""
+        try {
+            while (true) {
+                val queue = ManualUploadQueueStore.load(context, slotId)
+                if (queue.isEmpty()) break
+                val entry = queue.first()
+                manualQueueRemainingBehind =
+                    (queue.size - 1).coerceAtLeast(0)
+                if (ManualUploadQueueStore.isPaused(context, slotId)) {
+                    if (!isBackupTransferActive()) {
+                        _transfer.update {
+                            it.copy(
+                                phase = TransferPhase.Paused,
+                                speedBps = 0,
+                                floodResumeAtMs = 0,
+                                fileName = entry.meta.name,
+                                totalBytes = entry.meta.sizeBytes,
+                                queueRemaining = manualQueueRemainingBehind,
+                                message = "Paused — ${queue.size} file(s) " +
+                                    "queued. Tap Resume to continue.",
                             )
                         }
                     }
-                    val duration = if (meta.mimeType.startsWith("video/")) {
-                        withTimeoutOrNull(10_000) {
-                            withContext(Dispatchers.IO) {
-                                Thumbnails.durationSeconds(file)
-                            }
-                        } ?: 0
-                    } else {
-                        0
+                    return ManualQueueResult(
+                        ManualQueueOutcome.Paused, uploaded, duplicates,
+                        failed, queue.size,
+                        "Upload paused. ${queue.size} file(s) queued.",
+                    )
+                }
+                if (!ManualUploadQueueLogic.belongsToActiveAccount(
+                        entry, _activeSlot.value, accountStamp(),
+                    )
+                ) {
+                    Diagnostics.log(
+                        "upload",
+                        "manual queue for $slotId waiting: active " +
+                            "account is ${_activeSlot.value}",
+                    )
+                    return ManualQueueResult(
+                        ManualQueueOutcome.WaitingAccount, uploaded,
+                        duplicates, failed, queue.size,
+                        "Upload waiting for its account.",
+                    )
+                }
+                val file = File(entry.filePath)
+                if (!file.exists() || file.length() <= 0L) {
+                    // The copy is gone (cache cleared before 1.0.14
+                    // moved copies, storage cleaned): drop only
+                    // this entry, honestly, keep the rest.
+                    ManualUploadQueueStore.remove(context, entry.id)
+                    failed++
+                    lastFailure = "'${entry.meta.name}' is no longer " +
+                        "on the phone; pick it again to upload it."
+                    Diagnostics.log(
+                        "upload",
+                        "manual queue entry missing on disk: " +
+                            entry.meta.name,
+                    )
+                    continue
+                }
+                if (entry.started) {
+                    // Attempted before a kill/restart: it may have
+                    // landed on Telegram already. Fresh scan +
+                    // hash check before any re-upload = no duplicate.
+                    runCatching {
+                        scanFolder(
+                            entry.chatId,
+                            GalleryLogic.FolderScanMode.FULL,
+                        )
                     }
-                    uploadSplitParts(
-                        meta = meta.copy(
-                            durationSeconds = duration.takeIf { it > 0 }
-                                ?: meta.durationSeconds,
-                        ),
-                        chatId = chatId,
-                        alreadyDoneParts = alreadyDone,
-                        createPartFile = { part ->
-                            withContext(Dispatchers.IO) {
-                                val dir = File(context.cacheDir, "uploads")
-                                    .apply { mkdirs() }
-                                createPartFileFrom(
-                                    file, part,
-                                    File(dir, "${meta.sha256.take(12)}-part${part.index}"),
+                    val alreadyThere = runCatching {
+                        dao.filesInFolder(accountStamp(), entry.chatId)
+                            .any { it.sha256 == entry.meta.sha256 }
+                    }.getOrDefault(false)
+                    if (alreadyThere) {
+                        ManualUploadQueueStore.remove(context, entry.id)
+                        duplicates++
+                        Diagnostics.log(
+                            "upload",
+                            "manual queue resume: '${entry.meta.name}' " +
+                                "already on Telegram, not duplicated",
+                        )
+                        continue
+                    }
+                }
+                if (!entry.started) {
+                    ManualUploadQueueStore.update(
+                        context, entry.copy(started = true),
+                    )
+                }
+                val outcome = try {
+                    if (SplitLogic.needsSplit(
+                            entry.meta.sizeBytes, splitThresholdBytes,
+                        )
+                    ) {
+                        uploadManualSplitEntry(entry, file)
+                    } else {
+                        uploadAndAwait(
+                            file, entry.meta, entry.chatId,
+                            owner = TransferOwner.Manual,
+                        )
+                    }
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Diagnostics.log(
+                        "upload",
+                        "manual queue item '${entry.meta.name}' " +
+                            "failed: ${e.message}",
+                    )
+                    lastFailure = "Upload failed: ${e.message}"
+                    UploadOutcome.Failed
+                }
+                // Cancelled while uploading: the queue was cleared
+                // under us; do not count it as a failure or retry.
+                val stillQueued = ManualUploadQueueStore
+                    .load(context, slotId).any { it.id == entry.id }
+                if (!stillQueued) {
+                    return ManualQueueResult(
+                        ManualQueueOutcome.Cancelled, uploaded,
+                        duplicates, failed,
+                        ManualUploadQueueStore.load(context, slotId).size,
+                        "Upload cancelled.",
+                    )
+                }
+                when (outcome) {
+                    UploadOutcome.Success -> {
+                        ManualUploadQueueStore.remove(context, entry.id)
+                        uploaded++
+                    }
+                    UploadOutcome.Busy -> {
+                        return ManualQueueResult(
+                            ManualQueueOutcome.Busy, uploaded,
+                            duplicates, failed,
+                            ManualUploadQueueStore
+                                .load(context, slotId).size,
+                            "Another upload is running; the queue " +
+                                "continues after it.",
+                        )
+                    }
+                    UploadOutcome.Cancelled -> {
+                        if (ManualUploadQueueStore
+                                .isPaused(context, slotId)
+                        ) {
+                            return ManualQueueResult(
+                                ManualQueueOutcome.Paused, uploaded,
+                                duplicates, failed,
+                                ManualUploadQueueStore
+                                    .load(context, slotId).size,
+                                "Upload paused.",
+                            )
+                        }
+                        return ManualQueueResult(
+                            ManualQueueOutcome.Cancelled, uploaded,
+                            duplicates, failed,
+                            ManualUploadQueueStore
+                                .load(context, slotId).size,
+                            "Upload cancelled.",
+                        )
+                    }
+                    UploadOutcome.Failed -> {
+                        // Keep the entry AND the rest of the queue:
+                        // the worker retries with backoff, and a
+                        // flood wait never reaches here at all.
+                        // Dropping queued files on one failure was
+                        // the old behaviour the user rejected.
+                        if (lastFailure.isBlank()) {
+                            lastFailure = _transfer.value.message
+                        }
+                        val remaining = ManualUploadQueueStore
+                            .load(context, slotId).size
+                        if (!isBackupTransferActive()) {
+                            _transfer.update {
+                                it.copy(
+                                    phase = TransferPhase.Preparing,
+                                    speedBps = 0,
+                                    floodResumeAtMs = 0,
+                                    queueRemaining =
+                                        (remaining - 1).coerceAtLeast(0),
+                                    message = "$lastFailure " +
+                                        "Will retry automatically; " +
+                                        "$remaining file(s) stay queued. " +
+                                        "Pause/Cancel still work.",
                                 )
                             }
-                        },
-                        onPartDone = { _, _, _ -> },
-                        thumbnailFile = thumb?.file,
-                    )
-                } else {
-                    uploadAndAwait(file, meta, chatId)
-                }
-            } catch (e: kotlinx.coroutines.CancellationException) {
-                synchronized(uploadQueueLock) {
-                    uploadQueue.clear()
-                    queueProcessing = false
-                }
-                throw e
-            } catch (e: Exception) {
-                Diagnostics.log("upload", "queue item failed: ${e.message}")
-                _transfer.update {
-                    it.copy(
-                        phase = TransferPhase.Failed,
-                        speedBps = 0,
-                        message = "Upload failed: ${e.message}",
-                        retryableUpload = true,
-                    )
-                }
-                UploadOutcome.Failed
-            }
-            if (outcome == UploadOutcome.Success) {
-                processNextInQueue()
-            } else {
-                // Stop the queue on failure/cancel; say how many files
-                // were dropped so nothing silently never uploads.
-                val dropped = synchronized(uploadQueueLock) {
-                    val count = uploadQueue.size
-                    uploadQueue.clear()
-                    queueProcessing = false
-                    count
-                }
-                if (dropped > 0) {
-                    Diagnostics.log("upload", "queue stopped, $dropped file(s) dropped")
-                    _transfer.update {
-                        it.copy(
-                            queueRemaining = 0,
-                            message = it.message +
-                                " $dropped queued file(s) were not uploaded; " +
-                                "pick them again to retry.",
+                        }
+                        return ManualQueueResult(
+                            ManualQueueOutcome.Busy, uploaded,
+                            duplicates, failed, remaining,
+                            "$lastFailure Will retry automatically.",
                         )
                     }
                 }
+                // Pacing between files (1.0.14), interruptible by
+                // Pause/Cancel, only when another file follows.
+                val nextQueue = ManualUploadQueueStore.load(context, slotId)
+                if (nextQueue.isNotEmpty()) {
+                    when (paceBeforeNextManualFile(slotId, nextQueue)) {
+                        ManualQueueOutcome.Paused ->
+                            return ManualQueueResult(
+                                ManualQueueOutcome.Paused, uploaded,
+                                duplicates, failed, nextQueue.size,
+                                "Upload paused. ${nextQueue.size} " +
+                                    "file(s) queued.",
+                            )
+                        ManualQueueOutcome.Cancelled ->
+                            return ManualQueueResult(
+                                ManualQueueOutcome.Cancelled, uploaded,
+                                duplicates, failed,
+                                ManualUploadQueueStore
+                                    .load(context, slotId).size,
+                                "Upload cancelled.",
+                            )
+                        else -> Unit
+                    }
+                }
+            }
+        } finally {
+            synchronized(manualQueueLock) {
+                manualQueueProcessingSlots -= slotId
+            }
+            manualQueueRemainingBehind = 0
+        }
+        val summary = buildString {
+            if (uploaded > 0) append("Uploaded $uploaded file(s).")
+            if (duplicates > 0) {
+                if (isNotEmpty()) append(" ")
+                append("$duplicates already on Telegram (skipped).")
+            }
+            if (failed > 0) {
+                if (isNotEmpty()) append(" ")
+                append("$failed file(s) could not be uploaded.")
+                if (lastFailure.isNotBlank()) append(" $lastFailure")
+            }
+            if (isEmpty()) append("Nothing to upload.")
+        }
+        if (!isBackupTransferActive() &&
+            slotId == _activeSlot.value
+        ) {
+            _transfer.update {
+                it.copy(
+                    phase = if (failed > 0 && uploaded == 0 &&
+                        duplicates == 0
+                    ) {
+                        TransferPhase.Failed
+                    } else {
+                        TransferPhase.Sent
+                    },
+                    speedBps = 0,
+                    queueRemaining = 0,
+                    floodResumeAtMs = 0,
+                    retryableUpload = false,
+                    message = summary,
+                )
             }
         }
+        return ManualQueueResult(
+            ManualQueueOutcome.Done, uploaded, duplicates, failed, 0,
+            summary,
+        )
+    }
+
+    /** Interruptible pacing gap before the next manual file. */
+    private suspend fun paceBeforeNextManualFile(
+        slotId: String,
+        nextQueue: List<ManualUploadEntry>,
+    ): ManualQueueOutcome {
+        val next = nextQueue.first()
+        if (!isBackupTransferActive()) {
+            _transfer.value = TransferState(
+                phase = TransferPhase.Preparing,
+                fileName = next.meta.name,
+                totalBytes = next.meta.sizeBytes,
+                queueRemaining = (nextQueue.size - 1).coerceAtLeast(0),
+                message = "Next file in a moment… " +
+                    "${nextQueue.size} file(s) queued.",
+            )
+        }
+        var leftMs = TransferLogic.UPLOAD_PACING_MS
+        while (leftMs > 0) {
+            if (ManualUploadQueueStore.isPaused(context, slotId)) {
+                return ManualQueueOutcome.Paused
+            }
+            if (ManualUploadQueueStore.load(context, slotId)
+                    .none { it.id == next.id }
+            ) {
+                return ManualQueueOutcome.Cancelled
+            }
+            val tick = minOf(250L, leftMs)
+            delay(tick)
+            leftMs -= tick
+        }
+        return ManualQueueOutcome.Done
+    }
+
+    /** Split path for one persisted manual entry (resume-safe). */
+    private suspend fun uploadManualSplitEntry(
+        entry: ManualUploadEntry,
+        file: File,
+    ): UploadOutcome {
+        val meta = entry.meta
+        val chatId = entry.chatId
+        // Resume an interrupted manual split: parts already in the
+        // channel (found by rescan) are not uploaded again.
+        runCatching { scanFolder(chatId, GalleryLogic.FolderScanMode.FULL) }
+        val alreadyDone = dao.fileParts(
+            accountStamp(), chatId, meta.sha256,
+        ).filter {
+            it.totalParts ==
+                SplitLogic.plan(meta.sizeBytes, splitThresholdBytes).size
+        }.map { it.partIndex }.toSet()
+        // Thumbnail/duration come from the whole original: part
+        // files are byte ranges and cannot be decoded as video.
+        val thumb = withTimeoutOrNull(20_000) {
+            withContext(Dispatchers.IO) {
+                Thumbnails.generate(
+                    context, file, meta.sha256, meta.mimeType, meta.name,
+                )
+            }
+        }
+        val duration = if (meta.mimeType.startsWith("video/")) {
+            withTimeoutOrNull(10_000) {
+                withContext(Dispatchers.IO) {
+                    Thumbnails.durationSeconds(file)
+                }
+            } ?: 0
+        } else {
+            0
+        }
+        return uploadSplitParts(
+            meta = meta.copy(
+                durationSeconds = duration.takeIf { it > 0 }
+                    ?: meta.durationSeconds,
+            ),
+            chatId = chatId,
+            alreadyDoneParts = alreadyDone,
+            createPartFile = { part ->
+                withContext(Dispatchers.IO) {
+                    val dir = File(context.cacheDir, "uploads")
+                        .apply { mkdirs() }
+                    createPartFileFrom(
+                        file, part,
+                        File(dir, "${meta.sha256.take(12)}-part${part.index}"),
+                    )
+                }
+            },
+            onPartDone = { _, _, _ -> },
+            shouldStop = {
+                ManualUploadQueueStore.isPaused(context, entry.slotId) ||
+                    ManualUploadQueueStore.load(context, entry.slotId)
+                        .none { it.id == entry.id }
+            },
+            thumbnailFile = thumb?.file,
+            owner = TransferOwner.Manual,
+        )
     }
 
     private val foldersMutex = Mutex()
@@ -3404,7 +4054,10 @@ class TelegramRepository(
             groupMessage.contains("supergroup not found", ignoreCase = true)
     }
 
-    suspend fun ensureFolder(name: String): FolderEntity {
+    suspend fun ensureFolder(
+        name: String,
+        interruptibleByBackup: Boolean = false,
+    ): FolderEntity {
         ensureFoldersLoaded()
         val accountId = accountStamp()
         val slotId = _activeSlot.value
@@ -3424,7 +4077,9 @@ class TelegramRepository(
                 dao.deleteBackupFolderMapping(accountId, existing.chatId)
                 dao.deleteFolder(accountId, existing.chatId)
             }
-            createFolderInternalLocked(name)
+            createFolderInternalLocked(
+                name, interruptibleByBackup = interruptibleByBackup,
+            )
         }
     }
 
@@ -4028,6 +4683,7 @@ class TelegramRepository(
     private suspend fun createFolderInternalLocked(
         name: String,
         retryOnFlood: Boolean = true,
+        interruptibleByBackup: Boolean = false,
     ): FolderEntity {
         // Capture the account: a switch mid-create must not stamp
         // the new channel into the other account's index/registry.
@@ -4050,16 +4706,16 @@ class TelegramRepository(
                 val flood = e.floodWaitSeconds ?: throw e
                 attempt++
                 if (!retryOnFlood) throw e // queue processor waits it out
-                if (flood > 90 || attempt > TransferLogic.MAX_FLOOD_RETRIES) {
-                    // Long limit: surface a friendly message; Auto Backup
-                    // retries on its next run, folder upload tells the user.
-                    throw IllegalStateException(
-                        TransferLogic.floodWaitMessage(
-                            "Creating folder '$name'", flood,
-                        ),
-                    )
-                }
-                waitWithCountdown("Creating folder '$name'", flood)
+                // No cap, however long (1.0.14): Auto Backup /
+                // manual upload folder creation waits the limit
+                // out with a countdown instead of failing the
+                // file after 90s / 3 tries. Backup Pause/Cancel
+                // interrupts the wait; the item stays pending.
+                waitWithCountdown(
+                    "Creating folder '$name'", flood,
+                    attempt = attempt,
+                    interruptibleByBackup = interruptibleByBackup,
+                )
             }
         }
         val chat = createdChat
@@ -4093,17 +4749,67 @@ class TelegramRepository(
         return entity
     }
 
-    /** Waits out a flood limit, ticking the UI status down each second. */
-    private suspend fun waitWithCountdown(action: String, floodSeconds: Int) {
-        val total = TransferLogic.retryDelaySeconds(floodSeconds, 1)
-        Diagnostics.log("folders", "flood wait ${floodSeconds}s before: $action")
-        var remaining = total
-        while (remaining > 0) {
+    /**
+     * Waits out a flood limit, ticking the UI status down each
+     * second with the resume clock time (1.0.14). No cap: the
+     * full Telegram wait plus growing backoff, however many
+     * times it repeats. When Auto Backup is running, its screen/
+     * notification mirror this countdown and a WorkManager
+     * wake-up is scheduled so a kill during the wait still
+     * finishes the backup; [interruptibleByBackup] lets backup
+     * Pause/Cancel stop the wait at once (item stays pending).
+     */
+    private suspend fun waitWithCountdown(
+        action: String,
+        floodSeconds: Int,
+        attempt: Int = 1,
+        interruptibleByBackup: Boolean = false,
+    ) {
+        val total = TransferLogic.retryDelaySeconds(floodSeconds, attempt)
+        val resumeAtMs = TransferLogic.floodResumeAtMs(
+            System.currentTimeMillis(), total,
+        )
+        Diagnostics.log(
+            "folders",
+            "flood wait ${floodSeconds}s (attempt $attempt, no cap) " +
+                "before: $action; resumes ${floodClock(resumeAtMs)}",
+        )
+        val backup = BackupProgress.state.value
+        if (backup.running) {
+            BackupProgress.update {
+                it.copy(floodResumeAtMs = resumeAtMs)
+            }
+            runCatching {
+                BackupScheduler.scheduleFloodWake(
+                    context,
+                    backup.slotId.ifBlank { _activeSlot.value },
+                    TransferLogic.floodWakeDelayMs(
+                        resumeAtMs, System.currentTimeMillis(),
+                    ),
+                    backup.manual,
+                )
+            }
+        }
+        while (true) {
+            if (interruptibleByBackup && backup.running &&
+                (BackupProgress.pauseRequested.get() ||
+                    BackupProgress.cancelRequested.get())
+            ) {
+                _channelOpStatus.value = null
+                throw FloodWaitInterruptedException()
+            }
+            val remaining = TransferLogic.floodRemainingSeconds(
+                resumeAtMs, System.currentTimeMillis(),
+            )
+            if (remaining <= 0) break
             _channelOpStatus.value =
                 TransferLogic.floodWaitMessage(action, floodSeconds) +
-                    " (${TransferLogic.formatCountdown(remaining)})"
+                    " Resumes at ${floodClock(resumeAtMs)} " +
+                    "(${TransferLogic.formatCountdown(remaining)})."
             delay(1_000)
-            remaining--
+        }
+        if (backup.running) {
+            BackupProgress.update { it.copy(floodResumeAtMs = 0) }
         }
         _channelOpStatus.value = "$action…"
     }
@@ -4321,21 +5027,20 @@ class TelegramRepository(
                         } catch (e: TdException) {
                             val flood = e.floodWaitSeconds
                             attempt++
-                            if (flood == null ||
-                                attempt > TransferLogic.MAX_CHANNEL_OP_RETRIES
-                            ) {
+                            if (flood == null) {
                                 Diagnostics.log(
                                     "folders", "$label failed: ${e.message}",
                                 )
-                                _fatalError.value = if (flood != null) {
-                                    TransferLogic.floodWaitMessage(label, flood)
-                                } else {
+                                _fatalError.value =
                                     "$label failed: ${e.message}"
-                                }
                                 done = true
                                 unpersistChannelOp(op)
                             } else {
-                                waitWithCountdown(label, flood)
+                                // No cap (1.0.14): the persisted op
+                                // waits the limit out, however long.
+                                waitWithCountdown(
+                                    label, flood, attempt = attempt,
+                                )
                             }
                         } catch (e: Exception) {
                             // e.g. client not started yet: keep the op
@@ -4394,8 +5099,10 @@ class TelegramRepository(
                     } catch (e: TdException) {
                         val flood = e.floodWaitSeconds ?: throw e
                         attempt++
-                        if (attempt > TransferLogic.MAX_CHANNEL_OP_RETRIES) throw e
-                        waitWithCountdown("Renaming folder to '$clean'", flood)
+                        waitWithCountdown(
+                            "Renaming folder to '$clean'", flood,
+                            attempt = attempt,
+                        )
                     }
                 }
                 if (!stillMine()) {
@@ -7124,12 +7831,9 @@ class TelegramRepository(
             } catch (e: TdException) {
                 val flood = e.floodWaitSeconds ?: throw e
                 attempt++
-                if (flood > 90 || attempt > TransferLogic.MAX_FLOOD_RETRIES) {
-                    throw IllegalStateException(
-                        TransferLogic.floodWaitMessage("Creating the Vault", flood),
-                    )
-                }
-                waitWithCountdown("Creating the Vault", flood)
+                waitWithCountdown(
+                    "Creating the Vault", flood, attempt = attempt,
+                )
             }
         }
     }

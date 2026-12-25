@@ -154,7 +154,8 @@ class TransferLogicTest {
     fun retryDelayRespectsFloodWaitPlusBackoff() {
         assertEquals(66, app.televault.core.TransferLogic.retryDelaySeconds(61, 1))
         assertEquals(71, app.televault.core.TransferLogic.retryDelaySeconds(61, 2))
-        assertEquals(91, app.televault.core.TransferLogic.retryDelaySeconds(61, 10))
+        // 1.0.14: backoff margin grows to a 120s cap, no retry limit.
+        assertEquals(181, app.televault.core.TransferLogic.retryDelaySeconds(61, 10))
     }
 
     @Test

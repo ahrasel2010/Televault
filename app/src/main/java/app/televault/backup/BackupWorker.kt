@@ -15,6 +15,7 @@ import app.televault.core.Diagnostics
 import app.televault.core.FileMeta
 import app.televault.core.MediaKind
 import app.televault.core.SplitLogic
+import app.televault.core.TransferLogic
 import app.televault.data.AccountScope
 import app.televault.data.BackupFolderEntity
 import app.televault.data.BackupItemEntity
@@ -27,6 +28,7 @@ import app.televault.data.AccountStore
 import app.televault.data.SecretStore
 import app.televault.media.Thumbnails
 import app.televault.td.AuthState
+import app.televault.td.FloodWaitInterruptedException
 import app.televault.td.RepositoryProvider
 import app.televault.td.TelegramRepository
 import kotlinx.coroutines.CancellationException
@@ -91,6 +93,20 @@ class BackupWorker(
     private val manual: Boolean
         get() = inputData.getBoolean(BackupScheduler.INPUT_MANUAL, false)
 
+    /** True for the wake-up run at a flood-wait expiry (1.0.14). */
+    private val floodWake: Boolean
+        get() = inputData.getBoolean(BackupScheduler.INPUT_FLOOD_WAKE, false)
+
+    /**
+     * True when this run scheduled a flood wake-up that must
+     * survive it (the run ends to wait, or is killed): the normal
+     * finish path must not cancel that wake-up.
+     */
+    @Volatile private var floodWakeScheduled = false
+
+    /** Flood seconds detected outside the upload slot, if any. */
+    @Volatile private var detectedFloodSeconds: Int? = null
+
     override suspend fun getForegroundInfo(): ForegroundInfo =
         foregroundInfo(BackupProgress.state.value)
 
@@ -119,6 +135,42 @@ class BackupWorker(
         reason: String,
         retryable: Boolean = true,
     ): Result {
+        // A flood limit outside the upload slot (scan, folder
+        // read): schedule the wake-up at its expiry and end this
+        // run honestly instead of burning WorkManager retries
+        // against a limit Telegram already timed (1.0.14).
+        val flood = TransferLogic.floodWaitSeconds(reason)
+        if (flood != null && !BackupProgress.pauseRequested.get() &&
+            !BackupProgress.cancelRequested.get() &&
+            !settingsStore.refresh().paused
+        ) {
+            val waitSeconds = TransferLogic.retryDelaySeconds(flood, 1)
+            val resumeAtMs = TransferLogic.floodResumeAtMs(
+                System.currentTimeMillis(), waitSeconds,
+            )
+            floodWakeScheduled = true
+            BackupProgress.update {
+                it.copy(floodResumeAtMs = resumeAtMs, message = reason)
+            }
+            BackupScheduler.scheduleFloodWake(
+                applicationContext, slotId,
+                TransferLogic.floodWakeDelayMs(
+                    resumeAtMs, System.currentTimeMillis(),
+                ),
+                manual,
+            )
+            settingsStore.recordAttempt(
+                "Telegram rate limit. Backup continues automatically " +
+                    "in ${TransferLogic.formatWait(waitSeconds)}; " +
+                    "no need to tap anything.",
+            )
+            Diagnostics.log(
+                "backup",
+                "flood wait ${flood}s outside upload; wake scheduled, " +
+                    "queue kept",
+            )
+            return Result.success()
+        }
         Diagnostics.log(
             "backup",
             "attempt ended: $reason (runAttemptCount=$runAttemptCount, manual=$manual)",
@@ -156,7 +208,15 @@ class BackupWorker(
                     "is active; retrying later",
             )
             BackupScheduler.markQueued(applicationContext, slotId, manual)
-            return if (runAttemptCount >= MAX_WORK_RETRIES) {
+            return if (floodWake) {
+                // The original run is still alive in this process
+                // (counting the flood wait down itself) or another
+                // account is running: keep checking with backoff,
+                // no cap. When that run finishes normally it
+                // cancels this wake-up; if it is killed, this
+                // wake-up is what finishes the queue (1.0.14).
+                Result.retry()
+            } else if (runAttemptCount >= MAX_WORK_RETRIES) {
                 // Give up this request; the watchdog/foreground
                 // due-check queues a fresh one for this account.
                 BackupScheduler.clearQueued(applicationContext, slotId)
@@ -182,9 +242,11 @@ class BackupWorker(
             BackupProgress.releaseRun()
             return Result.success()
         }
-        if (settings.paused && !manual) {
+        if (settings.paused && (!manual || floodWake)) {
             // User paused Auto Backup; that survives restarts until
             // they resume (or tap Back up now, which is manual).
+            // A flood wake-up is NOT a user tap (1.0.14): it never
+            // resumes a backup the user paused during the wait.
             Diagnostics.log("backup", "paused by user; skipping run")
             settingsStore.recordAttempt("Paused by you; tap Resume to continue backup.")
             BackupProgress.releaseRun()
@@ -197,10 +259,17 @@ class BackupWorker(
                 running = true,
                 slotId = slotId,
                 message = "Preparing backup…",
+                manual = manual,
             )
         }
         try {
-            return runBackup(settingsStore)
+            val result = runBackup(settingsStore)
+            if (!floodWakeScheduled) {
+                // Finished in-process: a pending flood wake-up
+                // must not fire a second unscheduled pass later.
+                BackupScheduler.cancelFloodWake(applicationContext, slotId)
+            }
+            return result
         } catch (e: CancellationException) {
             // Constraints lost (Wi-Fi/charging gone) or work cancelled:
             // pause the TDLib upload so it does not keep using the wrong
@@ -239,7 +308,16 @@ class BackupWorker(
                 }
                 selfStartedSession = false
             }
-            BackupProgress.update { it.copy(running = false, paused = false) }
+            BackupProgress.update {
+                it.copy(
+                    running = false, paused = false,
+                    floodResumeAtMs = if (floodWakeScheduled) {
+                        it.floodResumeAtMs
+                    } else {
+                        0
+                    },
+                )
+            }
             BackupNotifications.clearProgress(applicationContext)
             BackupProgress.releaseRun()
         }
@@ -563,11 +641,14 @@ class BackupWorker(
         var cancelled = false
         var busyStopped = false
         var accountSwitchedStop = false
+        var pausedStop = false
+        var floodStopped = false
 
         coroutineScope {
             val progressJob = launch { collectTransferProgress(repository) }
+            val channelJob = launch { collectChannelOpStatus(repository) }
             try {
-                for (item in queue) {
+                for ((itemIndex, item) in queue.withIndex()) {
                     if (accountSwitched(repository)) {
                         Diagnostics.log(
                             "backup",
@@ -622,7 +703,8 @@ class BackupWorker(
                         break
                     }
 
-                    when (processItem(repository, dao, item)) {
+                    val outcome = processItem(repository, dao, item)
+                    when (outcome) {
                         ItemOutcome.Uploaded -> uploaded++
                         ItemOutcome.Duplicate -> duplicates++
                         ItemOutcome.FailedRetryable -> {
@@ -639,6 +721,20 @@ class BackupWorker(
                             cancelled = true
                             break
                         }
+                        ItemOutcome.Paused -> {
+                            // Paused during a flood wait (folder
+                            // creation): item stays pending, queue
+                            // intact, Resume continues it.
+                            pausedStop = true
+                            break
+                        }
+                        ItemOutcome.FloodWait -> {
+                            // Flood outside the upload slot: the
+                            // wake-up at its expiry continues the
+                            // queue; attempts are not burned.
+                            floodStopped = true
+                            break
+                        }
                         ItemOutcome.AccountSwitched -> {
                             accountSwitchedStop = true
                             break
@@ -648,9 +744,28 @@ class BackupWorker(
                         it.copy(finishedThisRun = it.finishedThisRun + 1)
                     }
                     BackupNotifications.showProgress(context, BackupProgress.state.value)
+                    // Pacing between files (1.0.14): sequential
+                    // sends back-to-back trip Telegram's limit.
+                    // Interruptible: Pause/Cancel answer at once
+                    // (the loop top then waits / stops).
+                    if ((outcome == ItemOutcome.Uploaded ||
+                            outcome == ItemOutcome.Duplicate) &&
+                        itemIndex < queue.lastIndex
+                    ) {
+                        var pacingLeft = TransferLogic.UPLOAD_PACING_MS
+                        while (pacingLeft > 0 &&
+                            !BackupProgress.pauseRequested.get() &&
+                            !BackupProgress.cancelRequested.get()
+                        ) {
+                            val tick = minOf(250L, pacingLeft)
+                            delay(tick)
+                            pacingLeft -= tick
+                        }
+                    }
                 }
             } finally {
                 progressJob.cancel()
+                channelJob.cancel()
             }
         }
 
@@ -679,6 +794,24 @@ class BackupWorker(
                 append(" Only selected photos/videos were included.")
             }
             if (cancelled) append(" Stopped by user.")
+            if (pausedStop) {
+                append(" Paused by you; tap Resume to continue. " +
+                    "Queued files stay queued.")
+            }
+            if (floodStopped) {
+                val flood = detectedFloodSeconds
+                append(
+                    " Telegram rate limit" +
+                        if (flood != null) {
+                            "; backup continues automatically in " +
+                                "${TransferLogic.formatWait(flood)}. " +
+                                "No need to tap anything, and you " +
+                                "can close the app."
+                        } else {
+                            "; backup continues automatically."
+                        },
+                )
+            }
             if (busyStopped) {
                 append(" Another upload is running; backup will continue after it.")
             }
@@ -689,7 +822,12 @@ class BackupWorker(
             }
         }
         Diagnostics.log("backup", "run finished: $summary")
-        if (scanned.isEmpty() && scannedAll.isNotEmpty()) {
+        if (pausedStop || floodStopped) {
+            // Queue pass did not complete: record the attempt
+            // only, so "Last backup" never claims a finished run
+            // and the schedule stays due for Resume / the wake-up.
+            settingsStore.recordAttempt(summary)
+        } else if (scanned.isEmpty() && scannedAll.isNotEmpty()) {
             // Nothing was ticked, so nothing backed up: this is NOT
             // a finished backup run. Stamping lastRunFinished here
             // pushed "Immediately" 15 minutes into the future and
@@ -707,13 +845,42 @@ class BackupWorker(
             settingsStore.recordRunFinished(summary)
         }
         BackupProgress.update { it.copy(message = summary, currentFileName = "") }
-        if (manual || uploaded > 0 || failed > 0) {
+        if (floodStopped) {
+            // Wake at the flood expiry under this account's own
+            // network/charging conditions; queue stays in Room.
+            val flood = detectedFloodSeconds ?: 60
+            val waitSeconds = TransferLogic.retryDelaySeconds(flood, 1)
+            val resumeAtMs = TransferLogic.floodResumeAtMs(
+                System.currentTimeMillis(), waitSeconds,
+            )
+            floodWakeScheduled = true
+            BackupProgress.update { it.copy(floodResumeAtMs = resumeAtMs) }
+            BackupScheduler.scheduleFloodWake(
+                context, slotId,
+                TransferLogic.floodWakeDelayMs(
+                    resumeAtMs, System.currentTimeMillis(),
+                ),
+                manual,
+            )
+            BackupNotifications.showProgress(
+                context, BackupProgress.state.value,
+            )
+        }
+        if (cancelled) {
+            // Cancel stops this run's flood continuation too.
+            BackupScheduler.cancelFloodWake(context, slotId)
+        }
+        if ((manual || uploaded > 0 || failed > 0) &&
+            !floodStopped && !pausedStop
+        ) {
             BackupNotifications.showDone(context, summary)
         }
         // Phase 5: new backed-up photos join their People group
         // automatically (incremental scan; no-op until the user has
         // turned People on with a first manual scan).
-        if (!cancelled && !accountSwitchedStop) {
+        if (!cancelled && !accountSwitchedStop && !pausedStop &&
+            !floodStopped
+        ) {
             runCatching {
                 app.televault.face.FaceScanScheduler.scanIncremental(context)
             }.onFailure {
@@ -758,6 +925,7 @@ class BackupWorker(
                         it.currentFileBytesTotal.coerceAtLeast(transfer.totalBytes),
                     ),
                     message = transfer.message,
+                    floodResumeAtMs = transfer.floodResumeAtMs,
                 )
             }
             val now = System.currentTimeMillis()
@@ -767,6 +935,33 @@ class BackupWorker(
                     applicationContext, BackupProgress.state.value,
                 )
             }
+        }
+    }
+
+    /**
+     * Mirrors folder-create flood countdowns into backup progress
+     * + notification (1.0.14): creating many folder channels is
+     * part of backup, and its rate-limit wait must be just as
+     * visible as an upload's.
+     */
+    private suspend fun collectChannelOpStatus(
+        repository: TelegramRepository,
+    ) {
+        repository.channelOpStatus.collect { status ->
+            if (status.isNullOrBlank()) return@collect
+            val progress = BackupProgress.state.value
+            if (!progress.running) return@collect
+            // Only flood waits override the backup message; plain
+            // "Creating folder…" ticks stay in the channel status.
+            if (!status.contains("limit", ignoreCase = true) &&
+                !status.contains("Resumes at", ignoreCase = true)
+            ) {
+                return@collect
+            }
+            BackupProgress.update { it.copy(message = status) }
+            BackupNotifications.showProgress(
+                applicationContext, BackupProgress.state.value,
+            )
         }
     }
 
@@ -1061,6 +1256,10 @@ class BackupWorker(
     private enum class ItemOutcome {
         Uploaded, Duplicate, FailedRetryable, FailedPermanent, Busy,
         Cancelled, AccountSwitched,
+        /** Paused during a flood wait; item stays pending. */
+        Paused,
+        /** Flood limit outside the upload slot; wake-up continues. */
+        FloodWait,
     }
 
     /** Puts an item back to PENDING (busy / cancelled / switched). */
@@ -1147,7 +1346,9 @@ class BackupWorker(
                 resetItemPending(dao, current)
                 return ItemOutcome.AccountSwitched
             }
-            val folder = repository.ensureFolder(item.folderName)
+            val folder = repository.ensureFolder(
+                item.folderName, interruptibleByBackup = true,
+            )
             if (accountSwitched(repository)) {
                 resetItemPending(dao, current)
                 return ItemOutcome.AccountSwitched
@@ -1264,6 +1465,22 @@ class BackupWorker(
                         repository, dao, existing, meta, folder.chatId, needsSplit,
                     )
                     if (!copied) {
+                        val flood = TransferLogic.floodWaitSeconds(
+                            repository.transfer.value.message,
+                        )
+                        if (flood != null) {
+                            detectedFloodSeconds = flood
+                            resetItemPending(dao, current)
+                            return ItemOutcome.FloodWait
+                        }
+                        if (BackupProgress.pauseRequested.get()) {
+                            resetItemPending(dao, current)
+                            return ItemOutcome.Paused
+                        }
+                        if (BackupProgress.cancelRequested.get()) {
+                            resetItemPending(dao, current)
+                            return ItemOutcome.Cancelled
+                        }
                         dao.upsertBackupItem(
                             current.copy(
                                 state = BackupItemState.FAILED,
@@ -1332,7 +1549,20 @@ class BackupWorker(
                     ItemOutcome.Cancelled
                 }
                 TelegramRepository.UploadOutcome.Failed -> {
-                    if (BackupProgress.cancelRequested.get()) {
+                    val flood = TransferLogic.floodWaitSeconds(
+                        repository.transfer.value.message,
+                    )
+                    if (flood != null &&
+                        !BackupProgress.cancelRequested.get()
+                    ) {
+                        // Defensive: flood waits are waited out in
+                        // the upload itself (1.0.14), so this only
+                        // fires for a limit reported another way.
+                        // Never burn an attempt on a rate limit.
+                        detectedFloodSeconds = flood
+                        resetItemPending(dao, current)
+                        ItemOutcome.FloodWait
+                    } else if (BackupProgress.cancelRequested.get()) {
                         dao.upsertBackupItem(
                             current.copy(
                                 state = BackupItemState.PENDING,
@@ -1354,6 +1584,16 @@ class BackupWorker(
                     }
                 }
             }
+        } catch (e: FloodWaitInterruptedException) {
+            // User paused/cancelled during a folder-create flood
+            // wait: item stays pending, attempts untouched, queue
+            // intact. Resume / the next run continues it.
+            resetItemPending(dao, current)
+            return if (BackupProgress.pauseRequested.get()) {
+                ItemOutcome.Paused
+            } else {
+                ItemOutcome.Cancelled
+            }
         } catch (e: CancellationException) {
             // Worker stopped mid-item: the row must not stay
             // UPLOADING. NonCancellable so the write still lands.
@@ -1362,6 +1602,20 @@ class BackupWorker(
             }
             throw e
         } catch (e: Exception) {
+            val flood = TransferLogic.floodWaitSeconds(e.message)
+            if (flood != null) {
+                // Rate limit outside the upload slot (folder
+                // create/read): wait it out via the wake-up,
+                // never burn an attempt or drop the queue.
+                detectedFloodSeconds = flood
+                resetItemPending(dao, current)
+                Diagnostics.log(
+                    "backup",
+                    "item '${item.displayName}' hit flood wait " +
+                        "${flood}s; queue kept, wake-up continues",
+                )
+                return ItemOutcome.FloodWait
+            }
             Diagnostics.log("backup", "item '${item.displayName}' failed: ${e.message}")
             dao.upsertBackupItem(
                 current.copy(
@@ -1427,10 +1681,29 @@ class BackupWorker(
         val alreadyThere = dao.fileParts(accountId, targetChatId, existing.sha256)
             .filter { it.totalParts == existing.partCount }
             .map { it.partIndex }.toSet()
+        var copiedParts = 0
         for (part in parts) {
             if (part.partIndex in alreadyThere) continue
             if (BackupProgress.cancelRequested.get()) return false
+            if (BackupProgress.pauseRequested.get()) return false
             if (accountSwitched(repository)) return false
+            if (copiedParts > 0) {
+                // Pacing between part sends (1.0.14).
+                var pacingLeft = TransferLogic.UPLOAD_PACING_MS
+                while (pacingLeft > 0 &&
+                    !BackupProgress.pauseRequested.get() &&
+                    !BackupProgress.cancelRequested.get()
+                ) {
+                    val tick = minOf(250L, pacingLeft)
+                    delay(tick)
+                    pacingLeft -= tick
+                }
+                if (BackupProgress.pauseRequested.get() ||
+                    BackupProgress.cancelRequested.get()
+                ) {
+                    return false
+                }
+            }
             val partMeta = app.televault.core.PartMeta(
                 groupSha256 = meta.sha256,
                 partIndex = part.partIndex,
@@ -1463,6 +1736,7 @@ class BackupWorker(
                 currentPartName = ""
                 return false
             }
+            copiedParts++
         }
         currentPartName = ""
         runCatching { repository.scanFolder(
@@ -1583,6 +1857,7 @@ class BackupWorker(
             },
             shouldStop = {
                 BackupProgress.cancelRequested.get() ||
+                    BackupProgress.pauseRequested.get() ||
                     accountSwitched(repository)
             },
             onPartStarted = { part, total ->
@@ -1626,14 +1901,30 @@ class BackupWorker(
                         updatedAtMs = System.currentTimeMillis(),
                     ),
                 )
-                if (accountSwitched(repository)) {
-                    ItemOutcome.AccountSwitched
-                } else {
-                    ItemOutcome.Cancelled
+                when {
+                    accountSwitched(repository) ->
+                        ItemOutcome.AccountSwitched
+                    BackupProgress.pauseRequested.get() ->
+                        ItemOutcome.Paused
+                    else -> ItemOutcome.Cancelled
                 }
             }
             TelegramRepository.UploadOutcome.Failed -> {
-                if (BackupProgress.cancelRequested.get()) {
+                val flood = TransferLogic.floodWaitSeconds(
+                    repository.transfer.value.message,
+                )
+                if (flood != null &&
+                    !BackupProgress.cancelRequested.get()
+                ) {
+                    detectedFloodSeconds = flood
+                    dao.upsertBackupItem(
+                        item.copy(
+                            state = BackupItemState.PENDING,
+                            updatedAtMs = System.currentTimeMillis(),
+                        ),
+                    )
+                    ItemOutcome.FloodWait
+                } else if (BackupProgress.cancelRequested.get()) {
                     dao.upsertBackupItem(
                         item.copy(
                             state = BackupItemState.PENDING,

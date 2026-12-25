@@ -1836,9 +1836,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun cancelBackup() {
-        runningBackupStore().update { it.copy(paused = false) }
+        val store = runningBackupStore()
+        store.update { it.copy(paused = false) }
         BackupProgress.cancelRequested.set(true)
         BackupProgress.pauseRequested.set(false)
+        // Cancel also stops a pending flood-wait wake-up: it is
+        // the continuation of the run being cancelled (1.0.14).
+        BackupScheduler.cancelFloodWake(getApplication(), store.slotId)
         if (repository.isBackupTransferActive()) repository.cancelUpload()
     }
 

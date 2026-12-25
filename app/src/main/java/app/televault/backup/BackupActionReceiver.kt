@@ -65,9 +65,31 @@ class BackupActionReceiver : BroadcastReceiver() {
                 settingsStore.update { it.copy(paused = false) }
                 BackupProgress.cancelRequested.set(true)
                 BackupProgress.pauseRequested.set(false)
+                BackupScheduler.cancelFloodWake(
+                    appContext, settingsStore.slotId,
+                )
                 if (repository.isBackupTransferActive()) {
                     repository.cancelUpload()
                 }
+            }
+            ACTION_MANUAL_PAUSE, ACTION_MANUAL_RESUME,
+            ACTION_MANUAL_CANCEL -> {
+                // Manual upload queue actions (1.0.14): same
+                // pause/resume/cancel the transfer card offers,
+                // working during a flood wait too. The slot rides
+                // in the intent so one account's queue is never
+                // paused/cancelled from another's notification.
+                val slotId = intent.getStringExtra(EXTRA_SLOT)
+                    ?.takeIf { it.isNotBlank() }
+                    ?: repository.activeSlot.value
+                when (intent.action) {
+                    ACTION_MANUAL_PAUSE ->
+                        repository.pauseManualUploads(slotId)
+                    ACTION_MANUAL_RESUME ->
+                        repository.resumeManualUploads(slotId)
+                    else -> repository.cancelManualUploads(slotId)
+                }
+                return
             }
             else -> return
         }
@@ -84,5 +106,12 @@ class BackupActionReceiver : BroadcastReceiver() {
         const val ACTION_PAUSE = "app.televault.action.BACKUP_PAUSE"
         const val ACTION_RESUME = "app.televault.action.BACKUP_RESUME"
         const val ACTION_CANCEL = "app.televault.action.BACKUP_CANCEL"
+        const val ACTION_MANUAL_PAUSE =
+            "app.televault.action.MANUAL_UPLOAD_PAUSE"
+        const val ACTION_MANUAL_RESUME =
+            "app.televault.action.MANUAL_UPLOAD_RESUME"
+        const val ACTION_MANUAL_CANCEL =
+            "app.televault.action.MANUAL_UPLOAD_CANCEL"
+        const val EXTRA_SLOT = "slot_id"
     }
 }
